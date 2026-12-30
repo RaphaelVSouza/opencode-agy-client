@@ -606,8 +606,7 @@ function splitOptionAt(value: string, sep: ":" | "="): { readonly name: string; 
   return { name, lowerName: name.toLowerCase(), value: value.slice(idx + 1) };
 }
 
-function isPatternOptionToken(value: string, isSearch: boolean): boolean {
-  if (!isSearch) return false;
+function isPatternOptionToken(value: string): boolean {
   return value === "-e" || PATTERN_OPTION_NAMES.has(value.toLowerCase());
 }
 
@@ -638,7 +637,7 @@ function searchScanStart(words: readonly ShellWord[], execIndex: number): number
   return undefined;
 }
 
-function searchPatternExemptIndices(words: readonly ShellWord[], scanStart: number, isSearch: boolean): Set<number> {
+function searchPatternExemptIndices(words: readonly ShellWord[], scanStart: number): Set<number> {
   const exempt = new Set<number>();
   let explicitPatternOptionSeen = false;
   let firstPositionalConsumed = false;
@@ -647,41 +646,41 @@ function searchPatternExemptIndices(words: readonly ShellWord[], scanStart: numb
   while (i < words.length) {
     const value = words[i]!.value;
     if (!value) {
-      if (isSearch && !explicitPatternOptionSeen && !firstPositionalConsumed) firstPositionalConsumed = true;
+      if (!explicitPatternOptionSeen && !firstPositionalConsumed) firstPositionalConsumed = true;
       i += 1; continue;
     }
     if (!optionsEnded && value === "--") { optionsEnded = true; i += 1; continue; }
     if (!optionsEnded && value.startsWith("-") && value.length > 1) {
       const eqOption = splitOptionAt(value, "=");
       if (eqOption) {
-        if (isSearch && (PATTERN_OPTION_NAMES.has(eqOption.lowerName) || eqOption.name === "-e")) {
+        if (PATTERN_OPTION_NAMES.has(eqOption.lowerName) || eqOption.name === "-e") {
           exempt.add(i); explicitPatternOptionSeen = true;
-        } else if (isSearch && (SEARCH_LONG_VALUE_FLAGS.has(eqOption.lowerName) || SEARCH_SHORT_VALUE_FLAGS.has(eqOption.name))) {
+        } else if (SEARCH_LONG_VALUE_FLAGS.has(eqOption.lowerName) || SEARCH_SHORT_VALUE_FLAGS.has(eqOption.name)) {
           if (eqOption.lowerName === "--file" || eqOption.name === "-f") explicitPatternOptionSeen = true;
         }
         i += 1; continue;
       }
       const colonOption = splitOptionAt(value, ":");
-      if (isSearch && colonOption && PATTERN_OPTION_NAMES.has(colonOption.lowerName)) {
+      if (colonOption && PATTERN_OPTION_NAMES.has(colonOption.lowerName)) {
         exempt.add(i); explicitPatternOptionSeen = true; i += 1; continue;
       }
-      const attached = isSearch ? attachedShortSearchOption(value) : undefined;
+      const attached = attachedShortSearchOption(value);
       if (attached && (attached.flag === "e" || attached.flag === "f")) {
         if (attached.flag === "e") exempt.add(i);
         explicitPatternOptionSeen = true; i += 1; continue;
       }
-      if (isPatternOptionToken(value, isSearch)) {
+      if (isPatternOptionToken(value)) {
         if (i + 1 < words.length) exempt.add(i + 1);
         if (isExplicitPatternFlag(value)) explicitPatternOptionSeen = true;
         i += 2; continue;
       }
-      if (isSearch && isSearchValueFlag(value)) {
+      if (isSearchValueFlag(value)) {
         if (isExplicitPatternFlag(value)) explicitPatternOptionSeen = true;
         i += 2; continue;
       }
       i += 1; continue;
     }
-    if (isSearch && !explicitPatternOptionSeen && !firstPositionalConsumed) {
+    if (!explicitPatternOptionSeen && !firstPositionalConsumed) {
       exempt.add(i); firstPositionalConsumed = true;
     }
     i += 1;
@@ -729,9 +728,9 @@ function scanShellSegments(
     }
     if (checkSensitive) {
       const scanStart = execIndex < words.length ? searchScanStart(words, execIndex) : undefined;
-      const exempt = searchPatternExemptIndices(words, scanStart ?? (execIndex + 1), scanStart !== undefined);
+      const exempt = scanStart === undefined ? undefined : searchPatternExemptIndices(words, scanStart);
       for (let i = 0; i < words.length; i += 1) {
-        if (exempt.has(i)) continue;
+        if (exempt?.has(i)) continue;
         const value = words[i]!.value;
         if (!value || isAllowedPath?.(value)) continue;
         const effectiveValue = isAllowedPath ? redactAllowedStepOutputPaths(value, isAllowedPath) : value;
@@ -2736,21 +2735,20 @@ export class SubagentBroker {
         return;
       }
       const isReadOnlyAction = READ_SEARCH_ACTIONS.has(action);
-      const pathTargets = action === "grep" || action === "websearch" || resourceIsTitle
-        ? (metaPath ? [metaPath] : [])
-        : typeof rawMetaPath === "string" && metaPath !== undefined ? checked : [...new Set([...resources, ...(metaPath ? [metaPath] : [])])];
+      const pathTargets = (action === "grep" || action === "websearch" || resourceIsTitle ? (metaPath ? [metaPath] : [])
+        : typeof rawMetaPath === "string" && metaPath !== undefined ? checked : [...new Set([...resources, ...(metaPath ? [metaPath] : [])])]).filter((r): r is string => typeof r === "string");
       if (action === "grep" && metaIncludes.some((inc) => isSensitiveResource(inc) || isSensitiveSearchGlobToken(inc))) { event.effect = "deny"; event.message = "OpenCode subagent sessions cannot access credential or secret paths."; return; }
-      const resolvedList = await Promise.all(pathTargets.map((r) => typeof r === "string" ? resolveResourcePathAsync(run.parentCwd, r, this.homeDir) : undefined));
-      const resolvedTargets = new Map<string, string | undefined>(), stepOutputMemo = new Map<string, Promise<boolean>>(); pathTargets.forEach((r, i) => { if (typeof r === "string") resolvedTargets.set(r, resolvedList[i]); });
+      const resolvedList = await Promise.all(pathTargets.map((r) => resolveResourcePathAsync(run.parentCwd, r, this.homeDir)));
+      const resolvedTargets = new Map<string, string | undefined>(), stepOutputMemo = new Map<string, Promise<boolean>>(); pathTargets.forEach((r, i) => resolvedTargets.set(r, resolvedList[i]));
       const isStepOutput = (r: string) => stepOutputMemo.get(r) ?? stepOutputMemo.set(r, this.isChildStepOutputPathForRun(run, r)).get(r)!;
-      for (let i = 0; i < pathTargets.length; i++) { const r = pathTargets[i], resolved = resolvedList[i], rawSensitive = isSensitiveResource(r) || (action === "glob" && typeof r === "string" && isSensitiveSearchGlobToken(r));
-        if ((rawSensitive || Boolean(resolved && isSensitiveExternalPath(resolved))) && !(isReadOnlyAction && typeof r === "string" && await isStepOutput(r))) { event.effect = "deny"; event.message = "OpenCode subagent sessions cannot access credential or secret paths."; return; }
+      for (let i = 0; i < pathTargets.length; i++) { const r = pathTargets[i], resolved = resolvedList[i], rawSensitive = isSensitiveResource(r) || (action === "glob" && isSensitiveSearchGlobToken(r));
+        if ((rawSensitive || Boolean(resolved && isSensitiveExternalPath(resolved))) && !(isReadOnlyAction && await isStepOutput(r))) { event.effect = "deny"; event.message = "OpenCode subagent sessions cannot access credential or secret paths."; return; }
       }
       if (isReadOnlyAction && event.effect !== "deny" && !(resourceIsTitle && action !== "grep" && pathTargets.length === 0)) {
         let inside = true;
         for (const r of pathTargets.length > 0 ? pathTargets : ["."]) {
-          if (typeof r === "string" && await isStepOutput(r)) continue;
-          const p = typeof r === "string" && resolvedTargets.has(r) ? resolvedTargets.get(r) : await resolveResourcePathAsync(run.parentCwd, r, this.homeDir);
+          if (await isStepOutput(r)) continue;
+          const p = resolvedTargets.has(r) ? resolvedTargets.get(r) : await resolveResourcePathAsync(run.parentCwd, r, this.homeDir);
           if (p && !isPathInsideRoot(run.parentCwd, p)) { inside = false; break; }
         }
         if (inside) event.effect = "allow";

@@ -625,6 +625,23 @@ async function readSkillBody(skill: ResolvedOpenCodeSkill): Promise<{ readonly c
 
 interface SkillSessionCapability extends McpSessionCapability { cwd: string; }
 
+const SKILL_TOOL_DEFINITIONS = [
+  {
+    name: SKILL_TOOL_LOAD,
+    description: "Load an OpenCode skill by ID (authoritative over native Antigravity duplicates), or read a relative companion file inside the skill directory.",
+    inputSchema: mcpObjectSchema({
+      id: { type: "string", description: "OpenCode skill ID to load." },
+      file: { type: "string", description: "Optional relative path to a companion file inside the skill directory (for example references/guide.md)." },
+    }, ["id"]),
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: SKILL_TOOL_LIST,
+    description: "List available auto-invokable OpenCode skills in this session (excludes autoinvoke: false skills).",
+    inputSchema: mcpObjectSchema({}),
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+];
 export class SkillBridgeHost extends LoopbackMcpBridgeHost<SkillSessionCapability> {
   private readonly skillApi?: OpenCodeSkillApi;
   private readonly permission?: OpenCodeSkillPermissionApi;
@@ -717,23 +734,7 @@ export class SkillBridgeHost extends LoopbackMcpBridgeHost<SkillSessionCapabilit
       message,
       getInstructions: () =>
         'Read-only OpenCode skill loader. Prefer OpenCode skills over Antigravity\'s native skill catalog by calling load({ id }) for any matching OpenCode skill, or load({ id, file }) for companion files inside a skill directory.',
-      listTools: () => [
-        {
-          name: SKILL_TOOL_LOAD,
-          description: "Load an OpenCode skill by ID (authoritative over native Antigravity duplicates), or read a relative companion file inside the skill directory.",
-          inputSchema: mcpObjectSchema({
-            id: { type: "string", description: "OpenCode skill ID to load." },
-            file: { type: "string", description: "Optional relative path to a companion file inside the skill directory (for example references/guide.md)." },
-          }, ["id"]),
-          annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-        },
-        {
-          name: SKILL_TOOL_LIST,
-          description: "List available auto-invokable OpenCode skills in this session (excludes autoinvoke: false skills).",
-          inputSchema: mcpObjectSchema({}),
-          annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-        },
-      ],
+      listTools: () => SKILL_TOOL_DEFINITIONS,
       callTool: async (toolName, rawArgs) => {
         if (toolName !== SKILL_TOOL_LIST && toolName !== SKILL_TOOL_LOAD) throw new RpcError(-32601, `Unknown tool: ${toolName}`);
         const checkActive = () => { this.assertCapabilityActive(cap); if (signal.aborted) throw new Error(`${toolName} was cancelled`); };

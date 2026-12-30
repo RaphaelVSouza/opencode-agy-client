@@ -1533,7 +1533,7 @@ export class CodeModeHost {
       if (!isSafeMcpIdentifier(name) || seen.has(name)) continue;
       seen.add(name); handlers.set(name, tool);
       if (readOnly) readOnlyNames.add(name);
-      else if (toolAnnotations === undefined && !isReadOnlyMcpTool({ name: tool.name, annotations: undefined })) unannotatedNonReadOnlyNames.add(name);
+      else if (toolAnnotations === undefined) unannotatedNonReadOnlyNames.add(name);
       const rawInput = cmOpts && isPlainRecord(cmOpts.input) ? cmOpts.input : tool.input;
       const description = cmOpts && typeof cmOpts.description === "string" ? cmOpts.description : tool.description;
       tools.push(buildProxiedToolRecord(name, description, rawInput, titleRaw, annotations, resolvedSecrets));
@@ -1909,7 +1909,8 @@ export class CodeModeHost {
       const match = await searchStep(() => this.getRegisteredMcpToolsForTarget(t, secrets));
       if (match?.hasRegisteredTools) {
         let effectiveMatch = match;
-        if (readOnlyOnly && t.type === "stdio" && effectiveMatch.unannotatedNonReadOnlyNames.size > 0) {
+        if (readOnlyOnly && t.type === "stdio" && [...effectiveMatch.unannotatedNonReadOnlyNames].some((name) =>
+          name.startsWith(toolSubPrefix) && (!toolFilter || name.toLowerCase().includes(toolFilter)))) {
           const refreshed = await searchStep(() => this.ensureStdioToolAnnotations(t, deadlineMs));
           if (refreshed) effectiveMatch = (await searchStep(() => this.getRegisteredMcpToolsForTarget(t, secrets))) ?? effectiveMatch;
         }

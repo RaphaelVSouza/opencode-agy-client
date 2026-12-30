@@ -7495,6 +7495,30 @@ describe("Bugs B34-B35 regressions", () => {
     }, { ctx });
   });
 
+  test("read-only search skips stdio annotation probe when tool filter excludes unannotated non-read-only tools", () => {
+    const handlers = [
+      makeOpenCodeTool("ping_read", { namespace: "fake", annotations: { readOnlyHint: true } }),
+      makeOpenCodeTool("mutate_records", { namespace: "fake" }),
+    ];
+    return withHost(async (host) => {
+      // SAFETY: test stubs private stdio annotation probe and inspects search results.
+      const hostAny = host as any;
+      let probeCalls = 0;
+      hostAny.ensureStdioToolAnnotations = async () => { probeCalls += 1; return false; };
+      const deadline = Date.now() + 10_000;
+      const filtered = await hostAny.handleProxiedSearch({ server: "fake", tool: "ping_read" }, deadline, undefined, undefined, true);
+      expect(probeCalls).toBe(0);
+      expect(filtered.map((item: any) => item.tool)).toEqual(["ping_read"]);
+      const prefixed = await hostAny.handleProxiedSearch({ server: "fake.other", tool: "mutate" }, deadline, undefined, undefined, true);
+      expect(probeCalls).toBe(0);
+      expect(prefixed).toEqual([]);
+    }, {
+      options: { enabled: true, mcpAllow: ["fake"] },
+      servers: () => [["fake", { type: "local", enabled: true, command: [process.execPath, "-e", FAKE_MCP_INLINE] }]],
+      ctx: { tool: { list: async () => handlers } },
+    });
+  });
+
   test("non-ASCII tool descriptions split into linear unique word tokens and search ranking preserves weight order", () => {
     const words = ["café", "naïve", "résumé", "über", "élan", "façade"];
     const punctuation = [",", ";", "!", "?", ".", ":"];

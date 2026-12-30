@@ -102,8 +102,9 @@ const createCanonicalizeCache = (): ((value: string) => Promise<string>) => {
   };
 };
 async function findLexicalFirst<T extends RecordedWorktree>(entries: readonly T[], isLexical: (entry: T) => boolean, isCanonical: (entry: T) => Promise<boolean>): Promise<T | undefined> {
-  const findIn = async (list: readonly T[]): Promise<T | undefined> => (await Promise.all(list.map(async (e) => ((await isCanonical(e)) ? e : undefined)))).find((e) => e !== undefined);
-  return (await findIn(entries.filter(isLexical))) ?? findIn(entries.filter((e) => !isLexical(e)));
+  for (const entry of entries) if (isLexical(entry) && await isCanonical(entry)) return entry;
+  for (const entry of entries) if (!isLexical(entry) && await isCanonical(entry)) return entry;
+  return undefined;
 }
 const expandDir = (raw: string, cwd: string) => raw === "~" ? os.homedir() : raw.startsWith("~/") || raw.startsWith("~\\") ? path.join(os.homedir(), raw.slice(2)) : path.isAbsolute(raw) ? raw : path.resolve(cwd, raw);
 
@@ -161,7 +162,14 @@ export class WorktreeBridgeHost extends LoopbackMcpBridgeHost<WorktreeSessionCap
         dispatchMcpRpc({
           serverName: WORKTREE_MCP_SERVER_NAME,
           message,
-          getInstructions: () => buildOpenCodeWorktreeInstructionBlock(this.getAvailableToolNames())?.replace(`\`${WORKTREE_TOOL_SESSION_MOVE}\``, WORKTREE_TOOL_SESSION_MOVE) ?? "OpenCode worktree control.",
+          getInstructions: (() => {
+            let cachedKey: string | undefined, cached = "";
+            return () => {
+              const names = this.getAvailableToolNames(), key = names.join("\n");
+              if (key !== cachedKey) { cachedKey = key; cached = buildOpenCodeWorktreeInstructionBlock(names)?.replace(`\`${WORKTREE_TOOL_SESSION_MOVE}\``, WORKTREE_TOOL_SESSION_MOVE) ?? "OpenCode worktree control."; }
+              return cached;
+            };
+          })(),
           listTools: () => this.listTools(),
           callTool: async (toolName, rawArgs) => {
             const args = readToolArguments(rawArgs);

@@ -466,10 +466,10 @@ function cachedGlobSegmentRegExp(segment, checkRelativePath) {
 
 function lowerGlobTargets(targets) {
   const cached = lowerGlobTargetsCache.get(targets);
-  if (cached && cached.raw.length === targets.length && cached.raw.every((target, i) => target === targets[i])) return cached.lower;
+  if (cached && cached.raw.length === targets.length && cached.raw.every((target, i) => target === targets[i])) return cached;
   const raw = [...targets], lower = raw.map((target) => target.toLowerCase());
-  lowerGlobTargetsCache.set(targets, { raw, lower });
-  return lower;
+  const entry = { raw, lower, set: new Set(lower) };
+  lowerGlobTargetsCache.set(targets, entry); return entry;
 }
 
 /**
@@ -485,7 +485,7 @@ export function matchesSensitiveGlobToken(raw, { targets, skipDoubleStar = false
     if (/[*?[\]]/.test(segment)) {
       const re = cachedGlobSegmentRegExp(segment, checkRelativePath);
       if (targets.some((target) => re.test(target))) return true;
-    } else if (lowerTargets.includes(segment.toLowerCase()) || (checkRelativePath && isSensitiveRelativePath(segment, { blockGitDir: true }))) return true;
+    } else if (lowerTargets.set.has(segment.toLowerCase()) || (checkRelativePath && isSensitiveRelativePath(segment, { blockGitDir: true }))) return true;
   }
   return false;
 }

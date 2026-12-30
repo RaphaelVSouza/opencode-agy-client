@@ -6232,4 +6232,14 @@ describe("SubagentBroker B22-B23 regressions", () => {
       });
     },
   );
+
+  test("evaluate permission hook ignores non-string resources and allows in-workspace read", async () => {
+    await withGatedChildRun({ description: "non-string resources", prompt: "inspect", agent: "explore" }, async ({ harness, childID }) => {
+      const evaluate = harness.hookRefs.evaluate;
+      expect(typeof evaluate).toBe("function");
+      const event: any = { sessionID: childID, action: "read", resources: [null, 123, {}, "README.md"], effect: undefined };
+      await expect(evaluate!(event)).resolves.toBeUndefined();
+      expect(event.effect).toBe("allow");
+    });
+  });
 });
