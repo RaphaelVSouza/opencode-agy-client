@@ -1,6 +1,5 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { APICallError } from "@ai-sdk/provider";
@@ -329,16 +328,11 @@ describe("decideHistorySync interrupted turn handling", () => {
   const savedAfterUser1 = fingerprintPromptGroups([user1]).map(({ hash, role }) => ({ hash, role }));
 
   test("continues interrupted ACP turns whose inline tool calls all completed and resets on synthetic aborts", () => {
-    const acpAssistantWith = (content: any[]) => ({
-      role: "assistant",
-      providerMetadata: { "agy-client": { acp: true } },
-      content,
-    });
-    const completedPlain = acpAssistantWith([
+    const completedPlain = acpAssistant([
       { type: "tool-call", toolCallId: "tc_plain", toolName: "read", input: { path: "README.md" }, providerExecuted: true },
       { type: "tool-result", toolCallId: "tc_plain", toolName: "read", output: { status: "completed", ok: true } },
     ]);
-    const completedWrapped = acpAssistantWith([
+    const completedWrapped = acpAssistant([
       { type: "tool-call", toolCallId: "tc_wrapped", toolName: "subagent", input: {}, providerExecuted: true },
       { type: "tool-result", toolCallId: "tc_wrapped", toolName: "subagent", output: { type: "json", value: { sessionID: "ses_child" } } },
     ]);
@@ -362,7 +356,7 @@ describe("decideHistorySync interrupted turn handling", () => {
       ),
     ).toEqual({ kind: "catch-up", deltaStart: 2 });
 
-    const cancelledWrapped = acpAssistantWith([
+    const cancelledWrapped = acpAssistant([
       { type: "tool-call", toolCallId: "tc_cancel", toolName: "read", input: { path: "README.md" }, providerExecuted: true },
       {
         type: "tool-result",
@@ -371,7 +365,7 @@ describe("decideHistorySync interrupted turn handling", () => {
         output: { type: "json", value: { status: "cancelled", message: "Tool call cancelled before completion." } },
       },
     ]);
-    const unknownWrapped = acpAssistantWith([
+    const unknownWrapped = acpAssistant([
       { type: "tool-call", toolCallId: "tc_unknown", toolName: "read", input: { path: "README.md" }, providerExecuted: true },
       {
         type: "tool-result",
@@ -383,13 +377,13 @@ describe("decideHistorySync interrupted turn handling", () => {
         },
       },
     ]);
-    const mixedCompletedAndCancelled = acpAssistantWith([
+    const mixedCompletedAndCancelled = acpAssistant([
       { type: "tool-call", toolCallId: "tc_ok", toolName: "read", input: { path: "README.md" }, providerExecuted: true },
       { type: "tool-call", toolCallId: "tc_cancel", toolName: "read", input: { path: "README.md" }, providerExecuted: true },
       { type: "tool-result", toolCallId: "tc_ok", toolName: "read", output: { status: "completed", ok: true } },
       { type: "tool-result", toolCallId: "tc_cancel", toolName: "read", output: { status: "cancelled" } },
     ]);
-    const mixedCompletedAndUnmatched = acpAssistantWith([
+    const mixedCompletedAndUnmatched = acpAssistant([
       { type: "tool-call", toolCallId: "tc_ok", toolName: "read", input: { path: "README.md" }, providerExecuted: true },
       { type: "tool-call", toolCallId: "tc_missing", toolName: "read", input: { path: "README.md" }, providerExecuted: true },
       { type: "tool-result", toolCallId: "tc_ok", toolName: "read", output: { status: "completed", ok: true } },
@@ -627,18 +621,11 @@ describe("quota error parsing, classification, and cooldown duration formatting"
   });
 
   test("formatCooldownDuration produces readable compact durations", () => {
-    expect(formatCooldownDuration(0)).toBe("0s");
-    expect(formatCooldownDuration(-10)).toBe("0s");
-    expect(formatCooldownDuration(42)).toBe("42s");
-    expect(formatCooldownDuration(60)).toBe("60s");
-    expect(formatCooldownDuration(90)).toBe("1m 30s");
-    expect(formatCooldownDuration(120)).toBe("2m");
-    expect(formatCooldownDuration(2_700)).toBe("45m");
-    expect(formatCooldownDuration(3_600)).toBe("1h");
-    expect(formatCooldownDuration(8_100)).toBe("2h 15m");
-    expect(formatCooldownDuration(19_104)).toBe("5h 18m");
-    expect(formatCooldownDuration(86_400)).toBe("1d");
-    expect(formatCooldownDuration(93_600)).toBe("1d 2h");
+    const cases: Array<[number, string]> = [
+      [0, "0s"], [-10, "0s"], [42, "42s"], [60, "60s"], [90, "1m 30s"], [120, "2m"], [2_700, "45m"],
+      [3_600, "1h"], [8_100, "2h 15m"], [19_104, "5h 18m"], [86_400, "1d"], [93_600, "1d 2h"],
+    ];
+    for (const [input, expected] of cases) expect(formatCooldownDuration(input)).toBe(expected);
   });
 });
 
@@ -777,20 +764,27 @@ describe("capped tool input serialization", () => {
   });
 });
 
+const snapshotEnv = (keys: readonly string[]) => {
+  const saved = keys.map((key) => [key, process.env[key]] as const);
+  return () => {
+    for (const [key, value] of saved) if (value === undefined) delete process.env[key]; else process.env[key] = value;
+  };
+};
+
 describe("agy usage quota fetch fallbacks", () => {
   test("only an unsupported --json flag justifies a second plain usage spawn", () => {
-    expect(shouldFallbackToPlainAgyUsage(new Error('agy usage --json exited with code 1\nunknown flag: --json'))).toBe(true);
-    expect(shouldFallbackToPlainAgyUsage(new Error("flag provided but not defined: -json"))).toBe(true);
-    expect(shouldFallbackToPlainAgyUsage(new Error("agy usage --json exited with code 1\nRESOURCE_EXHAUSTED (code 429)"))).toBe(false);
-    expect(shouldFallbackToPlainAgyUsage(new Error("agy usage --json exited with code 1\nPermission denied (code 403)"))).toBe(false);
-    expect(shouldFallbackToPlainAgyUsage(new Error("agy usage --json terminated by signal SIGTERM"))).toBe(false);
-    expect(shouldFallbackToPlainAgyUsage(new Error("agy usage --json exited with code 1\nunauthenticated: sign in"))).toBe(false);
-    expect(shouldFallbackToPlainAgyUsage(new Error("agy usage --json stdout exceeded 1048576 bytes"))).toBe(false);
+    const cases = [
+      ['agy usage --json exited with code 1\nunknown flag: --json', true], ["flag provided but not defined: -json", true],
+      ["agy usage --json exited with code 1\nRESOURCE_EXHAUSTED (code 429)", false], ["agy usage --json exited with code 1\nPermission denied (code 403)", false],
+      ["agy usage --json terminated by signal SIGTERM", false], ["agy usage --json exited with code 1\nunauthenticated: sign in", false],
+      ["agy usage --json stdout exceeded 1048576 bytes", false],
+    ] as const;
+    for (const [message, expected] of cases) expect(shouldFallbackToPlainAgyUsage(new Error(message))).toBe(expected);
   });
 
   test("failed usage polls are negatively cached and cleared by clearAgyQuotaCache", async () => {
     const { fetchAgyQuotaStructured } = await import("../src/binary.js");
-    const previousAgyBin = process.env.AGY_BIN;
+    const restore = snapshotEnv(["AGY_BIN"]);
     process.env.AGY_BIN = process.execPath;
     let spawns = 0;
     const usageRunner = async (args: readonly string[]): Promise<string> => {
@@ -810,8 +804,7 @@ describe("agy usage quota fetch fallbacks", () => {
       expect(spawns).toBe(2);
     } finally {
       clearAgyQuotaCache();
-      if (previousAgyBin === undefined) delete process.env.AGY_BIN;
-      else process.env.AGY_BIN = previousAgyBin;
+      restore();
     }
   });
 });
@@ -1360,103 +1353,57 @@ propTest(
     }));
 
     if (scenario === "unmatched-tool-in-prefix") {
-      const prefixWithUnmatched = [
+      const prior = [
         ...prefix,
-        {
-          role: "assistant",
-          content: [{ type: "tool-call", toolCallId: "tc_unmatched", toolName: "read", input: { path: "a.ts" } }],
-        },
+        { role: "assistant", content: [{ type: "tool-call", toolCallId: "tc_unmatched", toolName: "read", input: { path: "a.ts" } }] },
         { role: "user", content: [{ type: "text", text: "follow up" }] },
       ];
-      const saved = fingerprintPromptGroups(prefixWithUnmatched).map(({ hash, role }) => ({ hash, role }));
-      expect(decideHistorySync([...prefixWithUnmatched, ...partials], saved, { interrupted: true })).toEqual({
-        kind: "changed",
-      });
+      expect(decideHistorySync([...prior, ...partials], savedCheckpoints(prior), { interrupted: true })).toEqual({ kind: "changed" });
       return;
     }
-
-    const saved = fingerprintPromptGroups(prefix).map(({ hash, role }) => ({ hash, role }));
-
-    if (scenario === "trailing-text-only") {
-      expect(decideHistorySync([...prefix, ...partials], saved, { interrupted: true })).toEqual({ kind: "continue" });
-      expect(decideHistorySync([...prefix, ...partials], saved)).toEqual({
-        kind: "catch-up",
-        deltaStart: prefix.length,
-      });
-      return;
-    }
-
-    if (scenario === "external-after-partial") {
-      const prior = [
-        ...prefix,
-        ...partials,
-        { role: "user", content: [{ type: "text", text: "external follow-up" }] },
-        { role: "assistant", content: [{ type: "text", text: "external reply" }] },
-      ];
-      expect(decideHistorySync(prior, saved, { interrupted: true })).toEqual({
-        kind: "catch-up",
-        deltaStart: prefix.length + partials.length,
-      });
-      return;
-    }
-
-    if (scenario === "partial-with-unmatched-tool-call") {
-      const partialWithTool = {
-        role: "assistant",
-        content: [
-          { type: "text", text: "running tool..." },
-          { type: "tool-call", toolCallId: "tc_1", toolName: "read", input: { path: "README.md" } },
+    const saved = savedCheckpoints(prefix);
+    const toolCall = (toolCallId: string) => ({ type: "tool-call", toolCallId, toolName: "read", input: { path: "README.md" } });
+    const toolResult = (toolCallId: string, output: unknown) => ({ type: "tool-result", toolCallId, toolName: "read", output });
+    const acpToolMsg = (toolCallId: string, output: unknown) =>
+      acpAssistant([{ ...toolCall(toolCallId), providerExecuted: true }, toolResult(toolCallId, output)]);
+    const cases: Record<string, { prior: any[]; expected: unknown; plain?: unknown }> = {
+      "trailing-text-only": {
+        prior: [...prefix, ...partials],
+        expected: { kind: "continue" },
+        plain: { kind: "catch-up", deltaStart: prefix.length },
+      },
+      "external-after-partial": {
+        prior: [
+          ...prefix,
+          ...partials,
+          { role: "user", content: [{ type: "text", text: "external follow-up" }] },
+          { role: "assistant", content: [{ type: "text", text: "external reply" }] },
         ],
-      };
-      expect(decideHistorySync([...prefix, partialWithTool], saved, { interrupted: true })).toEqual({
-        kind: "changed",
-      });
+        expected: { kind: "catch-up", deltaStart: prefix.length + partials.length },
+      },
+      "partial-with-unmatched-tool-call": {
+        prior: [...prefix, { role: "assistant", content: [{ type: "text", text: "running tool..." }, toolCall("tc_1")] }],
+        expected: { kind: "changed" },
+      },
+      "partial-with-matched-acp-tool": {
+        prior: [...prefix, acpToolMsg("tc_2", { status: "cancelled" })],
+        expected: { kind: "changed" },
+      },
+      "partial-with-completed-acp-tool": {
+        prior: [...prefix, acpToolMsg("tc_4", { status: "completed", ok: true })],
+        expected: { kind: "continue" },
+      },
+      "partial-with-separate-tool-result": {
+        prior: [...prefix, { role: "assistant", content: [toolCall("tc_3")] }, { role: "tool", content: [toolResult("tc_3", "ok")] }],
+        expected: { kind: "changed" },
+      },
+    };
+    if (scenario !== "mutated-prefix") {
+      const c = cases[scenario];
+      expect(decideHistorySync(c.prior, saved, { interrupted: true })).toEqual(c.expected);
+      if (c.plain !== undefined) expect(decideHistorySync(c.prior, saved)).toEqual(c.plain);
       return;
     }
-
-    if (scenario === "partial-with-matched-acp-tool") {
-      const acpPartialWithMatchedTool = {
-        role: "assistant",
-        providerMetadata: { "agy-client": { acp: true } },
-        content: [
-          { type: "tool-call", toolCallId: "tc_2", toolName: "read", input: { path: "README.md" }, providerExecuted: true },
-          { type: "tool-result", toolCallId: "tc_2", toolName: "read", output: { status: "cancelled" } },
-        ],
-      };
-      expect(decideHistorySync([...prefix, acpPartialWithMatchedTool], saved, { interrupted: true })).toEqual({
-        kind: "changed",
-      });
-      return;
-    }
-
-    if (scenario === "partial-with-completed-acp-tool") {
-      const acpPartialWithCompletedTool = {
-        role: "assistant",
-        providerMetadata: { "agy-client": { acp: true } },
-        content: [
-          { type: "tool-call", toolCallId: "tc_4", toolName: "read", input: { path: "README.md" }, providerExecuted: true },
-          { type: "tool-result", toolCallId: "tc_4", toolName: "read", output: { status: "completed", ok: true } },
-        ],
-      };
-      expect(decideHistorySync([...prefix, acpPartialWithCompletedTool], saved, { interrupted: true })).toEqual({
-        kind: "continue",
-      });
-      return;
-    }
-
-    if (scenario === "partial-with-separate-tool-result") {
-      const prior = [
-        ...prefix,
-        {
-          role: "assistant",
-          content: [{ type: "tool-call", toolCallId: "tc_3", toolName: "read", input: { path: "README.md" } }],
-        },
-        { role: "tool", content: [{ type: "tool-result", toolCallId: "tc_3", toolName: "read", output: "ok" }] },
-      ];
-      expect(decideHistorySync(prior, saved, { interrupted: true })).toEqual({ kind: "changed" });
-      return;
-    }
-
     const mutated = prefix.map((msg, index) =>
       index === 0 ? { ...msg, content: [{ type: "text", text: `${msg.content[0].text} edited` }] } : msg,
     );
@@ -1783,20 +1730,15 @@ test("buildThinPromptBlocks supports inline audio, embedded audio/video resource
 
 test("buildThinPromptBlocks accepts 15 MiB inline PDF, audio, and video under ACP media caps", () => {
   const payload = "A".repeat(20_971_520);
-  const pdf = buildThinPromptBlocks([mediaPrompt("big.pdf", "application/pdf", `data:application/pdf;base64,${payload}`)]);
-  expect(pdf).toHaveLength(1);
-  expect(pdf[0]?.type).toBe("resource");
-  expect((pdf[0] as { resource: { blob?: string } }).resource.blob?.length).toBe(20_971_520);
-
-  const audio = buildThinPromptBlocks([mediaPrompt("big.mp3", "audio/mpeg", `data:audio/mpeg;base64,${payload}`)], { audio: true });
-  expect(audio).toHaveLength(1);
-  expect(audio[0]?.type).toBe("audio");
-  expect((audio[0] as { data?: string }).data?.length).toBe(20_971_520);
-
-  const video = buildThinPromptBlocks([mediaPrompt("big.mp4", "video/mp4", `data:video/mp4;base64,${payload}`)]);
-  expect(video).toHaveLength(1);
-  expect(video[0]?.type).toBe("resource");
-  expect((video[0] as { resource: { blob?: string } }).resource.blob?.length).toBe(20_971_520);
+  for (const [filename, mediaType, options, type, field] of [
+    ["big.pdf", "application/pdf", {}, "resource", "blob"], ["big.mp3", "audio/mpeg", { audio: true }, "audio", "data"], ["big.mp4", "video/mp4", {}, "resource", "blob"],
+  ] as const) {
+    const blocks = buildThinPromptBlocks([mediaPrompt(filename, mediaType, `data:${mediaType};base64,${payload}`)], options);
+    expect(blocks).toHaveLength(1);
+    expect(blocks[0]?.type).toBe(type);
+    const value = field === "data" ? (blocks[0] as { data?: string }).data : (blocks[0] as { resource: { blob?: string } }).resource.blob;
+    expect(value?.length).toBe(20_971_520);
+  }
 });
 
 test("buildThinPromptBlocks rejects single inline image and PDF over the per-item ACP cap with a notice", () => {
@@ -2197,58 +2139,34 @@ propTest(
       prefixMessages: window.prefixMessages,
     };
 
-    if (scenario === "valid") {
-      expect(decideHistorySync(prompt, window.checkpoints, options)).toEqual({ kind: "continue" });
-      return;
-    }
-    if (scenario === "continueTail") {
-      const extended = [
-        ...prompt,
-        { role: "assistant", providerMetadata: { "agy-client": { acp: true } }, content: [{ type: "text", text: "extra acp" }] },
-      ];
-      expect(decideHistorySync(extended, window.checkpoints, options)).toEqual({ kind: "continue" });
-      return;
-    }
-    if (scenario === "externalTail") {
-      const extended = [
-        ...prompt,
-        { role: "user", content: [{ type: "text", text: "external user" }] },
-        { role: "assistant", content: [{ type: "text", text: "external reply" }] },
-      ];
-      expect(decideHistorySync(extended, window.checkpoints, options)).toEqual({ kind: "catch-up", deltaStart: prompt.length });
-      return;
-    }
-    if (scenario === "mutatePrefix") {
-      const userIndex = withSystem ? 1 : 0;
-      const mutated = prompt.map((msg, index) =>
-        index === userIndex ? { ...msg, content: [{ type: "text", text: "tampered" }] } : msg,
-      );
-      expect(decideHistorySync(mutated, window.checkpoints, options)).toEqual({ kind: "changed" });
-      return;
-    }
-    if (scenario === "mutateWindow") {
-      const mutated = prompt.map((msg, index) =>
-        index === prompt.length - 1 ? { ...msg, content: [{ type: "text", text: "changed reply" }] } : msg,
-      );
-      expect(decideHistorySync(mutated, window.checkpoints, options)).toEqual({ kind: "changed" });
-      return;
-    }
-    if (scenario === "badDigest") {
-      const badDigest = options.prefixDigest.slice(0, -1) + (options.prefixDigest.endsWith("0") ? "1" : "0");
-      expect(decideHistorySync(prompt, window.checkpoints, { ...options, prefixDigest: badDigest })).toEqual({ kind: "changed" });
-      return;
-    }
-    if (scenario === "zeroPrefixMessages") {
-      expect(decideHistorySync(prompt, window.checkpoints, { ...options, prefixMessages: 0 })).toEqual({ kind: "changed" });
-      return;
-    }
-    if (scenario === "oversizedPrefixMessages") {
-      expect(decideHistorySync(prompt, window.checkpoints, { ...options, prefixMessages: 2 * turns + 1 })).toEqual({
-        kind: "changed",
-      });
-      return;
-    }
-    expect(decideHistorySync(prompt, [], options)).toEqual({ kind: "untracked" });
+    const cases: Record<string, { prompt?: any[]; saved?: typeof window.checkpoints; options?: typeof options; expected: unknown }> = {
+      valid: { expected: { kind: "continue" } },
+      continueTail: {
+        prompt: [...prompt, { role: "assistant", providerMetadata: { "agy-client": { acp: true } }, content: [{ type: "text", text: "extra acp" }] }],
+        expected: { kind: "continue" },
+      },
+      externalTail: {
+        prompt: [...prompt, { role: "user", content: [{ type: "text", text: "external user" }] }, { role: "assistant", content: [{ type: "text", text: "external reply" }] }],
+        expected: { kind: "catch-up", deltaStart: prompt.length },
+      },
+      mutatePrefix: {
+        prompt: prompt.map((msg, index) => (index === (withSystem ? 1 : 0) ? { ...msg, content: [{ type: "text", text: "tampered" }] } : msg)),
+        expected: { kind: "changed" },
+      },
+      mutateWindow: {
+        prompt: prompt.map((msg, index) => (index === prompt.length - 1 ? { ...msg, content: [{ type: "text", text: "changed reply" }] } : msg)),
+        expected: { kind: "changed" },
+      },
+      badDigest: {
+        options: { ...options, prefixDigest: options.prefixDigest.slice(0, -1) + (options.prefixDigest.endsWith("0") ? "1" : "0") },
+        expected: { kind: "changed" },
+      },
+      zeroPrefixMessages: { options: { ...options, prefixMessages: 0 }, expected: { kind: "changed" } },
+      oversizedPrefixMessages: { options: { ...options, prefixMessages: 2 * turns + 1 }, expected: { kind: "changed" } },
+      emptySaved: { saved: [], expected: { kind: "untracked" } },
+    };
+    const c = cases[scenario];
+    expect(decideHistorySync(c.prompt ?? prompt, c.saved ?? window.checkpoints, c.options ?? options)).toEqual(c.expected);
   }),
 );
 
@@ -2469,26 +2387,25 @@ const withWindowsAgyEnv = async (
   }) => unknown,
 ) => {
   clearAgyBinaryCache();
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   const realNow = Date.now;
   let now = 1_000_000;
   Date.now = () => now;
-  const emptyHome = path.join(root, "empty-home");
-  fs.mkdirSync(emptyHome, { recursive: true });
-  fs.mkdirSync(path.join(root, "empty-local"), { recursive: true });
-  const dir = (name: string) => {
-    const value = path.join(root, name);
-    fs.mkdirSync(value, { recursive: true });
-    return value;
-  };
-  const env = (pathValue: string, extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv =>
-    windowsLookupEnv(root, pathValue, ".EXE", extra);
   try {
-    await run({ dir, env, clock: { advance: (ms: number) => { now += ms; } } });
+    await withTempDir(prefix, async (root) => {
+      fs.mkdirSync(path.join(root, "empty-home"), { recursive: true });
+      fs.mkdirSync(path.join(root, "empty-local"), { recursive: true });
+      const dir = (name: string) => {
+        const value = path.join(root, name);
+        fs.mkdirSync(value, { recursive: true });
+        return value;
+      };
+      const env = (pathValue: string, extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv =>
+        windowsLookupEnv(root, pathValue, ".EXE", extra);
+      await run({ dir, env, clock: { advance: (ms: number) => { now += ms; } } });
+    });
   } finally {
     Date.now = realNow;
     clearAgyBinaryCache();
-    fs.rmSync(root, { recursive: true, force: true });
   }
 };
 
@@ -2828,6 +2745,13 @@ describe("groupHash single-canonical digests and incremental fingerprint extensi
     return createHash("sha256").update(`{"members":[${sortedCanonical.join(",")}],"role":${JSON.stringify(role)}}`).digest("hex");
   };
   const membersFor = (texts: readonly string[]) => texts.map((text) => [{ type: "text", text }]);
+  const expectCanonicalUserGroup = (texts: readonly string[]) => {
+    const prompt = texts.map((text) => userMessage(text));
+    const members = membersFor(texts);
+    const expectedHash = legacyGroupHash("user", members);
+    expect(directGroupHash("user", members)).toBe(expectedHash);
+    return { prompt, expectedHash, expected: [{ hash: expectedHash, role: "user", start: 0, end: texts.length }] };
+  };
 
   test("group hashes are bit-for-bit identical to the legacy sha256Hex({role, members}) digest across roles and nested keys", () => {
     const nestedInput = { z: 1, nested: { b: 2, a: [{ y: true, x: null }] }, a: "first" };
@@ -2864,11 +2788,7 @@ describe("groupHash single-canonical digests and incremental fingerprint extensi
   test("consecutive user groups match canonical hashes for k=1, k=5, and k=60 without a saved prefix", () => {
     for (const k of [1, 5, 60]) {
       const texts = Array.from({ length: k }, (_, i) => `u-${String(k - 1 - i).padStart(2, "0")}`);
-      const prompt = texts.map((text) => userMessage(text));
-      const members = membersFor(texts);
-      const expectedHash = legacyGroupHash("user", members);
-      expect(directGroupHash("user", members)).toBe(expectedHash);
-      const expected = [{ hash: expectedHash, role: "user", start: 0, end: k }];
+      const { prompt, expected } = expectCanonicalUserGroup(texts);
       expect(fingerprintPromptGroups(prompt)).toEqual(expected);
       expect(fingerprintPromptGroups(prompt, [])).toEqual(expected);
     }
@@ -2876,12 +2796,7 @@ describe("groupHash single-canonical digests and incremental fingerprint extensi
 
   test("consecutive user groups match canonical hashes with unsorted and duplicate members and a non-matching saved prefix", () => {
     const texts = ["zebra", "alpha", "zebra", "middle", "alpha", "zebra"];
-    const prompt = texts.map((text) => userMessage(text));
-    const members = membersFor(texts);
-    const expectedHash = legacyGroupHash("user", members);
-    expect(directGroupHash("user", members)).toBe(expectedHash);
-    const expected = [{ hash: expectedHash, role: "user", start: 0, end: texts.length }];
-    expect(fingerprintPromptGroups(prompt)).toEqual(expected);
+    const { prompt, expected, expectedHash } = expectCanonicalUserGroup(texts);
     expect(fingerprintPromptGroups([...texts].reverse().map((text) => userMessage(text)))).toEqual(expected);
     expect(fingerprintPromptGroups(prompt, [{ hash: "0".repeat(64), role: "user" }])).toEqual(expected);
     expect(fingerprintPromptGroups(prompt, [{ hash: expectedHash, role: "assistant" }])).toEqual(expected);
@@ -2889,14 +2804,10 @@ describe("groupHash single-canonical digests and incremental fingerprint extensi
 
   test("a saved user prefix that splits a consecutive run mid-way preserves both group hashes", () => {
     const texts = ["zebra", "alpha", "zebra", "middle", "alpha"];
-    const prompt = texts.map((text) => userMessage(text));
-    const firstMembers = membersFor(texts.slice(0, 2));
-    const restMembers = membersFor(texts.slice(2));
-    const firstHash = legacyGroupHash("user", firstMembers);
-    expect(directGroupHash("user", firstMembers)).toBe(firstHash);
-    expect(fingerprintPromptGroups(prompt, [{ hash: firstHash, role: "user" }])).toEqual([
+    const { expectedHash: firstHash } = expectCanonicalUserGroup(texts.slice(0, 2));
+    expect(fingerprintPromptGroups(texts.map((text) => userMessage(text)), [{ hash: firstHash, role: "user" }])).toEqual([
       { hash: firstHash, role: "user", start: 0, end: 2 },
-      { hash: legacyGroupHash("user", restMembers), role: "user", start: 2, end: texts.length },
+      { hash: legacyGroupHash("user", membersFor(texts.slice(2))), role: "user", start: 2, end: texts.length },
     ]);
   });
 
@@ -3711,32 +3622,21 @@ describe("decideHistorySync slice-free tool-call boundary checks", () => {
       return { arr, getPrefixSliceCalls: () => prefixSliceCalls };
     };
 
-    const cont = wrapNoPrefixSlice([...base]);
-    expect(decideHistorySync(cont.arr, saved.checkpoints)).toEqual({ kind: "continue" });
-    expect(cont.getPrefixSliceCalls()).toBe(0);
-
-    const catchUp = wrapNoPrefixSlice([...base, u2]);
-    expect(decideHistorySync(catchUp.arr, saved.checkpoints)).toEqual({ kind: "catch-up", deltaStart: base.length });
-    expect(catchUp.getPrefixSliceCalls()).toBe(0);
-
-    const pendingInDelta = wrapNoPrefixSlice([...base, a3, u2]);
-    expect(decideHistorySync(pendingInDelta.arr, saved.checkpoints)).toEqual({ kind: "changed" });
-    expect(pendingInDelta.getPrefixSliceCalls()).toBe(0);
-
     const a4 = acpAssistant([{ type: "tool-call", toolCallId: "tc-2", toolName: "read", input: {} }, { type: "tool-result", toolCallId: "tc-2", output: { type: "text", value: "ok2" } }]);
-    const balancedTrailing = wrapNoPrefixSlice([...base, a4]);
-    expect(decideHistorySync(balancedTrailing.arr, saved.checkpoints)).toEqual({ kind: "continue" });
-    expect(balancedTrailing.getPrefixSliceCalls()).toBe(0);
-
-    const pendingAtEnd = wrapNoPrefixSlice([...base, a3]);
-    expect(decideHistorySync(pendingAtEnd.arr, saved.checkpoints)).toEqual({ kind: "changed" });
-    expect(pendingAtEnd.getPrefixSliceCalls()).toBe(0);
-
     const pendingInPrefix = [u1, a1];
-    const prefixSaved = buildHistoryCheckpointWindow(pendingInPrefix);
-    const prefixWrapped = wrapNoPrefixSlice([...pendingInPrefix]);
-    expect(decideHistorySync(prefixWrapped.arr, prefixSaved.checkpoints)).toEqual({ kind: "changed" });
-    expect(prefixWrapped.getPrefixSliceCalls()).toBe(0);
+    const cases: Array<[any[], typeof saved, unknown]> = [
+      [[...base], saved, { kind: "continue" }],
+      [[...base, u2], saved, { kind: "catch-up", deltaStart: base.length }],
+      [[...base, a3, u2], saved, { kind: "changed" }],
+      [[...base, a4], saved, { kind: "continue" }],
+      [[...base, a3], saved, { kind: "changed" }],
+      [[...pendingInPrefix], buildHistoryCheckpointWindow(pendingInPrefix), { kind: "changed" }],
+    ];
+    for (const [messages, window, expected] of cases) {
+      const wrapped = wrapNoPrefixSlice(messages);
+      expect(decideHistorySync(wrapped.arr, window.checkpoints)).toEqual(expected);
+      expect(wrapped.getPrefixSliceCalls()).toBe(0);
+    }
   });
 });
 
@@ -3903,16 +3803,15 @@ const deferred = () => {
   return { promise, resolve };
 };
 const useProcessExecPathAgyBin = () => {
-  let prevAgyBin: string | undefined;
+  let restore: () => void = () => {};
   beforeEach(() => {
-    prevAgyBin = process.env.AGY_BIN;
+    restore = snapshotEnv(["AGY_BIN"]);
     process.env.AGY_BIN = process.execPath;
     clearAgyQuotaCache();
   });
   afterEach(() => {
     clearAgyQuotaCache();
-    if (prevAgyBin === undefined) delete process.env.AGY_BIN;
-    else process.env.AGY_BIN = prevAgyBin;
+    restore();
   });
 };
 
@@ -4052,25 +3951,21 @@ describe("binary quota cache", () => {
   });
 
   test("renders informational-only plans and non-TSV response text as a readable quota section", async () => {
-    const infoPayload = JSON.stringify({ command: { data: { groups: [
-      { name: "Workspace", description: "Workspace plan includes managed model access.", buckets: [] },
-    ] } } });
-    const infoSnapshot = await fetchAgyQuotaStructured(quotaRequest({
-      apiKey: "info-key", agyVersion: "1.5.29", cacheTtlMs: 0, nowMs: () => 2_000, usageRunner: async () => infoPayload,
-    }));
-    expect(infoSnapshot.buckets).toEqual([]);
-    expect(infoSnapshot.text).toContain("## Antigravity Quota");
-    expect(infoSnapshot.text).toContain("### Workspace");
-    expect(infoSnapshot.text).toContain("Workspace plan includes managed model access.");
-    expect(infoSnapshot.text).not.toContain("No Antigravity quota data available.");
-
-    const responseSnapshot = await fetchAgyQuotaStructured(quotaRequest({
-      apiKey: "response-key", agyVersion: "1.5.29", cacheTtlMs: 0, nowMs: () => 3_000,
-      usageRunner: async () => JSON.stringify({ response: "Team plan: unlimited standard usage." }),
-    }));
-    expect(responseSnapshot.buckets).toEqual([]);
-    expect(responseSnapshot.text).toContain("## Antigravity Quota");
-    expect(responseSnapshot.text).toContain("Team plan: unlimited standard usage.");
+    const cases: Array<[string, string, number, string[]]> = [
+      ["info-key", JSON.stringify({ command: { data: { groups: [
+        { name: "Workspace", description: "Workspace plan includes managed model access.", buckets: [] },
+      ] } } }), 2_000, ["### Workspace", "Workspace plan includes managed model access."]],
+      ["response-key", JSON.stringify({ response: "Team plan: unlimited standard usage." }), 3_000, ["Team plan: unlimited standard usage."]],
+    ];
+    for (const [apiKey, payload, nowMs, fragments] of cases) {
+      const snapshot = await fetchAgyQuotaStructured(quotaRequest({
+        apiKey, agyVersion: "1.5.29", cacheTtlMs: 0, nowMs: () => nowMs, usageRunner: async () => payload,
+      }));
+      expect(snapshot.buckets).toEqual([]);
+      expect(snapshot.text).toContain("## Antigravity Quota");
+      for (const fragment of fragments) expect(snapshot.text).toContain(fragment);
+      if (apiKey === "info-key") expect(snapshot.text).not.toContain("No Antigravity quota data available.");
+    }
   });
 
   test("getLastSeenAgyQuota honors maxAgeMs and evicts stale entries", async () => {
@@ -4247,7 +4142,7 @@ const pbtBinaryUsageCaseGen = gen.oneOf(pbtJsonUsageCaseGen, pbtTsvUsageCaseGen,
 propTest(
   "fetchAgyQuotaStructured never throws unhandled parser errors on arbitrary usage output and parses valid JSON/TSV rows to finite percents in [0, 100]",
   property(pbtBinaryUsageCaseGen, async (c) => {
-    const previousAgyBin = process.env.AGY_BIN;
+    const restore = snapshotEnv(["AGY_BIN"]);
     process.env.AGY_BIN = process.execPath;
     clearAgyBinaryCache();
     clearAgyQuotaCache();
@@ -4305,8 +4200,7 @@ propTest(
     } finally {
       clearAgyQuotaCache();
       clearAgyBinaryCache();
-      if (previousAgyBin === undefined) delete process.env.AGY_BIN;
-      else process.env.AGY_BIN = previousAgyBin;
+      restore();
     }
   }).example([
     {
@@ -4566,9 +4460,7 @@ describe("bridges perf and parity regressions", () => {
   });
 });
 
-describe("acp core and binary regression fixes", () => {
-  test("AcpProcess authenticate resolves process env under partial overlay and honors explicit gemini-api-key", async () => {
-    const script = `
+const ndjsonScript = (body: string) => `
 let buf = "";
 process.stdin.setEncoding("utf8");
 process.stdin.on("data", (chunk) => {
@@ -4579,14 +4471,17 @@ process.stdin.on("data", (chunk) => {
     buf = buf.slice(nl + 1);
     if (!line.trim()) continue;
     const msg = JSON.parse(line);
-    if (msg.method === "authenticate") {
-      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { methodId: msg.params.methodId } }) + "\\n");
-    }
+${body}
   }
 });
 `;
-    const savedKey = process.env.GEMINI_API_KEY;
-    const savedMethod = process.env.ANTIGRAVITY_ACP_AUTH_METHOD;
+
+describe("acp core and binary regression fixes", () => {
+  test("AcpProcess authenticate resolves process env under partial overlay and honors explicit gemini-api-key", async () => {
+    const script = ndjsonScript(`    if (msg.method === "authenticate") {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { methodId: msg.params.methodId } }) + "\\n");
+    }`);
+    const restore = snapshotEnv(["GEMINI_API_KEY", "ANTIGRAVITY_ACP_AUTH_METHOD"]);
     let proc: AcpProcess | undefined;
     try {
       process.env.GEMINI_API_KEY = "process-key";
@@ -4597,10 +4492,7 @@ process.stdin.on("data", (chunk) => {
       expect(await proc.authenticate("gemini-api-key")).toEqual({ methodId: "gemini-api-key" });
     } finally {
       await proc?.dispose(0);
-      if (savedKey === undefined) delete process.env.GEMINI_API_KEY;
-      else process.env.GEMINI_API_KEY = savedKey;
-      if (savedMethod === undefined) delete process.env.ANTIGRAVITY_ACP_AUTH_METHOD;
-      else process.env.ANTIGRAVITY_ACP_AUTH_METHOD = savedMethod;
+      restore();
     }
   });
 
@@ -4877,26 +4769,12 @@ describe("upstream error and data URL regressions (B16/B17/B18)", () => {
 
 describe("AcpProcess closeSession failure signal", () => {
   test("returns false when session/close rejects or times out and returns the result on success", async () => {
-    const script = `
-let buf = "";
-process.stdin.setEncoding("utf8");
-process.stdin.on("data", (chunk) => {
-  buf += chunk;
-  let nl;
-  while ((nl = buf.indexOf("\\n")) !== -1) {
-    const line = buf.slice(0, nl);
-    buf = buf.slice(nl + 1);
-    if (!line.trim()) continue;
-    const msg = JSON.parse(line);
-    if (msg.method !== "session/close") continue;
+    const script = ndjsonScript(`    if (msg.method !== "session/close") continue;
     if (msg.params.sessionId === "hang") continue;
     const reply = msg.params.sessionId === "fail"
       ? { jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "close failed" } }
       : { jsonrpc: "2.0", id: msg.id, result: { closed: msg.params.sessionId } };
-    process.stdout.write(JSON.stringify(reply) + "\\n");
-  }
-});
-`;
+    process.stdout.write(JSON.stringify(reply) + "\\n");`);
     const proc = new AcpProcess({ command: process.execPath, args: ["-e", script] });
     try {
       await expect(proc.closeSession("fail", 500)).resolves.toBe(false);
@@ -4909,16 +4787,6 @@ process.stdin.on("data", (chunk) => {
 });
 
 describe("B5 and B15 acp/binary regressions", () => {
-  const snapshotEnv = (keys: readonly string[]) => {
-    const saved = keys.map((key) => [key, process.env[key]] as const);
-    return () => {
-      for (const [key, value] of saved) {
-        if (value === undefined) delete process.env[key];
-        else process.env[key] = value;
-      }
-    };
-  };
-
   const acpSecretCases = [
     { name: "process env fallback", source: "process" as const, apiKey: undefined },
     { name: "options env overlay fallback", source: "overlay" as const, apiKey: undefined },
@@ -4929,27 +4797,13 @@ describe("B5 and B15 acp/binary regressions", () => {
     const geminiKey = `gemini-fallback-secret-${c.source}-12345`;
     const googleKey = `google-fallback-secret-${c.source}-67890`;
     const expectedSecrets = [c.apiKey ?? geminiKey, googleKey];
-    const script = `
-let buf = "";
-process.stdin.setEncoding("utf8");
-process.stdin.on("data", (chunk) => {
-  buf += chunk;
-  let nl;
-  while ((nl = buf.indexOf("\\n")) !== -1) {
-    const line = buf.slice(0, nl);
-    buf = buf.slice(nl + 1);
-    if (!line.trim()) continue;
-    const msg = JSON.parse(line);
-    if (msg.method === "echo") {
+    const script = ndjsonScript(`    if (msg.method === "echo") {
       const keys = [process.env.GEMINI_API_KEY, process.env.GOOGLE_API_KEY].join(" ");
       process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "echo " + keys, data: { leaked: keys } } }) + "\\n");
     } else if (msg.method === "crash") {
       process.stderr.write("stderr " + process.env.GEMINI_API_KEY + " " + process.env.GOOGLE_API_KEY + "\\n");
       process.exit(1);
-    }
-  }
-});
-`;
+    }`);
     let exitTail: string | undefined;
     let proc: AcpProcess | undefined;
     try {
