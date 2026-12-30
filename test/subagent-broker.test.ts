@@ -6242,4 +6242,35 @@ describe("SubagentBroker B22-B23 regressions", () => {
       expect(event.effect).toBe("allow");
     });
   });
+
+  test("agent catalog invalidation drops stale in-flight discovery and next lookup fetches fresh agents", async () => {
+    await withHarness(async (harness, ctx) => {
+      const broker = brokerInternals(harness.broker);
+      let calls = 0;
+      let started = false;
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      ctx.agent.list = async () => {
+        calls += 1;
+        if (calls === 1) {
+          started = true;
+          await gate;
+          return { data: [{ id: "stale-agent", mode: "subagent", model: { providerID: "openai", id: "gpt-5.4" } }] };
+        }
+        return { data: [{ id: "fresh-agent", mode: "subagent", model: { providerID: "openai", id: "gpt-5.4" } }] };
+      };
+      const staleDiscovery = broker.discoverAgentCatalog(process.cwd());
+      await waitForCondition(() => started);
+      await harness.broker.handleEvent({ type: "agent.updated" });
+      release();
+      const stale = await staleDiscovery;
+      expect(stale.subagents.has("stale-agent")).toBe(true);
+      expect(broker.agentCatalogCache.size).toBe(0);
+      const fresh = await broker.discoverAgentCatalog(process.cwd());
+      expect(fresh.subagents.has("fresh-agent")).toBe(true);
+      expect(fresh.subagents.has("stale-agent")).toBe(false);
+      expect(calls).toBe(2);
+      expect(broker.agentCatalogCache.size).toBe(1);
+    });
+  });
 });

@@ -5,7 +5,7 @@ import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { promisify } from "node:util";
 import type { AcpHttpMcpServer } from "./code-mode-config.js";
-import { scrubDeepValue, scrubSecrets } from "./security.mjs";
+import { fitsUtf8Bytes, scrubDeepValue, scrubSecrets } from "./security.mjs";
 
 export const MCP_SERVER_VERSION = "0.12.6";
 const MCP_MAX_STRING_ARG_CHARS = 512;
@@ -561,8 +561,12 @@ export class LoopbackMcpHttpServer<TCap extends McpSessionCapability> {
           if (reqSet.size === 0 && this.inFlightRequests.get(reqKey) === reqSet) this.inFlightRequests.delete(reqKey);
         }
       }
-    } catch {
-      jsonErr(500, "Internal server error");
+    } catch (err) {
+      let message = "Internal server error";
+      try {
+        if (typeof this.options.formatError === "function") message = scrubSecrets(this.options.formatError(err)) || message;
+      } catch {}
+      jsonErr(500, message);
     }
   }
 }
@@ -604,7 +608,7 @@ export function createNdjsonLineParser(
   const decoder = new StringDecoder("utf8"), maxBytes = options?.maxBytes, raw = options?.raw === true, maxChars = options?.maxLineChars;
   let chunks: string[] = [], pendingBytes = 0, pendingChars = 0;
   const utf8Bytes = (s: string) => Buffer.byteLength(s, "utf8");
-  const exceedsMax = (s: string, limit: number) => s.length > limit || (s.length * 3 > limit && utf8Bytes(s) > limit);
+  const exceedsMax = (s: string, limit: number) => s.length > limit || !fitsUtf8Bytes(s, limit);
   const reset = () => { chunks = []; pendingBytes = 0; pendingChars = 0; };
   const capTail = (s: string) => (maxChars !== undefined && s.length > maxChars ? s.slice(-maxChars) : s);
   const append = (s: string, accumulate = true) => {

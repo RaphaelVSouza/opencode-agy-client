@@ -9,7 +9,7 @@ import { terminateProcessTree } from "./binary.js";
 import {
   CODE_MODE_BACKGROUND_TIMEOUT_MS, CODE_MODE_CANCEL_TOOL_NAME, CODE_MODE_MAX_FILE_BYTES, CODE_MODE_MAX_FOREGROUND_TIMEOUT_MS,
   CODE_MODE_MAX_OUTPUT_BYTES, CODE_MODE_PLUGIN_TOOL_TARGET, CODE_MODE_SERVER_NAME,
-  CODE_MODE_TIMEOUT_MS, CODE_MODE_TOOL_NAME, getRootMcpNamespace, getSafeRootMcpNamespace, isReservedOrBuiltinMcpName, isSafeMcpIdentifier, normalizeCodeModeOptions, normalizeMcpNamespace, parseClampedTimeoutMs,
+  CODE_MODE_TIMEOUT_MS, CODE_MODE_TOOL_NAME, getRootMcpNamespace, getSafeRootMcpNamespace, isReservedOrBuiltinMcpNameVariant, isSafeMcpIdentifier, normalizeCodeModeOptions, normalizeMcpNamespace, parseClampedTimeoutMs,
   resolveCodeModeMcpTargets, resolveNodeBinaryAsync, resolveValidatedProxiedMcpCwd,
   type AcpHttpMcpServer, type CodeModeOptions, type CodeModeProxiedMcpTarget, type CodeModeStdioMcpTarget, type NormalizedCodeModeOptions,
 } from "./code-mode-config.js";
@@ -18,7 +18,7 @@ import {
   dispatchMcpRpc, isPlainRecord, mcpObjectSchema, mcpTextResult, normalizePathKey, realpathCanonical, revokeSessionCapability, setBoundedMapEntry, type McpSessionCapability,
 } from "./mcp-http.js";
 import { ACP_PROVIDER_ID } from "./prompt-guard.js";
-import { ANSI_ESCAPE_RE, CONTROL_CHAR_RE, SECRET_ENV_KEY_RE, buildSanitizedEnv, formatError, hasNonDriveColon, isPathInsideRoot, isSensitiveExternalPath, scrubDeepValue, scrubSecrets, suggestNames, toPosixPath, truncateUtf8 } from "./security.mjs";
+import { ANSI_ESCAPE_RE, CONTROL_CHAR_RE, SECRET_ENV_KEY_RE, buildSanitizedEnv, fitsUtf8Bytes, formatError, hasNonDriveColon, isPathInsideRoot, isSensitiveExternalPath, scrubDeepValue, scrubSecrets, suggestNames, toPosixPath, truncateUtf8 } from "./security.mjs";
 import { isVirtualSkillPath } from "./skill-bridge.js";
 import { buildCodeModeInstructionBlock } from "./session-tools.js";
 import { normalizeRecordedWorktrees } from "./worktree-bridge.js";
@@ -80,12 +80,6 @@ const CODE_MODE_MAX_WAIT_MS = 270_000;
 const CODE_MODE_DEFAULT_WAIT_MS = 120_000;
 const CODE_MODE_COMPLETED_JOB_TTL_MS = 5 * 60_000;
 const CODE_MODE_MAX_COMPLETED_JOBS = 128;
-function isBlockedBarePluginToolName(name: string): boolean {
-  const lower = name.trim().toLowerCase();
-  if (!lower) return true;
-  const root = getRootMcpNamespace(lower);
-  return [lower, root, lower.replace(/_/g, "-"), root.replace(/_/g, "-")].some(isReservedOrBuiltinMcpName);
-}
 function extractRegisteredNamespaces(tools: readonly RegisteredOpenCodeTool[]): string[] {
   const seen = new Set<string>();
   let hasEligibleBarePluginTool = false;
@@ -987,10 +981,9 @@ export class CodeModeHost {
   private reaperTimer?: ReturnType<typeof setInterval>; private lastResolvedNodeBinary?: string; private disposePromise?: Promise<void>;
   private websearchStateInitialized = false; private websearchEnabled = false; private websearchProviders: Array<{ readonly id: string; readonly name: string }> = []; private websearchRefreshSeq = 0; private websearchRefreshPromise?: Promise<boolean>;
   private readonly openCodeVirtualToolsCache = new LastKeyCache<McpToolRecord[]>();
-  private readonly toolDefinitionCache = new LastKeyCache<CodeModeToolDefinitionRecord>();
   private waitToolDefinitionCache?: { readonly definition: CodeModeToolDefinitionRecord };
   private cancelToolDefinitionCache?: { readonly definition: CodeModeToolDefinitionRecord };
-  private readonly instructionBlockCache = new LastKeyCache<string>();
+  private readonly derivedCatalogCache = new LastKeyCache<{ instructionBlock?: string; toolDefinition?: CodeModeToolDefinitionRecord }>();
   private readonly searchCatalogIdentityIds = new WeakMap<object, number>();
   private searchCatalogIdentitySeq = 0;
 
@@ -1025,7 +1018,7 @@ export class CodeModeHost {
     this.proxiedTargetsCache = undefined;
     this.registeredMcpToolsCache.clear();
     this.clearSearchCaches();
-    this.openCodeVirtualToolsCache.clear(); this.toolDefinitionCache.clear(); this.instructionBlockCache.clear();
+    this.openCodeVirtualToolsCache.clear(); this.derivedCatalogCache.clear();
   }
   updateOptions = (rawOptions: CodeModeOptions | undefined) => {
     this.limits = normalizeCodeModeOptions(rawOptions);
@@ -1167,11 +1160,15 @@ export class CodeModeHost {
     return [proxiedNames.join("\0"), openCodeNames.join("\0"), this.searchCatalogOptionsVersion, this.openCodeToolListVersion, this.isWebsearchEnabledNow() ? this.websearchProviders.map((p) => p.id).join(",") : ""].join("|");
   }
 
+  private derivedCatalogEntry(key: string) {
+    return this.derivedCatalogCache.get(key) ?? this.derivedCatalogCache.set(key, {});
+  }
+
   private getMemoizedInstructionBlock = (): string => {
     const proxiedNames = this.getProxiedMcpNames(), openCodeNames = this.getOpenCodeToolNames();
-    const key = this.catalogCacheKey(proxiedNames, openCodeNames), cached = this.instructionBlockCache.get(key);
-    if (cached !== undefined) return cached;
-    return this.instructionBlockCache.set(key, buildCodeModeInstructionBlock(proxiedNames, openCodeNames));
+    const entry = this.derivedCatalogEntry(this.catalogCacheKey(proxiedNames, openCodeNames));
+    if (entry.instructionBlock === undefined) entry.instructionBlock = buildCodeModeInstructionBlock(proxiedNames, openCodeNames);
+    return entry.instructionBlock;
   };
 
   async buildMcpServer(sessionID: string, cwd: string): Promise<AcpHttpMcpServer | undefined> {
@@ -1260,8 +1257,8 @@ export class CodeModeHost {
   }
 
   private buildToolDefinition = (proxiedNames: readonly string[]): CodeModeToolDefinitionRecord => {
-    const openCodeNames = this.getOpenCodeToolNames(), cacheKey = this.catalogCacheKey(proxiedNames, openCodeNames), cachedDefinition = this.toolDefinitionCache.get(cacheKey);
-    if (cachedDefinition) return cachedDefinition;
+    const openCodeNames = this.getOpenCodeToolNames(), entry = this.derivedCatalogEntry(this.catalogCacheKey(proxiedNames, openCodeNames));
+    if (entry.toolDefinition) return entry.toolDefinition;
     const definition = {
     name: CODE_MODE_TOOL_NAME, title: "Code Mode", description:
       "Execute read-only JavaScript for batched exploration and lookup. Use `return` or a final expression for a compact JSON-serializable value. Send plain JavaScript without markdown code fences or JSON wrappers; erasable TypeScript syntax is accepted. `sessionID` is a read-only global. " +
@@ -1283,7 +1280,7 @@ export class CodeModeHost {
     }, ["code"]) },
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
     };
-    return this.toolDefinitionCache.set(cacheKey, definition);
+    return (entry.toolDefinition = definition);
   };
 
   private buildCancelToolDefinition = (): CodeModeToolDefinitionRecord => {
@@ -1334,15 +1331,12 @@ export class CodeModeHost {
     const compact = JSON.stringify(payload);
     let text = compact;
     if (compact.length * 3 > CODE_MODE_PRETTY_THRESHOLD_BYTES) {
-      const compactBytes = compact.length > CODE_MODE_MAX_OUTPUT_BYTES ? compact.length : Buffer.byteLength(compact, "utf8");
-      if (compactBytes > CODE_MODE_MAX_OUTPUT_BYTES) {
+      if (!fitsUtf8Bytes(compact, CODE_MODE_MAX_OUTPUT_BYTES)) {
         return mcpTextResult(JSON.stringify({ error: `Code Mode result exceeds the ${CODE_MODE_MAX_OUTPUT_BYTES}-byte output limit` }), true);
       }
-      if (compactBytes > CODE_MODE_PRETTY_THRESHOLD_BYTES && payload !== null && typeof payload === "object") {
+      if ((compact.length > CODE_MODE_PRETTY_THRESHOLD_BYTES || Buffer.byteLength(compact, "utf8") > CODE_MODE_PRETTY_THRESHOLD_BYTES) && payload !== null && typeof payload === "object") {
         const pretty = JSON.stringify(payload, null, 2);
-        if (pretty.length <= CODE_MODE_MAX_OUTPUT_BYTES && (pretty.length * 3 <= CODE_MODE_MAX_OUTPUT_BYTES || Buffer.byteLength(pretty, "utf8") <= CODE_MODE_MAX_OUTPUT_BYTES)) {
-          text = pretty;
-        }
+        if (fitsUtf8Bytes(pretty, CODE_MODE_MAX_OUTPUT_BYTES)) text = pretty;
       }
     }
     return mcpTextResult(scrubSecrets(text, cachedSecrets ?? this.collectProxiedEnvSecrets()), isError);
@@ -1519,7 +1513,7 @@ export class CodeModeHost {
       if (/[\x00-\x1f\x7f]/.test(rawToolName)) continue;
       const baseName = rawToolName.trim();
       if (!baseName || !isSafeMcpIdentifier(baseName)) continue;
-      if (isPluginToolTarget && isBlockedBarePluginToolName(baseName)) continue;
+      if (isPluginToolTarget && isReservedOrBuiltinMcpNameVariant(baseName)) continue;
       const annotations = toolAnnotations ?? cachedAnnotations?.get(baseName);
       const readOnly = isReadOnlyMcpTool({ name: tool.name, annotations });
       const toolNs = typeof tool.options?.namespace === "string" ? tool.options.namespace.trim() : "";
@@ -1902,7 +1896,7 @@ export class CodeModeHost {
       }
     }
     if (serverFilter && !includeBuiltin && !includeOpenCode && selected.length === 0) throw new Error("Unknown or disallowed MCP server: " + serverFilter);
-    const resolved: Array<{ readonly server: string; readonly tools: readonly McpToolRecord[]; readonly identity: object }> = [
+    const resolved: Array<{ readonly server: string; readonly tools: readonly McpToolRecord[]; readonly identity: object; readonly stale?: true }> = [
       ...(includeBuiltin ? [{ server: BUILTIN_NAMESPACE, tools: CodeModeHost.BUILTIN_TOOL_RECORDS, identity: CodeModeHost.BUILTIN_TOOL_RECORDS }] : []), ...(includeOpenCode ? [{ server: OPENCODE_NAMESPACE, tools: openCodeTools, identity: openCodeTools }] : []),
     ];
     const searchSettledPromise = Promise.allSettled(selected.map(async (t) => {
@@ -1933,7 +1927,7 @@ export class CodeModeHost {
         const cachedTools = cached?.tools;
         const clientTools = this.proxiedClients.get(t.name)?.tools;
         const fallback = cachedTools && cachedTools.length > 0 ? cachedTools : clientTools && clientTools.length > 0 ? clientTools : undefined;
-        if (fallback) return { server: t.name, tools: fallback, identity: fallback };
+        if (fallback) return { server: t.name, tools: fallback, identity: fallback, stale: true as const };
         throw error;
       }
     }));
@@ -1950,15 +1944,15 @@ export class CodeModeHost {
       this.websearchProviders.map((p) => p.id).join(","),
       String(this.searchCatalogOptionsVersion),
       String(toolSubPrefix),
-      ...resolved.map(({ server, tools, identity }) => `${server}:${this.catalogIdentityId(identity)}:${tools.length}`),
+      ...resolved.map(({ server, tools, identity, stale }) => `${server}:${this.catalogIdentityId(identity)}:${tools.length}${stale ? ":stale" : ""}`),
     ].join("|");
     let indexedCatalog = this.searchCatalogCache.get(catalogSignature);
     if (indexedCatalog) touchMapEntry(this.searchCatalogCache, catalogSignature, indexedCatalog);
     if (!indexedCatalog) {
       const built: IndexedSearchTool[] = [];
-      for (const { server, tools, identity } of resolved) {
+      for (const { server, tools, identity, stale } of resolved) {
         const isFixedNs = server === BUILTIN_NAMESPACE || server === OPENCODE_NAMESPACE;
-        const serverCacheKey = `${server}:${this.catalogIdentityId(identity)}:${isFixedNs ? 0 : (readOnlyOnly ? 1 : 0)}:${isFixedNs ? "" : toolSubPrefix}:${tools.length}`;
+        const serverCacheKey = `${server}:${this.catalogIdentityId(identity)}:${isFixedNs ? 0 : (readOnlyOnly ? 1 : 0)}:${isFixedNs ? "" : toolSubPrefix}:${tools.length}${stale ? ":stale" : ""}`;
         let serverEntries = this.searchServerIndexCache.get(serverCacheKey);
         if (serverEntries) touchMapEntry(this.searchServerIndexCache, serverCacheKey, serverEntries);
         else {
@@ -1972,8 +1966,8 @@ export class CodeModeHost {
             slice.push({
               server, serverLc, serverSegments, serverStems, tool, nameLc, nameSegments, nameSegmentSet, nameStems,
               descLc, descSegmentSet, descStems, paramSegmentSet, paramStems, paramLc,
-              compactItem: { server, tool: tool.name, description: tool.description.slice(0, 240), params: summarizeInputSchema(tool.inputSchema), signature: renderInputSignature(tool.inputSchema) },
-              fullItem: { server, tool: tool.name, description: tool.description, inputSchema: tool.inputSchema },
+              compactItem: { server, tool: tool.name, description: tool.description.slice(0, 240), params: summarizeInputSchema(tool.inputSchema), signature: renderInputSignature(tool.inputSchema), ...(stale ? { stale: true } : {}) },
+              fullItem: { server, tool: tool.name, description: tool.description, inputSchema: tool.inputSchema, ...(stale ? { stale: true } : {}) },
             });
           }
           setBoundedMapEntry(this.searchServerIndexCache, serverCacheKey, slice, MAX_SEARCH_CATALOG_CACHE_ENTRIES);
@@ -2548,7 +2542,7 @@ export class CodeModeHost {
         const activeRunTargetNames = new Set(cachedRunTargets.map((target) => target.name));
         bareMcpToolNames = (sentinelMatch?.tools ?? [])
           .map((tool) => tool.name)
-          .filter((name) => isSafeMcpIdentifier(name) && !isBlockedBarePluginToolName(name) && !activeRunTargetNames.has(name))
+          .filter((name) => isSafeMcpIdentifier(name) && !isReservedOrBuiltinMcpNameVariant(name) && !activeRunTargetNames.has(name))
           .sort((a, b) => a.localeCompare(b));
       }
       workspaceRoot = path.resolve(cap.cwd); workspaceKey = normalizePathKey(workspaceRoot);
@@ -2659,7 +2653,7 @@ export class CodeModeHost {
       const sendMcpValue = (id: number, value: unknown) => {
         try {
           const line = JSON.stringify({ type: "mcp_response", id, ok: true, value });
-          if (line.length * 3 > CODE_MODE_MAX_FILE_BYTES && Buffer.byteLength(line, "utf8") > CODE_MODE_MAX_FILE_BYTES) writeLine({ type: "mcp_response", id, ok: false, error: "Proxied MCP tool result exceeded " + CODE_MODE_MAX_FILE_BYTES + "-byte intermediate limit" });
+          if (!fitsUtf8Bytes(line, CODE_MODE_MAX_FILE_BYTES)) writeLine({ type: "mcp_response", id, ok: false, error: "Proxied MCP tool result exceeded " + CODE_MODE_MAX_FILE_BYTES + "-byte intermediate limit" });
           else if (!workerSettled && child.stdin.writable) child.stdin.write(line + "\n");
         } catch (err) { writeLine({ type: "mcp_response", id, ok: false, error: formatError(err, getRunTargetsAndSecrets().secrets) }); }
       };

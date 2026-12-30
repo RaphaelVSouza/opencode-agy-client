@@ -8,7 +8,7 @@ import {
   LoopbackMcpBridgeHost, RpcError, dispatchMcpRpc, mcpErrorResult, mcpObjectSchema, mcpTextResult, nonEmpty,
   normalizePathKey, readToolArguments, setBoundedMapEntry, singleFlight, validateMcpArgumentKeys, validateMcpStringArg, type McpSessionCapability,
 } from "./mcp-http.js";
-import { isPathInsideRoot, isSensitiveExternalPath, isSensitiveRelativePath, isSensitiveResource, scrubSecrets, trimUtf8 } from "./security.mjs";
+import { isPathInsideRoot, isSensitiveExternalPath, isSensitiveRelativePath, isSensitiveResource, scrubSecrets, truncateUtf8WithSuffix } from "./security.mjs";
 
 const SKILL_MCP_SERVER_NAME = "opencode-skill";
 const SKILL_TOOL_LOAD = "load";
@@ -153,6 +153,7 @@ const MAX_NATIVE_SKILL_DIR_CACHE = 64;
 const MAX_SKILL_INSTRUCTION_BLOCK_CACHE = 64;
 const MAX_SKILL_BODY_CACHE = 128;
 const MAX_COMPANION_LISTING_CACHE = 128;
+const MAX_NATIVE_SKILL_IDENTITY_CACHE = 128;
 interface SkillBodyCacheEntry { readonly mtimeMs: number; readonly size: number; readonly content: string; }
 interface CompanionListingCacheEntry { readonly mtimeMs: number; readonly expiresAt: number; readonly files: readonly string[]; readonly truncated: boolean; }
 interface StrippedSkillFileCacheEntry { readonly mtimeMs: number; readonly size: number; readonly stripped: string | undefined; realpathKey?: string; }
@@ -165,10 +166,11 @@ const skillDirCache = new Map<string, { readonly mtimeMs: number; readonly dir: 
 const skillInstructionBlockCache = new Map<string, { readonly expiresAt: number; readonly value: string | undefined }>();
 const skillBodyCache = new Map<string, SkillBodyCacheEntry>();
 const companionListingCache = new Map<string, CompanionListingCacheEntry>();
+const nativeSkillIdentityCache = new Map<string, boolean>();
 
 export function clearNativeSkillCaches(): void {
   nativeSkillCacheGeneration += 1;
-  const caches = [nativeSkillDirCache, nativeSkillDirRefreshInFlight, nativeSkillDirScanInFlight, strippedSkillFileCache, skillDirCache, skillInstructionBlockCache, skillBodyCache, companionListingCache];
+  const caches = [nativeSkillDirCache, nativeSkillDirRefreshInFlight, nativeSkillDirScanInFlight, strippedSkillFileCache, nativeSkillIdentityCache, skillDirCache, skillInstructionBlockCache, skillBodyCache, companionListingCache];
   for (const cache of caches) cache.clear();
 }
 
@@ -208,10 +210,26 @@ async function readStrippedSkillFileWithStatAsync(filePath: string, stat: fs.Sta
   return stripped;
 }
 
+const skillContentDigestCache = new WeakMap<object, { readonly content: string; readonly digest: string }>();
+
+function skillContentDigest(skill: ResolvedOpenCodeSkill): string {
+  const content = skill.content;
+  if (content === undefined) return "";
+  const cached = skillContentDigestCache.get(skill);
+  if (cached && cached.content === content) return cached.digest;
+  const digest = createHash("sha256").update(content).digest("hex");
+  skillContentDigestCache.set(skill, { content, digest });
+  return digest;
+}
+
 async function isIdenticalToNativeSkillAsync(skill: ResolvedOpenCodeSkill, nativePath: string): Promise<boolean> {
   const nativeStat = await statOrUndefined(nativePath);
   if (!nativeStat?.isFile()) return false;
   const ocStat = skill.content === undefined && skill.path ? await statOrUndefined(skill.path) : undefined;
+  const cacheKey = `${nativePath}\0${nativeStat.mtimeMs}\0${nativeStat.size}\0${skill.path ?? ""}\0${ocStat?.mtimeMs ?? ""}\0${ocStat?.size ?? ""}\0${skillContentDigest(skill)}`;
+  const cached = nativeSkillIdentityCache.get(cacheKey);
+  if (cached !== undefined) return cached;
+  let identical = false;
   let ocRealpath: string | undefined, nativeRealpath: string | undefined;
   if (skill.path && ocStat?.isFile()) {
     [ocRealpath, nativeRealpath] = await Promise.all([
@@ -221,17 +239,22 @@ async function isIdenticalToNativeSkillAsync(skill: ResolvedOpenCodeSkill, nativ
     if (ocRealpath && nativeRealpath && ocRealpath === nativeRealpath) {
       if (!strippedSkillFileCache.has(nativePath)) setStrippedSkillFile(nativePath, { mtimeMs: nativeStat.mtimeMs, size: nativeStat.size, stripped: undefined, realpathKey: nativeRealpath });
       if (!strippedSkillFileCache.has(skill.path)) setStrippedSkillFile(skill.path, { mtimeMs: ocStat.mtimeMs, size: ocStat.size, stripped: undefined, realpathKey: ocRealpath });
-      return true;
+      identical = true;
     }
   }
-  const nativeStripped = await readStrippedSkillFileWithStatAsync(nativePath, nativeStat, nativeRealpath);
-  if (nativeStripped === undefined) return false;
-  const openCodeStripped = skill.content !== undefined
-    ? stripFrontmatter(skill.content)
-    : skill.path && ocStat?.isFile()
-      ? await readStrippedSkillFileWithStatAsync(skill.path, ocStat, ocRealpath)
-      : undefined;
-  return openCodeStripped !== undefined && openCodeStripped === nativeStripped;
+  if (!identical) {
+    const nativeStripped = await readStrippedSkillFileWithStatAsync(nativePath, nativeStat, nativeRealpath);
+    if (nativeStripped !== undefined) {
+      const openCodeStripped = skill.content !== undefined
+        ? stripFrontmatter(skill.content)
+        : skill.path && ocStat?.isFile()
+          ? await readStrippedSkillFileWithStatAsync(skill.path, ocStat, ocRealpath)
+          : undefined;
+      identical = openCodeStripped !== undefined && openCodeStripped === nativeStripped;
+    }
+  }
+  setBoundedMapEntry(nativeSkillIdentityCache, cacheKey, identical, MAX_NATIVE_SKILL_IDENTITY_CACHE);
+  return identical;
 }
 
 function cleanCatalogToken(value: unknown): string | undefined {
@@ -360,18 +383,6 @@ async function getNativeSkillDirsAsync(scanCacheKey: string, cwd: string, homeDi
   }));
 }
 
-const skillContentDigestCache = new WeakMap<object, { readonly content: string; readonly digest: string }>();
-
-function skillContentDigest(skill: ResolvedOpenCodeSkill): string {
-  const content = skill.content;
-  if (content === undefined) return "";
-  const cached = skillContentDigestCache.get(skill);
-  if (cached && cached.content === content) return cached.digest;
-  const digest = createHash("sha256").update(content).digest("hex");
-  skillContentDigestCache.set(skill, { content, digest });
-  return digest;
-}
-
 function buildSkillInstructionCacheKey(
   skills: readonly (OpenCodeSkillEntry | ResolvedOpenCodeSkill)[],
   cwd: string,
@@ -467,12 +478,8 @@ export async function buildOpenCodeSkillsInstructionBlockAsync(
 
 const escapeXml = (value: string) => value.replace(/[&<>"]/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[ch]!));
 
-function capUtf8Output(text: string, maxBytes = MAX_SKILL_CONTENT_BYTES): string {
-  if (text.length * 3 <= maxBytes || Buffer.byteLength(text, "utf8") <= maxBytes) return text;
-  const marker = "\n... [truncated]";
-  const markerBytes = Buffer.byteLength(marker, "utf8");
-  return maxBytes <= markerBytes ? trimUtf8(text, maxBytes) : `${trimUtf8(text, maxBytes - markerBytes)}${marker}`;
-}
+const capUtf8Output = (text: string, maxBytes = MAX_SKILL_CONTENT_BYTES): string =>
+  truncateUtf8WithSuffix(text, maxBytes, "\n... [truncated]");
 
 async function resolveSkillDirectory(skill: ResolvedOpenCodeSkill, options?: { readonly allowCachedStat?: boolean; readonly knownStat?: fs.Stats }): Promise<string | undefined> {
   if (!skill.path) return undefined;

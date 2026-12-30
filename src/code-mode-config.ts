@@ -39,6 +39,15 @@ export function isReservedOrBuiltinMcpName(name: string): boolean {
   const lower = name.trim().toLowerCase();
   return matchesReservedMcpName(lower) || matchesNameVariant(CODE_MODE_BUILTIN_NAMES, lower);
 }
+
+/** Returns true when `name` or any dotted or flattened variant matches a reserved or built-in MCP name. */
+export function isReservedOrBuiltinMcpNameVariant(name: string): boolean {
+  const lower = name.trim().toLowerCase();
+  if (!lower) return true;
+  const root = getRootMcpNamespace(lower);
+  return [lower, root, lower.replace(/_/g, "-"), root.replace(/_/g, "-")].some((candidate) =>
+    matchesNameVariant(RESERVED_MCP_NAMES, candidate) || matchesNameVariant(CODE_MODE_BUILTIN_NAMES, candidate));
+}
 const CODE_MODE_LOCAL_MCP_PROTOCOLS = new Set(["legacy", "auto", "2026-07-28"]);
 type CodeModeLocalMcpProtocol = "legacy" | "auto" | "2026-07-28";
 

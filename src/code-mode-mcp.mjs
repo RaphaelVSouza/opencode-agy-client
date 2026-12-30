@@ -9,7 +9,7 @@ import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import nodeModule from "node:module";
 import { Host, Runtime } from "psychoscript";
-import { PEM_TRIGGER_RE, editDistance, formatError, hasNonDriveColon, isPathInsideRoot, isSensitiveExternalPath, isSensitiveRelativePath, mightContainSecret, sanitizeProcessEnv, scrubDeepValue, scrubSecrets, suggestNames, toPosixPath, utf8SafePrefixEnd } from "./security.mjs";
+import { PEM_TRIGGER_RE, analyzeSecretTriggers, editDistance, fitsUtf8Bytes, formatError, hasNonDriveColon, isPathInsideRoot, isSensitiveExternalPath, isSensitiveRelativePath, sanitizeProcessEnv, scrubDeepValue, scrubSecrets, suggestNames, toPosixPath, utf8SafePrefixEnd } from "./security.mjs";
 
 const stripTypeScriptTypes = typeof nodeModule?.stripTypeScriptTypes === "function" ? nodeModule.stripTypeScriptTypes : undefined;
 const TS_STRIP_PREFIX = "async function __codeModeScriptBody() {\n";
@@ -491,14 +491,13 @@ function redactMultilineSecrets(rawText, hasPem = PEM_TRIGGER_RE.test(rawText), 
     const redactPemLine = createPemLineRedactor(initialInPem);
     replaced = rawText.split(/\r?\n/).map(redactPemLine).join("\n");
   }
-  if (!mightContainSecret(replaced)) {
-    return replaced.includes("\r") ? replaced.replace(/\r\n/g, "\n") : replaced;
-  }
   const normalized = replaced.includes("\r") ? replaced.replace(/\r\n/g, "\n") : replaced;
-  const scrubbed = scrubSecrets(normalized);
+  const triggers = analyzeSecretTriggers(normalized);
+  if (!triggers) return normalized;
+  const scrubbed = scrubSecrets(normalized, undefined, triggers);
   if (scrubbed === normalized) return scrubbed;
   if (countNewlines(normalized) === countNewlines(scrubbed)) return scrubbed;
-  return normalized.split("\n").map((line) => scrubSecrets(line)).join("\n");
+  return normalized.split("\n").map((line) => scrubSecrets(line, undefined, triggers)).join("\n");
 }
 
 const PEM_LINE_BEGIN_RE = /-----BEGIN [A-Z0-9 ]+-----/i;
@@ -626,7 +625,7 @@ export function scanReadLineWindow(text, offset, limit) {
   const reqWinEnd = reqStartIdx + limit + 64;
   const needBeforeIdx = offset >= 0 && reqWinStart > 0 ? reqWinStart - 1 : -1;
   const needAfterIdx = offset >= 0 ? reqWinEnd - 1 : -1;
-  const ringCap = offset > 0 ? Math.max(0, limit + 64) : offset < 0 ? Math.min(65_536, Math.max(0, -offset + 64)) : 0;
+  const ringCap = offset > 0 ? Math.max(0, limit + 64) : offset < 0 ? Math.max(0, -offset + 64) : 0;
   const ring = [];
   const stopRingAt = offset < 0 ? Infinity : offset;
   let nlCount = 0, posBefore = -1, posAfter = -1;
@@ -650,10 +649,7 @@ export function scanReadLineWindow(text, offset, limit) {
   const lookupNewline = (idx) => {
     if (idx === needBeforeIdx && posBefore !== -1) return posBefore;
     if (idx === needAfterIdx && posAfter !== -1) return posAfter;
-    if (ringCap > 0 && nlCount - 1 - idx < ringCap) return ring[idx % ringCap];
-    let p = -1;
-    for (let k = 0; k <= idx; k += 1) p = text.indexOf("\n", p + 1);
-    return p;
+    return ring[idx % ringCap];
   };
   let rangeStart = 0, rangeEnd = text.length;
   if (windowed && winStart > 0) rangeStart = lookupNewline(winStart - 1) + 1;
@@ -1736,7 +1732,7 @@ function startCodeModeWorker() {
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
   rl.on("close", () => { stdinClosed = true; if (!running) process.exit(0); failPending("Host closed worker stdin"); });
   rl.on("line", (rawLine) => {
-    if (rawLine.length * 3 > MAX_INPUT_BYTES + 65_536 && Buffer.byteLength(rawLine, "utf8") > MAX_INPUT_BYTES + 65_536) return writeNdjson({ type: "done", ok: false, error: "Code Mode worker input exceeded limit" }, () => process.exit(1));
+    if (!fitsUtf8Bytes(rawLine, MAX_INPUT_BYTES + 65_536)) return writeNdjson({ type: "done", ok: false, error: "Code Mode worker input exceeded limit" }, () => process.exit(1));
     if (!rawLine) return;
     let msg;
     try { msg = JSON.parse(rawLine); } catch { return; }

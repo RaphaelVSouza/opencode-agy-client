@@ -8,7 +8,7 @@ import {
   isPlainRecord, mcpObjectSchema, mcpTextResult, nonEmpty, normalizePathKey, readToolArguments, setBoundedMapEntry,
   type McpSessionCapability,
 } from "./mcp-http.js";
-import { ACP_PROVIDER_ID, isOrchestratorModel, parseBackgroundResultTags } from "./prompt-guard.js";
+import { ACP_PROVIDER_ID, isLocalStatusMessage, isOrchestratorModel, parseBackgroundResultTags } from "./prompt-guard.js";
 import { ANSI_ESCAPE_RE, CONTROL_CHAR_RE, SENSITIVE_GLOB_NAMES, isPathInsideRoot, isSensitiveExternalPath, isSensitiveRelativePath, isSensitiveResource, matchesSensitiveGlobToken, scrubSecrets } from "./security.mjs";
 
 const SUBAGENT_SERVER_NAME = "opencode-subagent";
@@ -69,7 +69,7 @@ const CHILD_INTERRUPT_MS = 2_000, CHILD_SETTLE_MS = 5_000, SETTLED_NOTICE_TTL_MS
 const INTERRUPTED_SUBAGENT_RUNS_STORAGE_KEY = "opencode-agy-client:interrupted-subagents";
 const RELOAD_CANCELLED_CHILDREN_STORAGE_KEY = "opencodeAgyClientReloadCancelledSubagents";
 const RELOAD_RESUME_TTL_MS = 60_000, SHUTDOWN_RESUME_TTL_MS = 10 * 60_000, MAX_TRACKED_RECORDS = 100, CATALOG_CACHE_TTL_MS = 30_000;
-const BACKGROUND_RECONCILE_INTERVAL_MS = 5_000;
+const BACKGROUND_RECONCILE_INTERVAL_MS = 5_000, BACKGROUND_RECONCILE_MAX_INTERVAL_MS = 60_000, BACKGROUND_RECONCILE_DEADLINE_MS = 10 * 60_000;
 const RECENT_UNDELIVERED_RESULT_WINDOW_MS = 60_000;
 const AGENT_ID_PATTERN = /^[A-Za-z0-9._-]+$/, SESSION_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
 const ACP_BRAIN_ID_PATTERN = /^[A-Za-z0-9_-]{8,128}$/;
@@ -150,13 +150,6 @@ export function isBlockedSubagentName(name: string, namespace?: string): boolean
 interface LatestAssistantScan {
   readonly assistant: any | undefined;
   readonly assistantCount: number;
-}
-
-function isLocalStatusMessage(message: any): boolean {
-  return message?.[ACP_PROVIDER_ID]?.localStatus === true
-    || [message?.metadata, message?.native].some((p) => p?.localStatus === true || p?.[ACP_PROVIDER_ID]?.localStatus === true)
-    || message?.providerMetadata?.[ACP_PROVIDER_ID]?.localStatus === true
-    || message?.providerOptions?.[ACP_PROVIDER_ID]?.localStatus === true;
 }
 
 function scanLatestAssistant(messages: readonly any[], priorAssistantCount: number): LatestAssistantScan {
@@ -841,13 +834,25 @@ function extractModelVariants(raw: unknown): string[] {
   return [];
 }
 
-function normalizeResourceTarget(cwd: string, resource: string, homeDir: string): { readonly direct: string } | { readonly candidate: string } | undefined {
+function decodeResourcePath(resource: string): string | undefined {
   let value = resource.trim();
   if (!value || /^(?:https?|data|media):/i.test(value)) return undefined;
   if (/^file:\/\//i.test(value)) { try { value = decodeURIComponent(new URL(value).pathname); } catch { return undefined; } }
   if (process.platform === "win32" && /^\/[A-Za-z]:\//.test(value)) value = value.slice(1);
+  return value;
+}
+
+function expandLocalResourcePath(cwd: string, value: string, homeDir: string): string {
+  return value.startsWith("~")
+    ? path.join(homeDir, value.slice(1).replace(/^[\\/]+/, ""))
+    : path.isAbsolute(value) ? value : path.join(cwd, value);
+}
+
+function normalizeResourceTarget(cwd: string, resource: string, homeDir: string): { readonly direct: string } | { readonly candidate: string } | undefined {
+  const value = decodeResourcePath(resource);
+  if (value === undefined) return undefined;
   if (value === "*" || value === ".") return { direct: cwd };
-  return { candidate: value.startsWith("~") ? path.join(homeDir, value.slice(1).replace(/^[\\/]+/, "")) : path.isAbsolute(value) ? value : path.join(cwd, value) };
+  return { candidate: expandLocalResourcePath(cwd, value, homeDir) };
 }
 
 const MAX_RESOURCE_PATH_CACHE = 256;
@@ -871,34 +876,34 @@ export function resolveResourcePathCacheSize(): number {
 const resourcePathCacheKey = (cwd: string, resource: string, homeDir: string): string =>
   `${normalizePathKey(cwd)}\0${resource}\0${normalizePathKey(homeDir)}`;
 
-function getCachedResourcePath(key: string): { readonly hit: true; readonly value: string | undefined } | { readonly hit: false } {
-  const cached = resourcePathCache.get(key);
-  if (!cached) return { hit: false };
-  if (cached.expiresAt > Date.now()) return { hit: true, value: cached.value };
-  resourcePathCache.delete(key);
-  return { hit: false };
+function readResourcePathCache(cwd: string, resource: string, homeDir: string):
+  | { readonly hit: true; readonly key: string; readonly value: string | undefined }
+  | { readonly hit: false; readonly key: string; readonly target: ReturnType<typeof normalizeResourceTarget> } {
+  const key = resourcePathCacheKey(cwd, resource, homeDir), cached = resourcePathCache.get(key);
+  if (cached && cached.expiresAt > Date.now()) return { hit: true, key, value: cached.value };
+  if (cached) resourcePathCache.delete(key);
+  return { hit: false, key, target: normalizeResourceTarget(cwd, resource, homeDir) };
+}
+
+function writeResourcePathCache(key: string, value: string | undefined, overwrite = true): string | undefined {
+  if (overwrite || !resourcePathCache.has(key)) setBoundedMapEntry(resourcePathCache, key, { expiresAt: Date.now() + RESOURCE_PATH_CACHE_TTL_MS, value }, MAX_RESOURCE_PATH_CACHE);
+  return value;
 }
 
 export function resolveResourcePath(cwd: string, resource: string, homeDir = os.homedir()): string | undefined {
-  const key = resourcePathCacheKey(cwd, resource, homeDir);
-  const cached = getCachedResourcePath(key);
-  if (cached.hit) return cached.value;
-  const target = normalizeResourceTarget(cwd, resource, homeDir);
+  const found = readResourcePathCache(cwd, resource, homeDir);
+  if ("value" in found) return found.value;
+  const target = found.target;
   const value = !target ? undefined : "direct" in target ? target.direct : canonicalizePath(target.candidate);
-  setBoundedMapEntry(resourcePathCache, key, { expiresAt: Date.now() + RESOURCE_PATH_CACHE_TTL_MS, value }, MAX_RESOURCE_PATH_CACHE);
-  return value;
+  return writeResourcePathCache(found.key, value);
 }
 
 export async function resolveResourcePathAsync(cwd: string, resource: string, homeDir = os.homedir()): Promise<string | undefined> {
-  const key = resourcePathCacheKey(cwd, resource, homeDir);
-  const cached = getCachedResourcePath(key);
-  if (cached.hit) return cached.value;
-  const target = normalizeResourceTarget(cwd, resource, homeDir);
+  const found = readResourcePathCache(cwd, resource, homeDir);
+  if ("value" in found) return found.value;
+  const target = found.target;
   const value = !target ? undefined : "direct" in target ? target.direct : await canonicalizePathAsync(target.candidate);
-  if (!resourcePathCache.has(key)) {
-    setBoundedMapEntry(resourcePathCache, key, { expiresAt: Date.now() + RESOURCE_PATH_CACHE_TTL_MS, value }, MAX_RESOURCE_PATH_CACHE);
-  }
-  return value;
+  return writeResourcePathCache(found.key, value, !resourcePathCache.has(found.key));
 }
 
 const MAX_STEP_ROOT_CACHE = 256;
@@ -917,20 +922,12 @@ function getChildStepRoots(acpSessionId: string, homeDir: string): readonly [str
 }
 
 function hasChildStepOutputPattern(cwd: string, resource: string, acpSessionId: string, homeDir: string): boolean {
-  let raw = resource.trim();
-  if (!raw || /^(?:https?|data|media):/i.test(raw)) return false;
-  if (/^file:\/\//i.test(raw)) {
-    try { raw = decodeURIComponent(new URL(raw).pathname); } catch { return false; }
-    if (process.platform === "win32" && /^\/[A-Za-z]:\//.test(raw)) raw = raw.slice(1);
-  }
-  if (/[\x00-\x1f\x7f*?[\]]/.test(raw)) return false;
+  const raw = decodeResourcePath(resource);
+  if (raw === undefined || /[\x00-\x1f\x7f*?[\]]/.test(raw)) return false;
   const withoutDrive = raw.replace(/^[A-Za-z]:(?=[\\/])/, "");
   if (withoutDrive.includes(":")) return false;
   if (raw.replaceAll("\\", "/").split("/").some((seg) => seg === "..")) return false;
-  const lexicalExpanded = raw.startsWith("~")
-    ? path.join(homeDir, raw.slice(1).replace(/^[\\/]+/, ""))
-    : path.isAbsolute(raw) ? raw : path.join(cwd, raw);
-  const lexicalNorm = path.resolve(lexicalExpanded).replaceAll("\\", "/");
+  const lexicalNorm = path.resolve(expandLocalResourcePath(cwd, raw, homeDir)).replaceAll("\\", "/");
   const needle = `/${acpSessionId}/.system_generated/steps`;
   const checkStr = process.platform === "win32" ? lexicalNorm.toLowerCase() : lexicalNorm;
   const needleStr = process.platform === "win32" ? needle.toLowerCase() : needle;
@@ -1062,6 +1059,7 @@ export class SubagentBroker {
   private readonly completedRuns = new Map<string, { readonly parentSessionID: string; readonly status: "completed" | "failed" | "cancelled"; readonly finishedAt: number }>();
   private readonly agentCatalogCache = new Map<string, { expiresAt: number; data: AgentCatalogData }>();
   private readonly agentCatalogInFlight = new Map<string, Promise<AgentCatalogData>>();
+  private agentCatalogGeneration = 0;
   private readonly registrations: { dispose(): Promise<void> | void }[] = [];
   private interruptedStorageChain: Promise<void> = Promise.resolve();
   private persistedInterruptedRunsPayload?: string;
@@ -1141,7 +1139,7 @@ export class SubagentBroker {
   private async resolveValidatedParent(parentSessionID: string, cwd: string, parentAgent?: string, activeModelID?: string) {
     if (!parentSessionID) throw new SubagentFailure("INVALID_PARENT", "A parent session ID is required");
     if (typeof cwd !== "string" || !cwd.trim()) throw new SubagentFailure("INVALID_WORKSPACE", "A workspace directory is required");
-    const norm = await canonicalizePathAsync(cwd);
+    const norm = await canonicalizeWorkspaceDirCached(cwd);
     if (!isPathInsideRoot(this.workspaceRoot, norm)) throw new SubagentFailure("INVALID_WORKSPACE", "SubagentRun directory is outside the plugin workspace");
     const activeTurnModelID = nonEmpty(activeModelID);
     const { info: parent, canonicalDir } = await this.revalidateParent({ parentSessionID, parentCwd: norm }, { parentCwdCanonical: true, ...(activeTurnModelID ? { resolvedProviderID: ACP_PROVIDER_ID, activeModelID: activeTurnModelID } : {}) });
@@ -1633,6 +1631,7 @@ export class SubagentBroker {
     if (cached) this.agentCatalogCache.delete(key);
     const inflight = this.agentCatalogInFlight.get(key);
     if (inflight) return inflight;
+    const generation = this.agentCatalogGeneration;
     const promise = (async () => {
       try {
         const [{ defaultModel, hasChatModels, chatModels }, res] = await Promise.all([
@@ -1655,7 +1654,9 @@ export class SubagentBroker {
           subagents.set(id, { id, ...(model ? { model } : {}), readOnly: id === "explore" || evaluateExplicitPermission(permissions, "edit", "*") === "deny", description: sanitizeText(String(entry?.description ?? "").replace(/\s+/g, " "), [], 160) });
         }
         const data: AgentCatalogData = { subagents, primaryAgents, chatModels, filteredByParent: new Map() };
-        setBoundedMapEntry(this.agentCatalogCache, key, { expiresAt: Date.now() + CATALOG_CACHE_TTL_MS, data }, MAX_TRACKED_RECORDS);
+        if (this.agentCatalogGeneration === generation) {
+          setBoundedMapEntry(this.agentCatalogCache, key, { expiresAt: Date.now() + CATALOG_CACHE_TTL_MS, data }, MAX_TRACKED_RECORDS);
+        }
         return data;
       } catch {
         return { subagents: new Map<string, SubagentTarget>(), primaryAgents: new Map<string, PrimaryAgentPolicy>(), chatModels: undefined, failed: true, filteredByParent: new Map() };
@@ -1766,7 +1767,12 @@ export class SubagentBroker {
     if (this.disposed || typeof event?.type !== "string") return;
     const { type } = event;
     const data = isPlainRecord(event?.data) ? event.data : undefined;
-    if (["agent.updated", "model.updated", "provider.updated", "config.updated"].includes(type)) { this.agentCatalogCache.clear(); return; }
+    if (["agent.updated", "model.updated", "provider.updated", "config.updated"].includes(type)) {
+      this.agentCatalogGeneration += 1;
+      this.agentCatalogCache.clear();
+      this.agentCatalogInFlight.clear();
+      return;
+    }
     if (type === "experimental.job.updated") { this.handleJobUpdated(data); return; }
     if (!data || typeof data.sessionID !== "string" || !data.sessionID) return;
     const sessionID = data.sessionID;
@@ -2246,7 +2252,7 @@ export class SubagentBroker {
     if (child.time?.archived) throw new SubagentFailure("INVALID_INPUT", `OpenCode subagent child session "${childSessionID}" is archived`);
     const dir = child.location?.directory;
     if (typeof dir === "string" && dir.trim()) {
-      const canonical = await canonicalizePathAsync(dir);
+      const canonical = await canonicalizeWorkspaceDirCached(dir);
       if (!isPathInsideRoot(this.workspaceRoot, canonical) || (expectedRun && !isPathInsideRoot(expectedRun.parentCwd, canonical))) {
         throw new SubagentFailure("INVALID_INPUT", `OpenCode subagent child session "${childSessionID}" is outside the workspace`);
       }
@@ -2265,12 +2271,12 @@ export class SubagentBroker {
   private async startChildPrompt(run: SubagentRun, prompt: string, verifiedChild?: SessionInfo): Promise<{ readonly childSessionID: string; readonly priorAssistantCount: number }> {
     try {
       this.throwIfAborted(run);
-      const initialParent = await this.revalidateParent(run);
+      const initialParent = await this.revalidateParent(run, { parentCwdCanonical: true });
       if (!isAllowedSubagentModel(run.model)) throw new SubagentFailure("MODEL_INVALID", "Subagent model must not use an Antigravity Orchestrator model");
       const blocked = run.model.providerID.toLowerCase() === ACP_PROVIDER_ID ? this.checkAgyModelBlocked?.(run.model.id) : undefined;
       if (blocked) throw new SubagentFailure("MODEL_BLOCKED", blocked);
       const waitedForPermission = await this.requestApproval(run);
-      const { info: parent } = waitedForPermission ? await this.revalidateParent(run) : initialParent;
+      const { info: parent } = waitedForPermission ? await this.revalidateParent(run, { parentCwdCanonical: true }) : initialParent;
       this.throwIfAborted(run);
 
       const nextTitle = Array.from(run.description).slice(0, 120).join("");
@@ -2436,8 +2442,8 @@ export class SubagentBroker {
       if (isOrchestratorModel(options?.activeModelID ?? model?.id ?? model?.modelID ?? activeCapModelID)) throw new SubagentFailure("MODEL_UNSUPPORTED", "OpenCode subagent is disabled for Antigravity Orchestrator models");
       const dir = info.location?.directory;
       const [canonicalDir, canonicalParentCwd] = await Promise.all([
-        typeof dir === "string" ? canonicalizePathAsync(dir) : Promise.resolve(""),
-        options?.parentCwdCanonical ? Promise.resolve(ref.parentCwd) : canonicalizePathAsync(ref.parentCwd),
+        typeof dir === "string" ? canonicalizeWorkspaceDirCached(dir) : Promise.resolve(""),
+        options?.parentCwdCanonical ? Promise.resolve(ref.parentCwd) : canonicalizeWorkspaceDirCached(ref.parentCwd),
       ]);
       if (!canonicalDir || !isPathInsideRoot(this.workspaceRoot, canonicalDir)) throw new SubagentFailure("WORKSPACE_MISMATCH", "Parent session is outside this plugin workspace");
       if (!isPathInsideRoot(canonicalDir, canonicalParentCwd)) throw new SubagentFailure("WORKSPACE_MISMATCH", "SubagentRun directory is outside the parent session directory");
@@ -2490,7 +2496,7 @@ export class SubagentBroker {
       this.throwIfAborted(run);
       if (run.awaitingBackground && this.hasRunningBackgroundWork(run)) {
         const reconcileRestored = run.restoredAwaitingBackground === true;
-        let reconcileTimer: ReturnType<typeof setInterval> | undefined;
+        let reconcileTimer: ReturnType<typeof setTimeout> | undefined;
         let settled = false;
         let checking = false;
         try {
@@ -2499,39 +2505,53 @@ export class SubagentBroker {
               if (!this.hasRunningBackgroundWork(run)) { resolve(); return; }
               run.wakeBackgroundWait = resolve;
               if (reconcileRestored) {
-                reconcileTimer = setInterval(() => {
-                  if (checking || settled || run.controller.signal.aborted) return;
-                  checking = true;
-                  void (async () => {
-                    try {
-                      const info = await this.ctx.session.get({ sessionID: childSessionID }).catch(() => undefined);
-                      if (settled || run.controller.signal.aborted) return;
-                      const idleAfterSave = typeof info?.time?.idle === "number" && Number.isFinite(info.time.idle) && run.persistedSavedAt !== undefined && info.time.idle > run.persistedSavedAt;
-                      let shouldWake = !info || Boolean(info.time?.archived) || isChildSessionBusy(info) || idleAfterSave;
-                      if (!shouldWake) {
-                        const messages = await this.ctx.session.context({ sessionID: childSessionID }).catch(() => undefined);
+                const reconcileDeadline = Date.now() + BACKGROUND_RECONCILE_DEADLINE_MS;
+                let reconcileDelay = BACKGROUND_RECONCILE_INTERVAL_MS;
+                const scheduleReconcile = () => {
+                  if (settled || run.controller.signal.aborted) return;
+                  const remaining = reconcileDeadline - Date.now();
+                  if (remaining <= 0) return;
+                  reconcileTimer = setTimeout(() => {
+                    reconcileTimer = undefined;
+                    if (checking || settled || run.controller.signal.aborted) return;
+                    checking = true;
+                    void (async () => {
+                      try {
+                        const info = await this.ctx.session.get({ sessionID: childSessionID }).catch(() => undefined);
                         if (settled || run.controller.signal.aborted) return;
-                        const assistantCount = Array.isArray(messages) ? messages.filter((m: any) => m?.type === "assistant" && !isLocalStatusMessage(m)).length : 0;
-                        if (assistantCount > (run.lastAssistantCount ?? turnPriorCount)) shouldWake = true;
+                        const idleAfterSave = typeof info?.time?.idle === "number" && Number.isFinite(info.time.idle) && run.persistedSavedAt !== undefined && info.time.idle > run.persistedSavedAt;
+                        let shouldWake = !info || Boolean(info.time?.archived) || isChildSessionBusy(info) || idleAfterSave;
+                        if (!shouldWake) {
+                          const messages = await this.ctx.session.context({ sessionID: childSessionID }).catch(() => undefined);
+                          if (settled || run.controller.signal.aborted) return;
+                          const assistantCount = Array.isArray(messages) ? messages.filter((m: any) => m?.type === "assistant" && !isLocalStatusMessage(m)).length : 0;
+                          if (assistantCount > (run.lastAssistantCount ?? turnPriorCount)) shouldWake = true;
+                        }
+                        if (shouldWake) {
+                          run.backgroundJobs.clear();
+                          run.idleHasBackground = false;
+                          run.wakeBackgroundWait = undefined;
+                          settled = true;
+                          resolve();
+                          return;
+                        }
+                        reconcileDelay = Math.min(reconcileDelay * 2, BACKGROUND_RECONCILE_MAX_INTERVAL_MS);
+                      } finally {
+                        checking = false;
+                        if (!settled && !run.controller.signal.aborted) scheduleReconcile();
                       }
-                      if (shouldWake) {
-                        run.backgroundJobs.clear();
-                        run.idleHasBackground = false;
-                        run.wakeBackgroundWait = undefined;
-                        settled = true;
-                        resolve();
-                      }
-                    } finally { checking = false; }
-                  })();
-                }, BACKGROUND_RECONCILE_INTERVAL_MS);
-                reconcileTimer.unref?.();
+                    })();
+                  }, Math.min(reconcileDelay, remaining));
+                  reconcileTimer.unref?.();
+                };
+                scheduleReconcile();
               }
             }),
             run,
           );
         } finally {
           settled = true;
-          if (reconcileTimer) clearInterval(reconcileTimer);
+          if (reconcileTimer) clearTimeout(reconcileTimer);
           run.restoredAwaitingBackground = false;
         }
         run.wakeBackgroundWait = undefined;

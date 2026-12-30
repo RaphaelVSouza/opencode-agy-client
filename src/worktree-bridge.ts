@@ -102,9 +102,8 @@ const createCanonicalizeCache = (): ((value: string) => Promise<string>) => {
   };
 };
 async function findLexicalFirst<T extends RecordedWorktree>(entries: readonly T[], isLexical: (entry: T) => boolean, isCanonical: (entry: T) => Promise<boolean>): Promise<T | undefined> {
-  for (const entry of entries) if (isLexical(entry) && await isCanonical(entry)) return entry;
-  for (const entry of entries) if (!isLexical(entry) && await isCanonical(entry)) return entry;
-  return undefined;
+  const lexical = entries.map(isLexical), canonical = await Promise.all(entries.map(isCanonical));
+  return entries.find((_, i) => lexical[i] && canonical[i]) ?? entries.find((_, i) => !lexical[i] && canonical[i]);
 }
 const expandDir = (raw: string, cwd: string) => raw === "~" ? os.homedir() : raw.startsWith("~/") || raw.startsWith("~\\") ? path.join(os.homedir(), raw.slice(2)) : path.isAbsolute(raw) ? raw : path.resolve(cwd, raw);
 
@@ -274,8 +273,9 @@ export class WorktreeBridgeHost extends LoopbackMcpBridgeHost<WorktreeSessionCap
     const v = validateMcpStringArg(raw, field);
     if ("error" in v) return fail(v.error);
     const resolved = options?.resolved ?? expandDir(v.value, cwd), canonicalize = options?.canonicalize ?? canonicalizePathAsync;
+    if (isSensitiveResource(resolved)) return fail(options?.destination ? `Refused sensitive destination "${resolved}".` : `Refused sensitive path "${field}": "${resolved}".`);
     const canonical = active ? await active.run(() => canonicalize(resolved)) : await canonicalize(resolved);
-    if (isSensitiveResource(resolved) || isSensitiveResource(canonical)) return fail(options?.destination ? `Refused sensitive destination "${resolved}".` : `Refused sensitive path "${field}": "${resolved}".`);
+    if (isSensitiveResource(canonical)) return fail(options?.destination ? `Refused sensitive destination "${resolved}".` : `Refused sensitive path "${field}": "${resolved}".`);
     return { resolved, canonical };
   }
 
@@ -364,12 +364,10 @@ export class WorktreeBridgeHost extends LoopbackMcpBridgeHost<WorktreeSessionCap
     const target = checked.canonical, targetKey = normalizePathKey(target);
     const findMatch = (raw: unknown): Promise<RecordedWorktree | undefined> =>
       findLexicalFirst(normalizeRecordedWorktrees(raw), (e) => normalizePathKey(e.directory) === targetKey, async (e) => normalizePathKey(await canonicalizeCached(e.directory)) === targetKey);
-    let match = await call.run(async () => findMatch(await wt.list.call(wt, { projectID })));
+    const findRecorded = () => call.run(async () => findMatch(await wt.list.call(wt, { projectID })));
+    let match = await findRecorded();
     if (!match && typeof wt.refresh === "function") {
-      try {
-        await call.run(() => this.refreshWorktrees(projectID));
-        match = await call.run(async () => findMatch(await wt.list.call(wt, { projectID })));
-      } catch { call.check(); }
+      try { await call.run(() => this.refreshWorktrees(projectID)); match = await findRecorded(); } catch { call.check(); }
     }
     call.check();
     if (!match) return fail(`Refused to remove "${target}": it is not a recorded OpenCode worktree for this project. Call ${WORKTREE_TOOL_LIST} to list recorded worktrees.`);
@@ -390,7 +388,7 @@ export class WorktreeBridgeHost extends LoopbackMcpBridgeHost<WorktreeSessionCap
         return fail(`worktree_remove was not approved (${error instanceof Error ? error.message : String(error)}).`);
       }
       call.check();
-      const stillRecorded = await call.run(async () => findMatch(await wt.list.call(wt, { projectID })));
+      const stillRecorded = await findRecorded();
       call.check();
       if (!stillRecorded) return fail(`Refused to remove "${matchedDir}": it is no longer a recorded OpenCode worktree for this project. Call ${WORKTREE_TOOL_LIST} to list recorded worktrees.`);
       call.check();

@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import type { AcpContentBlock } from "./acp-client.js";
-import { scrubSecrets, trimUtf8, truncateMiddleUtf8 } from "./security.mjs";
+import { scrubSecrets, trimUtf8, truncateMiddleUtf8, truncateUtf8WithSuffix } from "./security.mjs";
 
 export const ACP_PROVIDER_ID = "agy-client";
 export const PLUGIN_ID = "opencode-agy-client";
@@ -37,16 +37,14 @@ interface HistoryGroup extends HistoryCheckpoint { readonly start: number; reado
 type HistorySyncDecision = { readonly kind: "untracked" | "continue" | "changed" } | { readonly kind: "catch-up"; readonly deltaStart: number };
 
 export const defaultContextLimitForModel = (modelID: string): number => ((modelID ?? "").toLowerCase().includes("claude") ? 1_000_000 : 1_048_576);
-const TOS_DISABLED_PATTERN = /disabled in this account for violation of Terms of Service/i;
+const TOS_DISABLED_PATTERN = /disabled in this account for violation of Terms of Service/i, ORCHESTRATOR_MODEL_RE = /orchestrator/i, GLOBAL_BREAKER_RE = /\(code 403\)|PERMISSION_DENIED/i;
+const QUOTA_FAILURE_RE = /\(code 429\)|\b429\b|RESOURCE_EXHAUSTED|NON_RETRYABLE_QUOTA_EXCEEDED|quota[\s_-]*(?:exceeded|exhausted|reached|unavailable)|rate[\s_-]*limit|too\s+many\s+requests|usage\s+limit\s+reached|throttl/i, AUTH_FAILURE_RE = /\b401\b|unauthenticated|unauthorized|invalid\s+(?:gemini\s+)?api\s+key|api[_-]?key[_-]?invalid|gemini_api_key|api\s+key\s+(?:is\s+)?(?:missing|invalid|required)|authentication\s+(?:failed|error|required)|authentication_error|invalid\s+credentials|credentials?\s+(?:expired|invalid)|token\s+(?:expired|invalid)|expired\s+(?:token|credentials|login|session|authentication)|not\s+logged\s+in|login\s+(?:required|expired)|sign[\s-]?in\s+(?:required|again)|please\s+(?:sign|log)\s+in|run\s+\/logout\s+to\s+sign\s+in|sign\s+in\s+with\s+another\s+account/i;
 export const isTosDisabledError = (message: string): boolean => TOS_DISABLED_PATTERN.test(message);
-export const isGlobalBreakerError = (message: string): boolean => /\(code 403\)|PERMISSION_DENIED/i.test(message) || isTosDisabledError(message);
-export const isQuotaFailureError = (message: string): boolean =>
-  typeof message === "string" && /\(code 429\)|\b429\b|RESOURCE_EXHAUSTED|NON_RETRYABLE_QUOTA_EXCEEDED|quota[\s_-]*(?:exceeded|exhausted|reached|unavailable)|rate[\s_-]*limit|too\s+many\s+requests|usage\s+limit\s+reached|throttl/i.test(message);
+export const isGlobalBreakerError = (message: string): boolean => GLOBAL_BREAKER_RE.test(message) || isTosDisabledError(message);
+export const isQuotaFailureError = (message: string): boolean => typeof message === "string" && QUOTA_FAILURE_RE.test(message);
 /** Identifies 401 authentication and expired-login failures while excluding quota and rate-limit errors. */
-export const isAuthFailureText = (message: string): boolean =>
-  typeof message === "string" && !isQuotaFailureError(message) &&
-  /\b401\b|unauthenticated|unauthorized|invalid\s+(?:gemini\s+)?api\s+key|api[_-]?key[_-]?invalid|gemini_api_key|api\s+key\s+(?:is\s+)?(?:missing|invalid|required)|authentication\s+(?:failed|error|required)|authentication_error|invalid\s+credentials|credentials?\s+(?:expired|invalid)|token\s+(?:expired|invalid)|expired\s+(?:token|credentials|login|session|authentication)|not\s+logged\s+in|login\s+(?:required|expired)|sign[\s-]?in\s+(?:required|again)|please\s+(?:sign|log)\s+in|run\s+\/logout\s+to\s+sign\s+in|sign\s+in\s+with\s+another\s+account/i.test(message);
-export const isOrchestratorModel = (modelID?: string): boolean => typeof modelID === "string" && /orchestrator/i.test(modelID);
+export const isAuthFailureText = (message: string): boolean => typeof message === "string" && !isQuotaFailureError(message) && AUTH_FAILURE_RE.test(message);
+export const isOrchestratorModel = (modelID?: string): boolean => typeof modelID === "string" && ORCHESTRATOR_MODEL_RE.test(modelID);
 export function quotaBucketForModel(modelID: string): QuotaBucket {
   const id = (modelID ?? "").toLowerCase();
   return id.includes("claude") || id.includes("gpt") ? "claude-gpt" : id.includes("gemini") || isOrchestratorModel(id) ? "gemini" : "other";
@@ -154,14 +152,19 @@ const MAX_EMBEDDED_MEDIA_BASE64_CHARS = 28_000_000;
 const MAX_TOTAL_INLINE_MEDIA_BASE64_CHARS = 42_000_000;
 const DATA_B64_RE = /^data:[^;,]*(?:;[^;,=]+=[^;,]+)*;base64,(.*)$/is;
 
-function fileDataToBase64(data: unknown): string | undefined {
-  if (data instanceof Uint8Array) return Buffer.from(data).toString("base64");
+function fileDataToBase64(data: unknown, maxBase64Chars = MAX_EMBEDDED_MEDIA_BASE64_CHARS): string | undefined {
+  const limit = Math.min(MAX_EMBEDDED_MEDIA_BASE64_CHARS, maxBase64Chars);
+  if (limit <= 0) return undefined;
+  if (data instanceof Uint8Array) {
+    if (data.byteLength > Math.floor(limit / 4) * 3) return undefined;
+    return Buffer.from(data).toString("base64");
+  }
   if (typeof data !== "string" || !data) return undefined;
   if (data.startsWith("data:")) {
     const p = DATA_B64_RE.exec(data)?.[1];
-    return p && p.length % 4 === 0 && !/\s/.test(p) && BASE64_RE.test(p) ? p : undefined;
+    return p && p.length <= limit && p.length % 4 === 0 && !/\s/.test(p) && BASE64_RE.test(p) ? p : undefined;
   }
-  if (data.length >= 32 && data.length % 4 === 0 && !/[\s:\\]|^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(data)) {
+  if (data.length >= 32 && data.length <= limit && data.length % 4 === 0 && !/[\s:\\]|^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(data)) {
     return (!data.startsWith("/") || data.startsWith("/9j/")) && BASE64_RE.test(data) ? data : undefined;
   }
   return undefined;
@@ -305,7 +308,7 @@ export function buildThinPromptBlocks(prompt: readonly any[], options?: { readon
         continue;
       }
       if (part?.type !== "file") continue;
-      const b64 = fileDataToBase64(part.data);
+      const b64 = fileDataToBase64(part.data, MAX_TOTAL_INLINE_MEDIA_BASE64_CHARS - totalInlineMediaBase64Chars);
       const rawMime = typeof part.mediaType === "string" ? part.mediaType.split(";")[0]?.trim().toLowerCase() ?? "" : "";
       const rawUri = typeof part.data === "string" && part.data.startsWith("file://") ? part.data
         : typeof part.url === "string" && part.url.startsWith("file://") ? part.url
@@ -530,16 +533,10 @@ export function fingerprintPromptGroups(prompt: readonly any[], prefix: readonly
       continue;
     }
     if (role === "user") {
-      const start = i, members: unknown[][] | undefined = prefix[groups.length]?.role === "user" ? undefined : [parts];
-      let end = ++i, hash = "";
-      const checkPrefix = members === undefined ? prefix[groups.length] : undefined;
-      const sortedCanonical: string[] = [];
-      let matchedPrefix = false;
-      if (checkPrefix) {
-        sortedCanonical.push(canonicalParts(parts));
-        hash = hashSortedCanonicalMembers("user", sortedCanonical);
-        matchedPrefix = checkPrefix.hash === hash;
-      }
+      const start = i, checkPrefix = prefix[groups.length]?.role === "user" ? prefix[groups.length] : undefined;
+      const userMembers: unknown[][] = [parts];
+      let end = ++i, hash = checkPrefix ? groupHash("user", userMembers) : "";
+      let matchedPrefix = checkPrefix !== undefined && checkPrefix.hash === hash;
       while (!matchedPrefix && i < prompt.length) {
         const cur = prompt[i];
         if (isSkippedHistoryMsg(cur)) { i++; continue; }
@@ -547,23 +544,14 @@ export function fingerprintPromptGroups(prompt: readonly any[], prefix: readonly
         const cp = visibleMessageParts(cur);
         if (cp.length === 0) { i++; continue; }
         end = ++i;
+        userMembers.push(cp);
         if (checkPrefix) {
-          const canonical = canonicalParts(cp);
-          let lo = 0, hi = sortedCanonical.length;
-          while (lo < hi) {
-            const mid = (lo + hi) >>> 1;
-            if (sortedCanonical[mid] < canonical) lo = mid + 1;
-            else hi = mid;
-          }
-          sortedCanonical.splice(lo, 0, canonical);
-          hash = hashSortedCanonicalMembers("user", sortedCanonical);
+          hash = groupHash("user", userMembers);
           if (checkPrefix.hash === hash) break;
-        } else {
-          members!.push(cp);
         }
       }
-      if (!checkPrefix) hash = groupHash("user", members!);
-      groups.push({ hash, role: "user", start, end, members: members ?? [] });
+      if (!checkPrefix) hash = groupHash("user", userMembers);
+      groups.push({ hash, role: "user", start, end, members: userMembers });
       continue;
     }
     groups.push({ hash: groupHash(role, [parts]), role, start: i, end: ++i, members: [parts] });
@@ -769,9 +757,9 @@ export function capHistoryWindowAtToolBoundary(prompt: readonly any[], window: P
   return buildHistoryCheckpointWindow(prompt.slice(0, safe.start), { savedPrefix, groups: groups.slice(0, safe.matchedGroups) });
 }
 
-const HANDOFF_TRUNC_SUFFIX = "... [truncated]", HANDOFF_TRUNC_SUFFIX_BYTES = Buffer.byteLength(HANDOFF_TRUNC_SUFFIX, "utf8");
+const HANDOFF_TRUNC_SUFFIX = "... [truncated]";
 const truncateHandoff = (text: string, maxLen: number) => maxLen <= 0 ? "" : text.length <= maxLen ? text : maxLen <= HANDOFF_TRUNC_SUFFIX.length ? text.slice(0, maxLen) : `${text.slice(0, maxLen - HANDOFF_TRUNC_SUFFIX.length)}${HANDOFF_TRUNC_SUFFIX}`;
-const truncateHandoffUtf8 = (text: string, maxBytes: number): string => maxBytes <= 0 ? "" : Buffer.byteLength(text, "utf8") <= maxBytes ? text : maxBytes <= HANDOFF_TRUNC_SUFFIX_BYTES ? trimUtf8(text, maxBytes) : `${trimUtf8(text, maxBytes - HANDOFF_TRUNC_SUFFIX_BYTES)}${HANDOFF_TRUNC_SUFFIX}`;
+const truncateHandoffUtf8 = (text: string, maxBytes: number): string => truncateUtf8WithSuffix(text, maxBytes, HANDOFF_TRUNC_SUFFIX);
 const truncateWithCount = (raw: string, maxLen: number) => raw.length <= maxLen ? raw : `${raw.slice(0, maxLen)}\n... [truncated ${raw.length - maxLen} chars]`;
 const stringifyCompact = (v: unknown, maxLen = 2000) => truncateWithCount(typeof v === "string" ? v : JSON.stringify(v) ?? String(v), maxLen);
 function summarizeToolResultValue(result: any, maxLen = 6000): string {

@@ -2788,10 +2788,10 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect(virtual1.map((t: any) => t.name)).toContain("models");
       expect(virtual1.map((t: any) => t.name)).not.toContain("websearch");
       const instruction1 = hostAny.getMemoizedInstructionBlock();
-      const instructionCache1 = hostAny.instructionBlockCache;
-      expect(instructionCache1).toBeDefined();
+      const derivedCache1 = hostAny.derivedCatalogCache;
+      expect(derivedCache1).toBeDefined();
       expect(hostAny.getMemoizedInstructionBlock()).toBe(instruction1);
-      expect(hostAny.instructionBlockCache).toBe(instructionCache1);
+      expect(hostAny.derivedCatalogCache).toBe(derivedCache1);
       expect(def1.description).toContain("Proxied OpenCode MCP namespaces: reg");
       expect(def1.description).toContain("non-read-only OpenCode MCP tools require permission");
       expect(def1.description).not.toContain("Proxied read-only MCP namespaces");
@@ -6506,6 +6506,24 @@ describe("CodeModeHost Round 2 perf and reliability invariants", () => {
       expect(found.some((i) => i.server === "connected" && i.tool === "conn_tool")).toBe(true);
       for (let i = 0; i < 8; i += 1) expect(found.some((item) => item.server === `s${i}`)).toBe(true);
     }, { cwd, options: { enabled: true, mcpAllow: names }, servers: () => entries, ctx: { tool: { list: async () => [] } } });
+  });
+
+  test("search() marks cached fallback results stale when a filtered stdio server is unreachable", async () => {
+    const cwd = process.cwd();
+    const serverEntries: Array<readonly [string, any]> = [["offline", { type: "local", enabled: true, command: [process.execPath, "-e", "0"] }]];
+    await withHost(async (host) => {
+      // SAFETY: test stubs private stdio connect and seeds the catalog cache.
+      const hostAny = host as any;
+      hostAny.cacheProxiedCatalog(hostAny.resolveMcpTargets().find((t: any) => t.name === "offline"), [
+        { name: "cached_tool", description: "cached tool", inputSchema: { type: "object", properties: { q: { type: "string" } } } },
+      ]);
+      hostAny.getOrConnectProxiedClient = async () => { throw new Error("offline"); };
+      const deadline = Date.now() + 5_000;
+      const compact = await hostAny.handleProxiedSearch({ server: "offline" }, deadline) as Array<Record<string, any>>;
+      expect(compact).toEqual([expect.objectContaining({ server: "offline", tool: "cached_tool", stale: true })]);
+      const full = await hostAny.handleProxiedSearch({ server: "offline", includeSchema: true }, deadline) as Array<Record<string, any>>;
+      expect(full).toEqual([expect.objectContaining({ server: "offline", tool: "cached_tool", stale: true, inputSchema: expect.any(Object) })]);
+    }, { cwd, options: { enabled: true, mcpAllow: ["offline"] }, servers: () => serverEntries, ctx: { tool: { list: async () => [] } } });
   });
 
   test("registered namespaces with safe non-alphanumeric characters match raw tool namespace and sub-namespaces", async () => {
