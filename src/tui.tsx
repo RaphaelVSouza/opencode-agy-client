@@ -183,7 +183,11 @@ export default Plugin.define({
       const entries = Array.isArray(quotaState.entries) ? quotaState.entries : [];
       const block = quotaState.block;
       const blockTimed = block?.kind === "cooldown" && typeof block.untilMs === "number" && Number.isFinite(block.untilMs) && block.untilMs > nowMs;
-      return entries.some((entry) => typeof entry.resetTimeIso === "string" && entry.resetTimeIso !== "") || blockTimed;
+      return entries.some((entry) => {
+        if (typeof entry.resetTimeIso !== "string" || entry.resetTimeIso === "") return false;
+        const resetMs = Date.parse(entry.resetTimeIso);
+        return Number.isFinite(resetMs) && resetMs > nowMs;
+      }) || blockTimed;
     };
     const syncNowTimer = () => {
       const now = Date.now();

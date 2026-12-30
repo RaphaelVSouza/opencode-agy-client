@@ -1558,6 +1558,25 @@ describe("src/tui.tsx", () => {
       h.rpc.getSettings = async () => ({ ...baseSettings, effective: { ...baseSettings.effective, tui: { ...baseSettings.effective.tui, quotaIndicator: true, sidebar: true } } });
       h.context.ui.model.current = () => ({ providerID: "agy-client", modelID: "gemini-3" });
     } });
+  tuiTest("quota countdown ticker idles for expired or invalid resetTimeIso and stops when reset passes", sessionRouter, async (h, _cleanup, clock) => {
+    await flushMicrotasks(25);
+    const activeIntervals = () => clock.intervals.filter((item) => !item.cleared);
+    const base = clock.now();
+    emitQuotaUpdated(h, [{ name: "gemini", label: "Gemini", percentRemaining: 40, resetTimeIso: new Date(base - 60_000).toISOString() }], base);
+    expect(activeIntervals()).toHaveLength(0);
+    emitQuotaUpdated(h, [{ name: "gemini", label: "Gemini", percentRemaining: 40, resetTimeIso: "not-a-date" }], base);
+    expect(activeIntervals()).toHaveLength(0);
+    const resetAt = base + 120_000;
+    emitQuotaUpdated(h, [{ name: "gemini", label: "Gemini", percentRemaining: 40, resetTimeIso: new Date(resetAt).toISOString() }], base);
+    expect(activeIntervals()).toHaveLength(1);
+    clock.setNow(resetAt);
+    activeIntervals()[0]!.fn();
+    expect(activeIntervals()).toHaveLength(0);
+  }, { clock: true, setup: (h) => {
+      h.rpc.status = async () => ({ ...baseStatus, tui: { ...baseStatus.tui, quotaIndicator: true, sidebar: true } });
+      h.rpc.getSettings = async () => ({ ...baseSettings, effective: { ...baseSettings.effective, tui: { ...baseSettings.effective.tui, quotaIndicator: true, sidebar: true } } });
+      h.context.ui.model.current = () => ({ providerID: "agy-client", modelID: "gemini-3" });
+    } });
   {
     let quotaCalls = 0;
     let startNow = 0;

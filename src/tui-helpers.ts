@@ -188,8 +188,8 @@ export function hasOpencodeQuotaPlugin(plugins: unknown): boolean {
 }
 
 export const shouldShowQuotaIndicator = (mode: "auto" | boolean, quotaPluginActive: boolean): boolean => (mode === "auto" ? !quotaPluginActive : mode);
-export interface QuotaPaceAssessment { readonly level: QuotaBadgeLevel; readonly mode: "pace" | "static"; readonly expectedPct?: number; readonly delta?: number; readonly summary: string; readonly tooltip: string; }
-export interface QuotaRowTiming { readonly iso?: string; readonly resetMs: number; readonly diffMin: number; readonly level: QuotaBadgeLevel; readonly pace: QuotaPaceAssessment; readonly badgeReset: string; readonly resetCell: string; readonly sidebarResetCell: string; }
+interface QuotaPaceAssessment { readonly level: QuotaBadgeLevel; readonly mode: "pace" | "static"; readonly expectedPct?: number; readonly delta?: number; readonly summary: string; readonly tooltip: string; }
+interface QuotaRowTiming { readonly iso?: string; readonly resetMs: number; readonly diffMin: number; readonly level: QuotaBadgeLevel; readonly pace: QuotaPaceAssessment; readonly badgeReset: string; readonly resetCell: string; readonly sidebarResetCell: string; }
 const parseResetTiming = (entry: QuotaEntryLike | undefined, nowMs: number) => {
   const iso = optStr(entry?.resetTimeIso), resetMs = iso ? Date.parse(iso) : Number.NaN;
   return { ...(iso !== undefined ? { iso } : {}), resetMs, diffMin: Math.floor((resetMs - nowMs) / 60_000) };
@@ -198,9 +198,6 @@ const formatBadgeResetFromTiming = (t: { readonly resetMs: number; readonly diff
   roundedPct >= 100 || !Number.isFinite(t.resetMs) ? "" : t.diffMin <= 0 ? " · now" : ` · ${formatDurationMinutes(t.diffMin)}`;
 const formatResetCellFromTiming = (t: { readonly iso?: string; readonly resetMs: number; readonly diffMin: number }, roundedPct: number, prefix = "resets in"): string =>
   t.iso === undefined ? (roundedPct >= 100 ? "full" : "") : !Number.isFinite(t.resetMs) ? t.iso : t.diffMin <= 0 ? "resetting" : `${prefix} ${formatDurationMinutes(t.diffMin, " ")}`;
-export function formatBadgeReset(entry: QuotaEntryLike, roundedPct: number, nowMs: number): string {
-  return formatBadgeResetFromTiming(parseResetTiming(entry, nowMs), roundedPct);
-}
 
 export type QuotaModelClass = "claude-gpt" | "gemini" | "other";
 

@@ -65,7 +65,7 @@ Everything works with zero configuration. New Antigravity models appear automati
 ### OpenCode Desktop (Rune), Web, and TUI
 
 - **Desktop (Rune) and OpenCode Web (`v2.6.7+`)**: Loads automatically with an **Antigravity** Settings page, a live composer quota pill (with pace details and one-click refresh), quota badges in the model picker, a titlebar update indicator, and alerts.
-- **TUI**: Adds command-palette dialogs (**Antigravity: Settings**, **Antigravity: Show status**, **Antigravity: Show verbose status**, **Antigravity: Show quota**, **Antigravity: Refresh session**, **Antigravity: Check for updates**, **Antigravity: Automatic update checks (On/Off)**), a footer quota badge, a sidebar quota and alert panel, and daily update checks.
+- **TUI**: Adds command-palette dialogs (**Antigravity: Settings**, **Antigravity: Show status**, **Antigravity: Show verbose status**, **Antigravity: Show quota**, **Antigravity: Refresh session**, **Antigravity: Check for updates**, and **Antigravity: Toggle automatic update checks**, shown as **Antigravity: Automatic update checks (On)** or **(Off)** once loaded), a footer quota badge, a sidebar quota and alert panel, and daily update checks.
 
 ![Antigravity Settings dialog in OpenCode TUI](https://raw.githubusercontent.com/bukanpeneliti/opencode-agy-client/main/docs/assets/tui.png)
 
