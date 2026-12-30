@@ -8382,7 +8382,7 @@ propTest(
         if (envNorm && pbtAuthKnownSet.has(envNorm)) {
           expected = { method: envNorm, source: "environment", ...(warning ? { warning } : {}) };
         } else {
-          if (envVal) warning ??= `Unknown sign-in method "${envVal}" in the ANTIGRAVITY_ACP_AUTH_METHOD environment variable. Using your saved Antigravity login.`;
+          if (envVal) warning ??= `Unknown sign-in method "${envVal}" in your environment settings. Using your saved Antigravity login.`;
           expected = { source: "cached-login", ...(warning ? { warning } : {}) };
         }
       }

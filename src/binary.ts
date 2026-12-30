@@ -281,7 +281,7 @@ export function resolveAuthMethodDetailed(
   const envRaw = (findEnvValue(env, "ANTIGRAVITY_ACP_AUTH_METHOD", platform === "win32") ?? "").trim(), envVal = normalizeAcpAuthMethod(envRaw);
   if (envVal) {
     if (KNOWN_AUTH_METHODS.has(envVal)) return { method: envVal, source: "environment", ...(warning ? { warning } : {}) };
-    warning ??= `Unknown sign-in method "${envRaw}" in the ANTIGRAVITY_ACP_AUTH_METHOD environment variable. Using your saved Antigravity login.`;
+    warning ??= `Unknown sign-in method "${envRaw}" in your environment settings. Using your saved Antigravity login.`;
   }
   return { source: "cached-login", ...(warning ? { warning } : {}) };
 }
