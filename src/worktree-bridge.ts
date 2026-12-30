@@ -5,8 +5,8 @@ import type { Plugin } from "@opencode/plugin";
 import type { AcpHttpMcpServer } from "./code-mode-config.js";
 import {
   LoopbackMcpBridgeHost, canonicalizePathAsync, dispatchMcpRpc, isPlainRecord, mcpErrorResult, mcpJsonResult,
-  mcpObjectSchema, nonEmpty, normalizePathKey, readToolArguments, singleFlight, validateMcpArgumentKeys, validateMcpStringArg,
-  validateOptionalBooleanArg, type McpSessionCapability, type McpTextToolResult,
+  mcpObjectSchema, mcpToolAnnotations, nonEmpty, normalizePathKey, parseToolArgs, readToolArguments, singleFlight,
+  validateMcpStringArg, validateOptionalBooleanArg, type McpSessionCapability, type McpTextToolResult,
 } from "./mcp-http.js";
 import { isPathInsideRoot, isSensitiveRelativePath, isSensitiveResource } from "./security.mjs";
 
@@ -111,7 +111,7 @@ const WORKTREE_TOOL_DEFINITIONS: ReadonlyArray<{ readonly name: string } & Recor
   {
     name: WORKTREE_TOOL_LIST,
     description: "List recorded OpenCode Git worktrees for this project. Set refresh: true after manual git worktree changes.",
-    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    annotations: mcpToolAnnotations({ readOnly: true, idempotent: true }),
     inputSchema: mcpObjectSchema({
       refresh: { type: "boolean", description: "When true, reconcile OpenCode's recorded worktree inventory from Git before listing." },
     }),
@@ -119,7 +119,7 @@ const WORKTREE_TOOL_DEFINITIONS: ReadonlyArray<{ readonly name: string } & Recor
   {
     name: WORKTREE_TOOL_CREATE,
     description: "Create an OpenCode Git worktree for this project and return its directory. Leave directory omitted so OpenCode's worktree.directory setting applies.",
-    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    annotations: mcpToolAnnotations(),
     inputSchema: mcpObjectSchema({
       name: { type: "string", description: "Optional leaf directory name created under the worktree parent." },
       branch: { type: "string", description: "Optional existing Git starting ref (branch, tag, or commit). This selects the base commit and does not create a new branch name." },
@@ -130,7 +130,7 @@ const WORKTREE_TOOL_DEFINITIONS: ReadonlyArray<{ readonly name: string } & Recor
   {
     name: WORKTREE_TOOL_REMOVE,
     description: "Remove a recorded OpenCode worktree after an edit permission decision. Refuses unrecorded directories and the current session directory.",
-    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+    annotations: mcpToolAnnotations({ destructive: true }),
     inputSchema: mcpObjectSchema({
       directory: { type: "string", description: "Directory of a recorded worktree to remove." },
       force: { type: "boolean", description: "Remove even when the worktree has local changes." },
@@ -139,7 +139,7 @@ const WORKTREE_TOOL_DEFINITIONS: ReadonlyArray<{ readonly name: string } & Recor
   {
     name: WORKTREE_TOOL_SESSION_MOVE,
     description: "Move this session to another directory. The move is queued and takes effect after the current turn completes.",
-    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    annotations: mcpToolAnnotations({ idempotent: true }),
     inputSchema: mcpObjectSchema({
       directory: { type: "string", description: "Destination directory. Relative paths and ~ resolve against the current session directory." },
     }, ["directory"]),
@@ -197,10 +197,8 @@ export class WorktreeBridgeHost extends LoopbackMcpBridgeHost<WorktreeSessionCap
   }
 
   getStatusInfo(): { readonly enabled: boolean; readonly tools: readonly string[]; readonly activeSessions: number } {
-    return { ...this.getBaseStatusInfo(), tools: this.getAvailableToolNames() };
+    return { ...super.getStatusInfo(), tools: this.getAvailableToolNames() };
   }
-
-  async dispose(): Promise<void> { await this.disposeBridge(); }
 
   private listTools(): ReadonlyArray<Record<string, unknown>> {
     const available = new Set(this.getAvailableToolNames());
@@ -287,13 +285,12 @@ export class WorktreeBridgeHost extends LoopbackMcpBridgeHost<WorktreeSessionCap
 
   private async callList(cap: WorktreeSessionCapability, args: Record<string, unknown>, signal?: AbortSignal): Promise<McpTextToolResult> {
     const call = this.activeCall(cap, signal, `${WORKTREE_TOOL_LIST} was cancelled`);
-    const parsed = validateMcpArgumentKeys(args, ["refresh"]);
+    const parsed = parseToolArgs(args, ["refresh"], { refresh: { validate: validateOptionalBooleanArg } });
     if ("error" in parsed) return fail(parsed.error);
-    const refresh = validateOptionalBooleanArg(parsed.value.refresh, "refresh");
-    if ("error" in refresh) return fail(refresh.error);
+    const refresh = parsed.value.refresh as boolean | undefined;
     const list = this.openCodeCtx.worktree?.list, projectID = this.projectID();
     if (typeof list !== "function" || !projectID) return fail("worktree_list is unavailable in this OpenCode host.");
-    if (refresh.value === true && typeof this.openCodeCtx.worktree?.refresh === "function") {
+    if (refresh === true && typeof this.openCodeCtx.worktree?.refresh === "function") {
       try { await call.run(() => this.refreshWorktrees(projectID)); } catch (error) {
         call.check();
         return fail(`Failed to refresh OpenCode worktrees: ${extractWorktreeError(error)?.message ?? (error instanceof Error ? error.message : String(error))}`);
@@ -306,7 +303,7 @@ export class WorktreeBridgeHost extends LoopbackMcpBridgeHost<WorktreeSessionCap
 
   private async callCreate(cap: WorktreeSessionCapability, args: Record<string, unknown>, signal?: AbortSignal): Promise<McpTextToolResult> {
     const call = this.activeCall(cap, signal, `${WORKTREE_TOOL_CREATE} was cancelled`);
-    const parsed = validateMcpArgumentKeys(args, ["name", "branch", "from", "directory"]);
+    const parsed = parseToolArgs(args, ["name", "branch", "from", "directory"]);
     if ("error" in parsed) return fail(parsed.error);
     const create = this.openCodeCtx.worktree?.create, projectID = this.projectID(), perm = this.openCodeCtx.permission?.assert;
     if (typeof create !== "function" || !projectID || typeof perm !== "function") return fail("worktree_create is unavailable in this OpenCode host.");
@@ -350,16 +347,16 @@ export class WorktreeBridgeHost extends LoopbackMcpBridgeHost<WorktreeSessionCap
 
   private async callRemove(cap: WorktreeSessionCapability, args: Record<string, unknown>, signal?: AbortSignal): Promise<McpTextToolResult> {
     const call = this.activeCall(cap, signal, `${WORKTREE_TOOL_REMOVE} was cancelled`);
-    const parsed = validateMcpArgumentKeys(args, ["directory", "force"]);
+    const parsed = parseToolArgs(args, ["directory", "force"], {
+      directory: { required: true, validate: validateMcpStringArg },
+      force: { validate: validateOptionalBooleanArg },
+    });
     if ("error" in parsed) return fail(parsed.error);
-    const dirArg = validateMcpStringArg(parsed.value.directory, "directory");
-    if ("error" in dirArg) return fail(dirArg.error);
-    const forceArg = validateOptionalBooleanArg(parsed.value.force, "force");
-    if ("error" in forceArg) return fail(forceArg.error);
-    const force = forceArg.value === true, projectID = this.projectID(), wt = this.openCodeCtx.worktree, perm = this.openCodeCtx.permission?.assert;
+    const directory = parsed.value.directory as string, force = parsed.value.force === true;
+    const projectID = this.projectID(), wt = this.openCodeCtx.worktree, perm = this.openCodeCtx.permission?.assert;
     if (!projectID || typeof wt?.list !== "function" || typeof wt?.remove !== "function" || typeof perm !== "function") return fail("worktree_remove is unavailable in this OpenCode host.");
     const canonicalizeCached = createCanonicalizeCache();
-    const checked = await this.validatePathArg(dirArg.value, "directory", cap.cwd, call, { canonicalize: canonicalizeCached });
+    const checked = await this.validatePathArg(directory, "directory", cap.cwd, call, { canonicalize: canonicalizeCached });
     if ("content" in checked) return checked;
     const target = checked.canonical, targetKey = normalizePathKey(target);
     const findMatch = (raw: unknown): Promise<RecordedWorktree | undefined> =>
@@ -410,18 +407,17 @@ export class WorktreeBridgeHost extends LoopbackMcpBridgeHost<WorktreeSessionCap
 
   private async callSessionMove(cap: WorktreeSessionCapability, args: Record<string, unknown>, signal?: AbortSignal): Promise<McpTextToolResult> {
     const call = this.activeCall(cap, signal, `${WORKTREE_TOOL_SESSION_MOVE} was cancelled`);
-    const parsed = validateMcpArgumentKeys(args, ["directory"]);
+    const parsed = parseToolArgs(args, ["directory"], { directory: { required: true, validate: validateMcpStringArg } });
     if ("error" in parsed) return fail(parsed.error);
-    const dirArg = validateMcpStringArg(parsed.value.directory, "directory");
-    if ("error" in dirArg) return fail(dirArg.error);
+    const directory = parsed.value.directory as string;
     const move = this.openCodeCtx.session?.move;
     if (typeof move !== "function") return fail("session_move is unavailable in this OpenCode host.");
-    const resolved = expandDir(dirArg.value, cap.cwd);
+    const resolved = expandDir(directory, cap.cwd);
     const stat = await this.statPath(call, resolved);
     if (!stat) return fail(`Directory "${resolved}" does not exist.`);
     if (!stat.isDirectory()) return fail(`Path "${resolved}" is not a directory.`);
     const canonicalizeCached = createCanonicalizeCache();
-    const checked = await this.validatePathArg(dirArg.value, "directory", cap.cwd, call, { canonicalize: canonicalizeCached, destination: true, resolved });
+    const checked = await this.validatePathArg(directory, "directory", cap.cwd, call, { canonicalize: canonicalizeCached, destination: true, resolved });
     if ("content" in checked) return checked;
     const resolvedDir = checked.canonical;
     const session = await call.run(() => this.openCodeCtx.session?.get?.({ sessionID: cap.sessionID }).catch(() => undefined));

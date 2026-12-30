@@ -2007,7 +2007,9 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect(Array.isArray(await search({ query: "opencode.models" }))).toBe(true);
       expect(await search({ query: "opencode.models" })).toEqual([expect.objectContaining({ server: "opencode", tool: "models" })]);
       expect(await search({ query: "tools.opencode.models" })).toEqual([expect.objectContaining({ server: "opencode", tool: "models" })]);
+      expect(await search({ query: "tools.opencode.models", offset: 1 })).toEqual([]);
       expect(await search({ query: "tools.fetch" })).toEqual([expect.objectContaining({ server: "builtin", tool: "fetch" })]);
+      expect(await search({ query: "tools.fetch", offset: 1 })).toEqual([]);
       expect(await search({ query: "builtin.fetch" })).toEqual([expect.objectContaining({ server: "builtin", tool: "fetch" })]);
       expect((await search({ query: "fetch", namespace: "builtin" })).map((item) => item.tool)).toEqual(["fetch", "webfetch"]);
       expect(await search({ query: "tools.read" })).toEqual([expect.objectContaining({ server: "builtin", tool: "read" })]);
@@ -3478,9 +3480,9 @@ describe("Code Mode host perf caches", () => {
         },
       },
       provider: { list: async () => { providerCalls += 1; return { data: [{ id: "p1", name: "Provider One" }] }; } },
-      reference: { list: async () => { referenceCalls += 1; return { data: [{ name: "docs", path: "docs", description: "Docs" }] }; } },
+      reference: { list: async () => { referenceCalls += 1; return { data: [{ name: "docs", path: "docs", description: "Docs" }, { name: "hidden-docs", path: "hidden", description: "Hidden Docs", hidden: true }] }; } },
       skill: { list: async () => { skillCalls += 1; return { data: [{ id: "s1", name: "Skill One", description: "Skill" }] }; } },
-      agent: { list: async () => { agentCalls += 1; return { data: [{ id: "build", name: "Build", mode: "primary" }] }; } },
+      agent: { list: async () => { agentCalls += 1; return { data: [{ id: "build", name: "Build", mode: "primary" }, { id: "hidden-build", name: "Hidden Build", mode: "subagent", hidden: true }] }; } },
     };
     return withHost(async (host) => {
       const hostAny = host as any;
@@ -3501,16 +3503,26 @@ describe("Code Mode host perf caches", () => {
       await hostAny.executeOpenCodeSkills(cwd, {});
       await hostAny.executeOpenCodeSkills(cwd, {});
       expect(skillCalls).toBe(1);
-      await hostAny.executeOpenCodeReferences(cwd, {});
-      await hostAny.executeOpenCodeReferences(cwd, {});
+      const defaultRefs = await hostAny.executeOpenCodeReferences(cwd, {});
+      const explicitRefs = await hostAny.executeOpenCodeReferences(cwd, { includeHidden: false });
+      expect(defaultRefs).toEqual({ references: [{ name: "docs", path: "docs", description: "Docs" }] });
+      expect(explicitRefs).toEqual(defaultRefs);
+      const allRefs = await hostAny.executeOpenCodeReferences(cwd, { includeHidden: true });
+      expect(allRefs).toEqual({ references: [
+        { name: "docs", path: "docs", description: "Docs" },
+        { name: "hidden-docs", path: "hidden", description: "Hidden Docs" },
+      ] });
       expect(referenceCalls).toBe(1);
-      await hostAny.executeOpenCodeReferences(cwd, { includeHidden: true });
-      expect(referenceCalls).toBe(2);
-      await hostAny.executeOpenCodeAgents(cwd, {});
-      await hostAny.executeOpenCodeAgents(cwd, {});
+      const defaultAgents = await hostAny.executeOpenCodeAgents(cwd, {});
+      const explicitAgents = await hostAny.executeOpenCodeAgents(cwd, { includeHidden: false });
+      expect(defaultAgents).toEqual({ agents: [{ id: "build", name: "Build", mode: "primary" }] });
+      expect(explicitAgents).toEqual(defaultAgents);
+      const allAgents = await hostAny.executeOpenCodeAgents(cwd, { includeHidden: true });
+      expect(allAgents).toEqual({ agents: [
+        { id: "build", name: "Build", mode: "primary" },
+        { id: "hidden-build", name: "Hidden Build", mode: "subagent" },
+      ] });
       expect(agentCalls).toBe(1);
-      await hostAny.executeOpenCodeAgents(cwd, { includeHidden: true });
-      expect(agentCalls).toBe(2);
       hostAny.invalidateProxiedToolList();
       await hostAny.executeOpenCodeSkills(cwd, {});
       expect(skillCalls).toBe(1);
@@ -3522,7 +3534,7 @@ describe("Code Mode host perf caches", () => {
       await hostAny.executeOpenCodeModels(cwd, {});
       expect(modelCalls).toBe(4);
       await hostAny.executeOpenCodeAgents(cwd, {});
-      expect(agentCalls).toBe(3);
+      expect(agentCalls).toBe(2);
     }, { cwd, ctx });
   });
 
@@ -5333,7 +5345,7 @@ describe("Code Mode v2 OpenCode MCP bridging and read-only tools.opencode.*", ()
         });
         expect(out.refsHidden.references.map((item: any) => item.name)).toEqual(["docs", "hidden-ref"]);
         expect(out.refsHidden.references[1].source).toEqual({ type: "git", repository: "https://example.com/repo.git", branch: "main" });
-        expect(referenceCalls).toEqual([{ location: { directory: dir } }, { location: { directory: dir } }]);
+        expect(referenceCalls).toEqual([{ location: { directory: dir } }]);
 
         expect(out.skills).toEqual({
           skills: [
@@ -5370,7 +5382,7 @@ describe("Code Mode v2 OpenCode MCP bridging and read-only tools.opencode.*", ()
         expect(JSON.stringify(out.agentsHidden)).not.toContain("Bearer");
         expect(JSON.stringify(out.agentsHidden)).not.toContain("permissions");
         expect(JSON.stringify(out.agentsHidden)).not.toContain("request");
-        expect(agentCalls).toEqual([{ location: { directory: dir } }, { location: { directory: dir } }]);
+        expect(agentCalls).toEqual([{ location: { directory: dir } }]);
 
         const cap = (host as any).server.capabilities.get("sess-opencode");
         const callOpenCode = (tool: string, args: unknown) =>

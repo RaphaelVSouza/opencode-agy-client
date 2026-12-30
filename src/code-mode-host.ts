@@ -339,11 +339,12 @@ function walkSchemaType(d: any, depth: number, opts: SchemaWalkOptions): string 
 function summarizeInputSchema(schema: Record<string, unknown>): Record<string, string> {
   if (!isPlainRecord(schema)) return {};
   const cached = inputSchemaSummaryCache.get(schema);
-  if (cached) return { ...cached };
+  if (cached) return cached;
   const props = schema.properties;
   if (!isPlainRecord(props)) {
-    inputSchemaSummaryCache.set(schema, {});
-    return {};
+    const empty = Object.freeze({});
+    inputSchemaSummaryCache.set(schema, empty);
+    return empty;
   }
   const MAX_SUMMARY_CHARS = 900, MAX_TYPE_ONLY_CHARS = 1_200;
   const req = schemaRequiredSet(schema);
@@ -374,8 +375,9 @@ function summarizeInputSchema(schema: Record<string, unknown>): Record<string, s
       }
     }
   }
-  inputSchemaSummaryCache.set(schema, { ...out });
-  return out;
+  const frozen = Object.freeze({ ...out });
+  inputSchemaSummaryCache.set(schema, frozen);
+  return frozen;
 }
 
 function renderInputSignature(schema: unknown): string {
@@ -1014,9 +1016,10 @@ export class CodeModeHost {
     this.searchCatalogCache.clear();
     this.searchServerIndexCache.clear();
   }
-  private clearDerivedToolCaches(): void {
+  private clearDerivedToolCaches(clearProxiedCatalog = true): void {
     this.proxiedTargetsCache = undefined;
     this.registeredMcpToolsCache.clear();
+    if (clearProxiedCatalog) this.proxiedCatalogCache.clear();
     this.clearSearchCaches();
     this.openCodeVirtualToolsCache.clear(); this.derivedCatalogCache.clear();
   }
@@ -1330,11 +1333,14 @@ export class CodeModeHost {
   private formatToolResult(payload: unknown, isError = false, cachedSecrets?: readonly string[]) {
     const compact = JSON.stringify(payload);
     let text = compact;
-    if (compact.length * 3 > CODE_MODE_PRETTY_THRESHOLD_BYTES) {
+    const compactLength = compact.length;
+    const exceedsPrettyThreshold = compactLength > CODE_MODE_PRETTY_THRESHOLD_BYTES ||
+      (compactLength * 3 > CODE_MODE_PRETTY_THRESHOLD_BYTES && !ASCII_ONLY_RE.test(compact) && Buffer.byteLength(compact, "utf8") > CODE_MODE_PRETTY_THRESHOLD_BYTES);
+    if (exceedsPrettyThreshold) {
       if (!fitsUtf8Bytes(compact, CODE_MODE_MAX_OUTPUT_BYTES)) {
         return mcpTextResult(JSON.stringify({ error: `Code Mode result exceeds the ${CODE_MODE_MAX_OUTPUT_BYTES}-byte output limit` }), true);
       }
-      if ((compact.length > CODE_MODE_PRETTY_THRESHOLD_BYTES || Buffer.byteLength(compact, "utf8") > CODE_MODE_PRETTY_THRESHOLD_BYTES) && payload !== null && typeof payload === "object") {
+      if (payload !== null && typeof payload === "object") {
         const pretty = JSON.stringify(payload, null, 2);
         if (fitsUtf8Bytes(pretty, CODE_MODE_MAX_OUTPUT_BYTES)) text = pretty;
       }
@@ -1392,7 +1398,7 @@ export class CodeModeHost {
     this.openCodeToolListInFlight = undefined;
     this.openCodeToolListVersion += 1;
     this.openCodeToolListSignature = undefined;
-    this.clearDerivedToolCaches();
+    this.clearDerivedToolCaches(false);
   }
 
   private getOpenCodeRegisteredTools(): Promise<readonly RegisteredOpenCodeTool[]> {
@@ -1418,7 +1424,7 @@ export class CodeModeHost {
           this.openCodeToolListSignature = signature;
           this.openCodeToolListCache = { expiresAt: Date.now() + OPENCODE_MCP_TOOL_LIST_TTL_MS, tools };
           this.lastRegisteredNamespaces = extractRegisteredNamespaces(tools);
-          this.clearDerivedToolCaches();
+          this.clearDerivedToolCaches(false);
           this.clearOpenCodeListCaches();
         }
         return tools;
@@ -1744,7 +1750,7 @@ export class CodeModeHost {
     const args = assertObjectWithKeys(rawArgs, "references", ["includeHidden"]);
     if (args.includeHidden !== undefined && typeof args.includeHidden !== "boolean") throw new TypeError("includeHidden must be a boolean");
     const includeHidden = args.includeHidden === true, secrets = this.collectProxiedEnvSecrets();
-    const data = await this.getCachedOpenCodeList(this.openCodeReferencesListCache, `${cwd}\0${includeHidden}`, async () => unwrapOpenCodeApiData(await referenceApi.list!({ location: { directory: cwd } })));
+    const data = await this.getCachedOpenCodeList(this.openCodeReferencesListCache, cwd, async () => unwrapOpenCodeApiData(await referenceApi.list!({ location: { directory: cwd } })));
     const references: Array<Record<string, unknown>> = [];
     for (const item of Array.isArray(data) ? data : []) {
       if (!isPlainRecord(item) || (item.hidden === true && !includeHidden)) continue;
@@ -1779,7 +1785,7 @@ export class CodeModeHost {
     const args = assertObjectWithKeys(rawArgs, "agents", ["includeHidden"]);
     if (args.includeHidden !== undefined && typeof args.includeHidden !== "boolean") throw new TypeError("includeHidden must be a boolean");
     const includeHidden = args.includeHidden === true, secrets = this.collectProxiedEnvSecrets();
-    const data = await this.getCachedOpenCodeList(this.openCodeAgentsListCache, `${cwd}\0${includeHidden}`, async () => unwrapOpenCodeApiData(await agentApi.list!({ location: { directory: cwd } })));
+    const data = await this.getCachedOpenCodeList(this.openCodeAgentsListCache, cwd, async () => unwrapOpenCodeApiData(await agentApi.list!({ location: { directory: cwd } })));
     const agents: Array<Record<string, unknown>> = [];
     for (const item of Array.isArray(data) ? data : []) {
       if (!isPlainRecord(item) || (item.hidden === true && !includeHidden)) continue;
@@ -1984,12 +1990,12 @@ export class CodeModeHost {
       const pathSegments = hasToolsPrefix ? rawSegments.slice(1) : rawSegments;
       if (hasToolsPrefix && pathSegments.length === 1) {
         for (const entry of indexedCatalog) {
-          if (entry.nameLc === pathSegments[0] && (!toolFilter || entry.nameLc.includes(toolFilter))) return [wantFullSchema ? entry.fullItem : copyCompactSearchItem(entry.compactItem)];
+          if (entry.nameLc === pathSegments[0] && (!toolFilter || entry.nameLc.includes(toolFilter))) return offset === 0 ? [wantFullSchema ? entry.fullItem : copyCompactSearchItem(entry.compactItem)] : [];
         }
       } else if (pathSegments.length >= 2 && pathSegments.length <= 4) {
         const targetTool = pathSegments.slice(1).join(".");
         for (const entry of indexedCatalog) {
-          if (entry.serverLc === pathSegments[0] && entry.nameLc === targetTool && (!toolFilter || entry.nameLc.includes(toolFilter))) return [wantFullSchema ? entry.fullItem : copyCompactSearchItem(entry.compactItem)];
+          if (entry.serverLc === pathSegments[0] && entry.nameLc === targetTool && (!toolFilter || entry.nameLc.includes(toolFilter))) return offset === 0 ? [wantFullSchema ? entry.fullItem : copyCompactSearchItem(entry.compactItem)] : [];
         }
       }
     }
@@ -2382,7 +2388,7 @@ export class CodeModeHost {
     if (!pool) return;
     const idx = pool.slots.indexOf(slot); if (idx !== -1) pool.slots.splice(idx, 1);
     this.disposeWarmSlot(slot);
-    if (pool.slots.length === 0 && (this.activeWorkspaceExecutions.get(key) ?? 0) === 0) { pool.targetDepth = 1; this.warmWorkers.delete(key); }
+    if (pool.slots.length === 0 && (this.activeWorkspaceExecutions.get(key) ?? 0) === 0) { this.warmWorkers.delete(key); }
   }
 
   private evictWarmWorker(key: string): ChildProcessWithoutNullStreams[] {

@@ -5,8 +5,8 @@ import path from "node:path";
 import type { Plugin } from "@opencode/plugin";
 import type { AcpHttpMcpServer } from "./code-mode-config.js";
 import {
-  LoopbackMcpBridgeHost, RpcError, dispatchMcpRpc, mcpErrorResult, mcpObjectSchema, mcpTextResult, nonEmpty,
-  normalizePathKey, readToolArguments, setBoundedMapEntry, singleFlight, validateMcpArgumentKeys, validateMcpStringArg, type McpSessionCapability,
+  LoopbackMcpBridgeHost, RpcError, dispatchMcpRpc, mcpErrorResult, mcpObjectSchema, mcpTextResult, mcpToolAnnotations, nonEmpty,
+  normalizePathKey, parseToolArgs, setBoundedMapEntry, singleFlight, validateMcpStringArg, type McpSessionCapability,
 } from "./mcp-http.js";
 import { isPathInsideRoot, isSensitiveExternalPath, isSensitiveRelativePath, isSensitiveResource, scrubSecrets, truncateUtf8WithSuffix } from "./security.mjs";
 
@@ -298,15 +298,6 @@ async function listCatalogSkills(cwd: string, skillApi: OpenCodeSkillApi): Promi
     out.push(projectSkill(id, typeof info.description === "string" ? collapseWhitespace(info.description) : "", { name: nonEmpty(info.name) || undefined, autoinvoke: typeof info.autoinvoke === "boolean" ? info.autoinvoke : undefined, path: skillPath, content: typeof info.content === "string" ? info.content : undefined, version, originServer: readCatalogOriginServer(info, skillPath) }));
   }
   return out;
-}
-
-export async function hasManualOpenCodeSkills(cwd: string, skillApi?: OpenCodeSkillApi): Promise<boolean> {
-  if (!skillApi) return false;
-  try {
-    return (await listCatalogSkills(cwd, skillApi)).some((s) => s.autoinvoke === false);
-  } catch {
-    return false;
-  }
 }
 
 export async function resolveOpenCodeSkills(
@@ -640,13 +631,13 @@ const SKILL_TOOL_DEFINITIONS = [
       id: { type: "string", description: "OpenCode skill ID to load." },
       file: { type: "string", description: "Optional relative path to a companion file inside the skill directory (for example references/guide.md)." },
     }, ["id"]),
-    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    annotations: mcpToolAnnotations({ readOnly: true, idempotent: true }),
   },
   {
     name: SKILL_TOOL_LIST,
     description: "List available auto-invokable OpenCode skills in this session (excludes autoinvoke: false skills).",
     inputSchema: mcpObjectSchema({}),
-    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    annotations: mcpToolAnnotations({ readOnly: true, idempotent: true }),
   },
 ];
 export class SkillBridgeHost extends LoopbackMcpBridgeHost<SkillSessionCapability> {
@@ -674,8 +665,6 @@ export class SkillBridgeHost extends LoopbackMcpBridgeHost<SkillSessionCapabilit
   async buildMcpServer(sessionID: string, cwd: string): Promise<AcpHttpMcpServer | undefined> {
     return this.enabled ? this.issueBridgeServer(sessionID, cwd) : undefined;
   }
-
-  getStatusInfo(): { readonly enabled: boolean; readonly activeSessions: number } { return this.getBaseStatusInfo(); }
 
   invalidateSkillCache(): void {
     this.skillListGeneration += 1;
@@ -706,7 +695,7 @@ export class SkillBridgeHost extends LoopbackMcpBridgeHost<SkillSessionCapabilit
 
   async dispose(): Promise<void> {
     this.invalidateSkillCache();
-    await this.disposeBridge();
+    await super.dispose();
   }
 
   private async resolveExplicitManualSkill(
@@ -745,13 +734,29 @@ export class SkillBridgeHost extends LoopbackMcpBridgeHost<SkillSessionCapabilit
       callTool: async (toolName, rawArgs) => {
         if (toolName !== SKILL_TOOL_LIST && toolName !== SKILL_TOOL_LOAD) throw new RpcError(-32601, `Unknown tool: ${toolName}`);
         const checkActive = () => { this.assertCapabilityActive(cap); if (signal.aborted) throw new Error(`${toolName} was cancelled`); };
-        checkActive(); const raw = readToolArguments(rawArgs); if (!raw) return mcpErrorResult("Tool arguments must be a JSON object.");
-        const parsed = validateMcpArgumentKeys(raw, toolName === SKILL_TOOL_LOAD ? ["id", "file"] : []); if ("error" in parsed) return mcpErrorResult(parsed.error); const args = parsed.value;
+        checkActive();
+        const parsed = parseToolArgs(
+          rawArgs,
+          toolName === SKILL_TOOL_LOAD ? ["id", "file"] : [],
+          toolName === SKILL_TOOL_LOAD
+            ? {
+                id: {
+                  required: true,
+                  validate: (raw, field) => {
+                    const value = nonEmpty(raw);
+                    return value ? { value } : { error: `Missing required string parameter "${field}".` };
+                  },
+                },
+                file: { validate: validateMcpStringArg },
+              }
+            : undefined,
+        );
+        if ("error" in parsed) return mcpErrorResult(parsed.error);
+        const args = parsed.value;
         let rawId = "", fileArg: string | undefined;
         if (toolName === SKILL_TOOL_LOAD) {
-          rawId = nonEmpty(args.id);
-          if (!rawId) return mcpErrorResult('Missing required string parameter "id".');
-          if (args.file !== undefined) { const validated = validateMcpStringArg(args.file, "file"); if ("error" in validated) return mcpErrorResult(validated.error); fileArg = validated.value; }
+          rawId = args.id as string;
+          fileArg = args.file as string | undefined;
         }
         checkActive(); const allSkills = await Promise.resolve(this.getSessionSkills(cap.sessionID, cap.cwd));
         checkActive(); const skills = allSkills.filter((s) => s.autoinvoke !== false);

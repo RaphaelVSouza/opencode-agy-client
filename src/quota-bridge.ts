@@ -3,7 +3,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { clampPercent, fetchAgyQuotaStructured, formatAgyQuotaBuckets, normalizeQuotaWindow, shortenQuotaGroup, type AgyQuotaBucket } from "./binary.js";
 import { scrubSecrets } from "./security.mjs";
 import {
-  closeNodeHttpServer, guardLoopbackHttpRequest, listenLoopback,
+  closeNodeHttpServer, configureLoopbackKeepAlive, guardLoopbackHttpRequest, listenLoopback,
   sha256, verifyBearerAuthorization, writeJsonHttpResponse,
 } from "./mcp-http.js";
 import { QUOTA_BRIDGE_PORT_ENV, QUOTA_BRIDGE_TOKEN_ENV, QUOTA_BRIDGE_TOKEN_MIN_LENGTH } from "./rpc-events.js";
@@ -189,6 +189,7 @@ export async function startAgyQuotaBridge(options: AgyQuotaBridgeOptions): Promi
   };
 
   const server: Server = createServer((req, res) => void handleRequest(req, res));
+  configureLoopbackKeepAlive(server);
   let boundPort: number;
   try {
     boundPort = await listenLoopback(server, requestedPort, "Quota bridge");

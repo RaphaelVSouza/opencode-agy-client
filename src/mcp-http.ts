@@ -119,14 +119,24 @@ export function realpathCanonical(value: string): Promise<string> {
   return cachedRealpathNativeAsync(value);
 }
 
+function canonicalAncestors(resolved: string): ReadonlyArray<{ readonly candidate: string; readonly missing: readonly string[] }> {
+  const candidates: Array<{ readonly candidate: string; readonly missing: readonly string[] }> = [];
+  const missing: string[] = [];
+  for (let cur: string | undefined = resolved; cur !== undefined; cur = stepParent(cur, missing)) {
+    candidates.push({ candidate: cur, missing: [...missing] });
+  }
+  return candidates;
+}
+
+const joinMissingSegments = (real: string, missing: readonly string[]): string =>
+  missing.length === 0 ? real : path.join(real, ...missing);
+
 /** Resolves symlinks while preserving missing trailing path segments under the nearest existing ancestor. */
 export function canonicalizePath(value: string): string {
   const resolved = path.resolve(value);
-  const missing: string[] = [];
-  for (let cur: string | undefined = resolved; cur !== undefined; cur = stepParent(cur, missing)) {
+  for (const { candidate, missing } of canonicalAncestors(resolved)) {
     try {
-      const real = fs.realpathSync.native(cur);
-      return missing.length === 0 ? real : path.join(real, ...missing);
+      return joinMissingSegments(fs.realpathSync.native(candidate), missing);
     } catch (err) {
       if (!isEnoent(err)) return resolved;
     }
@@ -136,11 +146,9 @@ export function canonicalizePath(value: string): string {
 
 export async function canonicalizePathAsync(value: string): Promise<string> {
   const resolved = path.resolve(value);
-  const missing: string[] = [];
-  for (let cur: string | undefined = resolved; cur !== undefined; cur = stepParent(cur, missing)) {
+  for (const { candidate, missing } of canonicalAncestors(resolved)) {
     try {
-      const real = await realpathCanonical(cur);
-      return missing.length === 0 ? real : path.join(real, ...missing);
+      return joinMissingSegments(await realpathCanonical(candidate), missing);
     } catch (err) {
       if (!isEnoent(err)) return resolved;
     }
@@ -180,6 +188,46 @@ export function validateMcpArgumentKeys(
   return unknownKey
     ? { error: `Unknown argument "${unknownKey}". Accepted arguments: ${allowed.length > 0 ? allowed.join(", ") : "none"}.` }
     : { value: args };
+}
+
+export interface McpToolArgSpec<T = unknown> {
+  readonly required?: boolean;
+  readonly validate: (raw: unknown, field: string) => ValidatedMcpInput<T>;
+}
+
+export function parseToolArgs(
+  raw: unknown,
+  allowedKeys: readonly string[],
+  specs?: Readonly<Record<string, McpToolArgSpec>>,
+): ValidatedMcpInput<Record<string, unknown>> {
+  const args = readToolArguments(raw);
+  if (!args) return { error: "Tool arguments must be a JSON object." };
+  const checked = validateMcpArgumentKeys(args, allowedKeys);
+  if ("error" in checked) return checked;
+  if (!specs) return checked;
+  const out: Record<string, unknown> = {};
+  for (const [field, spec] of Object.entries(specs)) {
+    const value = args[field];
+    if (value === undefined && !spec.required) continue;
+    const validated = spec.validate(value, field);
+    if ("error" in validated) return validated;
+    if (validated.value !== undefined) out[field] = validated.value;
+  }
+  return { value: out };
+}
+
+export function mcpToolAnnotations(options: {
+  readonly readOnly?: boolean;
+  readonly destructive?: boolean;
+  readonly idempotent?: boolean;
+  readonly openWorld?: boolean;
+} = {}): { readonly readOnlyHint: boolean; readonly destructiveHint: boolean; readonly idempotentHint: boolean; readonly openWorldHint: boolean } {
+  return {
+    readOnlyHint: options.readOnly ?? false,
+    destructiveHint: options.destructive ?? false,
+    idempotentHint: options.idempotent ?? false,
+    openWorldHint: options.openWorld ?? false,
+  };
 }
 
 export async function dispatchMcpRpc(options: {
@@ -256,9 +304,9 @@ export function verifyBearerAuthorization(authHeader: unknown, expectedHash: Buf
   return Boolean(bearer && crypto.timingSafeEqual(sha256(bearer), expectedHash));
 }
 
-export interface LoopbackHttpGuardFailure { readonly ok: false; readonly status: number; readonly error: string; }
-export type LoopbackHttpGuardSuccess<T> = { readonly ok: true; readonly pathname: string; readonly value: T };
-export type LoopbackHttpGuardAuthorization<T> = { readonly ok: true; readonly value: T } | LoopbackHttpGuardFailure;
+interface LoopbackHttpGuardFailure { readonly ok: false; readonly status: number; readonly error: string; }
+type LoopbackHttpGuardSuccess<T> = { readonly ok: true; readonly pathname: string; readonly value: T };
+type LoopbackHttpGuardAuthorization<T> = { readonly ok: true; readonly value: T } | LoopbackHttpGuardFailure;
 export function guardLoopbackHttpRequest<T>(
   req: Pick<http.IncomingMessage, "headers" | "method" | "url">, options: { readonly authorize: (pathname: string) => LoopbackHttpGuardAuthorization<T>; readonly allowedMethods: readonly string[]; readonly invalidUrl?: { readonly status: number; readonly error: string } },
 ): LoopbackHttpGuardSuccess<T> | LoopbackHttpGuardFailure {
@@ -314,6 +362,13 @@ export async function closeNodeHttpServer(server: http.Server, timeoutMs = 1_000
     const finish = () => { clearTimers(...timers); resolve(); };
     try { server.close(finish); } catch { finish(); }
   });
+}
+
+export function configureLoopbackKeepAlive(server: http.Server): void {
+  // Keep idle sockets open past Go's 90s DefaultTransport IdleConnTimeout and leave RPC deadlines to onRpc/AbortSignal.
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
+  server.requestTimeout = 0;
 }
 
 export class LoopbackMcpHttpServer<TCap extends McpSessionCapability> {
@@ -434,10 +489,7 @@ export class LoopbackMcpHttpServer<TCap extends McpSessionCapability> {
     if (this.server && this.boundPort > 0) return this.boundPort;
     if (!this.startPromise) {
       const server = http.createServer((req, res) => void this.handleHttpRequest(req, res));
-      // Keep idle sockets open past Go's 90s DefaultTransport IdleConnTimeout and leave RPC deadlines to onRpc/AbortSignal.
-      server.keepAliveTimeout = 120_000;
-      server.headersTimeout = 125_000;
-      server.requestTimeout = 0;
+      configureLoopbackKeepAlive(server);
       this.server = server;
       this.startPromise = listenLoopback(server, 0, this.options.label).then(
         (port) => { this.startPromise = undefined; this.boundPort = port; },
@@ -592,10 +644,10 @@ export abstract class LoopbackMcpBridgeHost<TCap extends McpSessionCapability & 
   protected assertCapabilityActive(cap: TCap): void {
     assertCapabilityActive(this.httpServer, cap, `${this.serverName} host has been shut down`, `${this.serverName} session access was revoked`);
   }
-  protected getBaseStatusInfo(): { readonly enabled: boolean; readonly activeSessions: number } {
+  getStatusInfo(): { readonly enabled: boolean; readonly activeSessions: number } {
     return { enabled: this.enabled, activeSessions: this.httpServer.capabilities.size };
   }
-  protected async disposeBridge(): Promise<void> {
+  async dispose(): Promise<void> {
     this.enabled = false;
     await this.httpServer.dispose();
   }

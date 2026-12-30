@@ -13,7 +13,6 @@ import {
   buildOpenCodeSkillsInstructionBlockAsync,
   clearNativeSkillCaches,
   extractOpenCodeSkillEntries,
-  hasManualOpenCodeSkills,
   isOpenCodeSkillToolName,
   normalizeSkillId,
   resolveOpenCodeSkills,
@@ -508,9 +507,6 @@ describe("SkillBridgeHost loopback HTTP MCP server", () => {
       );
       expect(instrBlock).toContain("advertised-skill");
       expect(instrBlock).not.toContain("deploy-prod");
-      // hasManualOpenCodeSkills detects loadable autoinvoke: false skills
-      expect(await hasManualOpenCodeSkills(root, { list: async () => ({ location: { directory: root }, data: catalog }) })).toBe(true);
-      expect(await hasManualOpenCodeSkills(root, { list: async () => ({ location: { directory: root }, data: [catalog[0], catalog[2]] }) })).toBe(false);
       // list omits autoinvoke: false skill
       const listPayload = JSON.parse((await call("list")).body.result.content[0].text);
       expect(listPayload.skills.map((s: any) => s.id)).toEqual(["advertised-skill"]);

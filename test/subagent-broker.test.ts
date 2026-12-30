@@ -6274,3 +6274,105 @@ describe("SubagentBroker B22-B23 regressions", () => {
     });
   });
 });
+
+describe("SubagentBroker bridge perf regressions", () => {
+  test("persistReloadCancelledChildren serializes concurrent writes and keeps the latest snapshot", async () => {
+    await withHarness(async (harness, ctx) => {
+      const broker = brokerInternals(harness.broker);
+      const reloadKey = broker.reloadCancelledStorageKey() as string;
+      const gate = makeGate("reload-persist-serial");
+      const snapshots: Array<Array<[string, number]>> = [];
+      const originalSet = ctx.storage.set.bind(ctx.storage);
+      let gated = false;
+      ctx.storage.set = async (key: string, value: unknown) => {
+        if (key === reloadKey) {
+          const entries = (value as { entries?: Array<[string, number]> }).entries ?? [];
+          snapshots.push(entries.map(([id, ts]) => [id, ts]));
+          if (!gated) {
+            gated = true;
+            gate.markEntered();
+            await gate.releasePromise;
+          }
+        }
+        return originalSet(key, value);
+      };
+      const now = Date.now();
+      broker.reloadCancelledChildren.set("child-a", now);
+      const first = broker.persistReloadCancelledChildren() as Promise<void>;
+      await gate.enteredPromise;
+      broker.reloadCancelledChildren.set("child-b", now + 1);
+      const second = broker.persistReloadCancelledChildren() as Promise<void>;
+      await yieldTick();
+      expect(snapshots).toHaveLength(1);
+      gate.release();
+      await Promise.all([first, second]);
+      expect(snapshots.map((entries) => entries.map(([id]) => id))).toEqual([["child-a"], ["child-b", "child-a"]]);
+      const stored = harness.store.get(reloadKey) as { entries: Array<[string, number]> };
+      expect(stored.entries.map(([id]) => id)).toEqual(["child-b", "child-a"]);
+    });
+  });
+
+  test("childStepOutputMatcher short-circuits candidates without .system_generated", async () => {
+    await withTempDir("agy-step-guard-", async (root) => {
+      const fakeHome = path.join(root, "home");
+      const acpId = "acp-guard-12345678";
+      const stepFile = path.join(fakeHome, ".gemini", "antigravity-cli", "brain", acpId, ".system_generated", "steps", "1", "output.txt");
+      const plainFile = path.join(root, "src", "index.ts");
+      fs.mkdirSync(path.dirname(stepFile), { recursive: true });
+      fs.writeFileSync(stepFile, "ok");
+      await withHarness(async (harness) => {
+        const broker = harness.broker;
+        const run = {
+          childSessionID: "child-guard",
+          parentCwd: root,
+          model: { providerID: "agy-client", id: "gemini-3-pro" },
+        };
+        type StepGuardBroker = {
+          childStepOutputMatcher(run: typeof run): ((candidate: string) => boolean) | undefined;
+          buildShellStepOutputMatcher(run: typeof run, commands: readonly string[]): Promise<(candidate: string) => boolean>;
+        };
+        const guardBroker = broker as unknown as StepGuardBroker;
+        const matcher = guardBroker.childStepOutputMatcher(run);
+        if (!matcher) throw new Error("expected child step output matcher");
+        const resolveSpy = spyOn(path, "resolve");
+        try {
+          expect(matcher(plainFile)).toBe(false);
+          expect(resolveSpy.mock.calls.some((args) => args.some((arg) => typeof arg === "string" && arg.includes("index.ts")))).toBe(false);
+        } finally {
+          resolveSpy.mockRestore();
+        }
+        expect(matcher(stepFile)).toBe(true);
+        const shellGuard = await guardBroker.buildShellStepOutputMatcher(run, [`cat "${plainFile}"`]);
+        expect(shellGuard(plainFile)).toBe(false);
+      }, { root, homeDir: fakeHome, getChildAcpSessionID: () => acpId });
+    });
+  });
+
+  test("restoreInterruptedRuns preserves deterministic claim order across multiple persisted runs", async () => {
+    await withHarness(async (harness, ctx) => {
+      await harness.broker.start();
+      const childA = "order-child-a";
+      const childB = "order-child-b";
+      seedResumeChild(harness, childA, "order-run-a");
+      seedResumeChild(harness, childB, "order-run-b");
+      seedInterruptedRuns(harness, harness.broker, [
+        { runID: "order-run-a", childSessionID: childA, description: "first ordered task" },
+        { runID: "order-run-b", childSessionID: childB, description: "second ordered task" },
+      ]);
+      const order: string[] = [];
+      const originalSynthetic = ctx.session.synthetic.bind(ctx.session);
+      ctx.session.synthetic = async (input: any) => {
+        order.push(input.sessionID);
+        return originalSynthetic(input);
+      };
+      const originalGet = ctx.session.get.bind(ctx.session);
+      ctx.session.get = async (input: any) => {
+        if (input?.sessionID === childA) await delay(30);
+        return originalGet(input);
+      };
+      await harness.broker.restoreInterruptedRuns();
+      expect(order).toEqual([childA, childB]);
+      await waitForCondition(() => !harness.broker.hasActiveRuns("p1"));
+    });
+  });
+});
