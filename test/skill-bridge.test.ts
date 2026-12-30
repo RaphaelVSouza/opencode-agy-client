@@ -383,7 +383,7 @@ describe("SkillBridgeHost loopback HTTP MCP server", () => {
       const loadEmpty = await call("load", { id: "mcp-skill" });
       expect(loadEmpty.body.result.isError).toBe(true);
       expect(loadEmpty.body.result.content[0].text).toContain(
-        'Skill "mcp-skill" comes from an MCP server (skill://) and cannot be loaded through opencode-skill.',
+        'Skill "mcp-skill" comes from an MCP server (skill://) and cannot be loaded through opencode-skill. Call that MCP server\'s tool or resource directly.',
       );
       const loadInline = await call("load", { id: "inline-skill" });
       expect(loadInline.body.result.isError).toBeUndefined();
@@ -462,7 +462,7 @@ describe("SkillBridgeHost loopback HTTP MCP server", () => {
       const first = await call("load", { id: "sorted-files" });
       const firstText: string = first.body.result.content[0].text;
       expect(first.body.result.isError).toBeUndefined();
-      expect(firstText).toContain("Note: companion file list sampled (first 30 files).");
+      expect(firstText).toContain("Note: companion file list limited to 30 files (scanned up to 300 entries).");
       expect(parseFiles(firstText)).toEqual(expected);
       const secondText: string = (await call("load", { id: "sorted-files" })).body.result.content[0].text;
       expect(parseFiles(secondText)).toEqual(expected);
@@ -534,7 +534,7 @@ describe("SkillBridgeHost loopback HTTP MCP server", () => {
       const beforeDeniedAuto = permissionRequests.length;
       const deniedAuto = await call("load", { id: "denied-auto-skill" });
       expect(deniedAuto.body.result.isError).toBe(true);
-      expect(deniedAuto.body.result.content[0].text).toContain("not available in this session");
+      expect(deniedAuto.body.result.content[0].text).toContain("was not found in this session");
       expect(permissionRequests.length).toBe(beforeDeniedAuto);
       // Fails closed when permission.assert rejects
       allowManual = false;

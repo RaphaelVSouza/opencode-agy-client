@@ -779,6 +779,10 @@ function hashSubagentPrompt(prompt: string): string { return crypto.createHash("
 const delay = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 const formatModel = (m: SubagentModel) => `${m.providerID}/${m.id}${m.variant ? `#${m.variant}` : ""}`;
 const agentDriftMessage = (expected: string, actual: string) => `OpenCode subagent child switched from "${expected}" to "${actual || "none"}"`;
+const modelDriftMessage = (expected: SubagentModel, actual?: SubagentModel) =>
+  `OpenCode subagent child switched from model "${formatModel(expected)}" to "${actual ? formatModel(actual) : "none"}". Start a fresh subagent session if you need a different model.`;
+const SECRET_PATH_DENIAL_MESSAGE =
+  "OpenCode subagent sessions cannot access credential or secret paths (.gemini, tokens, or secret files). Use the workspace or approved temp directory.";
 const stripTerminalText = (text: string, maxChars = 1_000_000) =>
   text.slice(0, maxChars).replace(ANSI_ESCAPE_RE, "").replace(CONTROL_CHAR_RE, "").replace(/\r\n?/g, "\n");
 const sanitizeText = (text: string, secrets: string[] = [], maxChars = MAX_ERROR_CHARS) =>
@@ -808,8 +812,8 @@ function parseSubagentModel(raw: string): SubagentModel {
   if (hash !== -1 && rest.indexOf("#", hash + 1) !== -1) throw new TypeError('model must contain at most one "#" variant separator');
   const id = hash === -1 ? rest : rest.slice(0, hash), rawVariant = hash === -1 ? undefined : rest.slice(hash + 1);
   if (!id || (hash !== -1 && !rawVariant)) throw new TypeError('model must be in "provider/model" or "provider/model#variant" format');
-  if (!AGENT_ID_PATTERN.test(providerID) || !/^[A-Za-z0-9._:/-]+$/.test(id) || (rawVariant !== undefined && !AGENT_ID_PATTERN.test(rawVariant))) throw new TypeError("model contains invalid characters");
-  if (providerID.toLowerCase() === ACP_PROVIDER_ID && isOrchestratorModel(id)) throw new SubagentFailure("MODEL_INVALID", "Subagent model must not use an Antigravity Orchestrator model");
+  if (!AGENT_ID_PATTERN.test(providerID) || !/^[A-Za-z0-9._:/-]+$/.test(id) || (rawVariant !== undefined && !AGENT_ID_PATTERN.test(rawVariant))) throw new TypeError("model contains invalid characters (allowed: letters, digits, '.', '_', '-', '/', ':', '#')");
+  if (providerID.toLowerCase() === ACP_PROVIDER_ID && isOrchestratorModel(id)) throw new SubagentFailure("MODEL_INVALID", "Subagent model must not use an Antigravity Orchestrator model. Choose a standard chat model from tools.opencode.models.");
   const variant = rawVariant && rawVariant.toLowerCase() !== "default" ? rawVariant : undefined;
   return variant ? { providerID, id, variant } : { providerID, id };
 }
@@ -1039,7 +1043,7 @@ const CHILD_CANCEL_EVENTS: Record<string, readonly [string, string, boolean]> = 
   "session.execution.failed": ["CHILD_FAILED", "OpenCode subagent child session execution failed", true],
   "session.deleted": ["CHILD_DELETED", "OpenCode subagent child session was deleted", true],
   "session.revert.committed": ["CHILD_REVERTED", "OpenCode subagent child session was reverted", false],
-  "session.archived": ["CHILD_MOVED", "OpenCode subagent child session was archived", false],
+  "session.archived": ["CHILD_ARCHIVED", "OpenCode subagent child session was archived", false],
   "session.moved": ["CHILD_MOVED", "OpenCode subagent child session was moved", false],
 };
 
@@ -1058,7 +1062,7 @@ export class SubagentBroker {
   private readonly pendingReloadRuns = new Map<string, { readonly parentSessionID: string; readonly sessionID: string; readonly agent: string; readonly description: string; readonly readOnly: boolean; readonly parentCwd: string; readonly providerID: string; readonly model?: SubagentModel; readonly savedAt: number; readonly promptHash?: string }>();
   private readonly reconcileInFlight = new Map<string, Promise<{ readonly listed: any[]; readonly listAttempted: boolean }>>();
   private hydrationPromise?: Promise<void>;
-  private readonly completedRuns = new Map<string, { readonly parentSessionID: string; readonly status: "completed" | "failed" | "cancelled"; readonly finishedAt: number }>();
+  private readonly completedRuns = new Map<string, { readonly parentSessionID: string; readonly status: "completed" | "failed" | "cancelled"; readonly error?: string; readonly finishedAt: number }>();
   private readonly agentCatalogCache = new Map<string, { expiresAt: number; data: AgentCatalogData }>();
   private readonly agentCatalogInFlight = new Map<string, Promise<AgentCatalogData>>();
   private agentCatalogGeneration = 0;
@@ -1148,7 +1152,7 @@ export class SubagentBroker {
     if (!parentSessionID) throw new SubagentFailure("INVALID_PARENT", "A parent session ID is required");
     if (typeof cwd !== "string" || !cwd.trim()) throw new SubagentFailure("INVALID_WORKSPACE", "A workspace directory is required");
     const norm = await canonicalizeWorkspaceDirCached(cwd);
-    if (!isPathInsideRoot(this.workspaceRoot, norm)) throw new SubagentFailure("INVALID_WORKSPACE", "SubagentRun directory is outside the plugin workspace");
+    if (!isPathInsideRoot(this.workspaceRoot, norm)) throw new SubagentFailure("INVALID_WORKSPACE", "OpenCode subagent directory is outside the plugin workspace");
     const activeTurnModelID = nonEmpty(activeModelID);
     const { info: parent, canonicalDir } = await this.revalidateParent({ parentSessionID, parentCwd: norm }, { parentCwdCanonical: true, ...(activeTurnModelID ? { resolvedProviderID: ACP_PROVIDER_ID, activeModelID: activeTurnModelID } : {}) });
     return { resolvedAgent: nonEmpty(parentAgent) || nonEmpty(parent.agent) || "build", boundCwd: canonicalDir, activeTurnModelID };
@@ -1852,7 +1856,7 @@ export class SubagentBroker {
         await this.cancelRun(childRun, code, msg);
       } else if (type === "session.model.selected") {
         const m = parseModelObject(data.model);
-        if (!m || !isAllowedSubagentModel(m) || !isModelSame(childRun.model, m)) await this.cancelRun(childRun, "MODEL_DRIFT", "OpenCode subagent child changed away from the configured model");
+        if (!m || !isAllowedSubagentModel(m) || !isModelSame(childRun.model, m)) await this.cancelRun(childRun, "MODEL_DRIFT", modelDriftMessage(childRun.model, m));
       }
       return;
     }
@@ -2176,7 +2180,7 @@ export class SubagentBroker {
             const savedPriorCount = typeof item.priorAssistantCount === "number" && Number.isFinite(item.priorAssistantCount) ? item.priorAssistantCount : undefined;
             const lastAssistant = assistantMessages.at(-1);
             const priorText = (Array.isArray(lastAssistant?.content) ? lastAssistant.content : []).filter((p: any) => p?.type === "text" && typeof p.text === "string" && p.text).map((p: any) => p.text).join("\n").trim();
-            const priorLastText = priorText || "Resumed subagent completed.";
+            const priorLastText = priorText || "Resumed subagent finished without new text output.";
             const childBusy = isChildSessionBusy(latestChild);
             const childIdledAfterSave = typeof latestChild?.time?.idle === "number" && Number.isFinite(latestChild.time.idle) && latestChild.time.idle > itemSavedAt;
             if (restoredJobs.length > 0 && !childBusy && !childIdledAfterSave && (savedPriorCount === undefined || priorCount <= savedPriorCount)) {
@@ -2217,7 +2221,7 @@ export class SubagentBroker {
   }
 
   private formatMcpErrorResult = (code: string, message: string, secret?: string) =>
-    mcpTextResult(JSON.stringify({ error: { code, message: sanitizeText(message, secret ? [secret] : []) || "SubagentRun failed" } }, null, 2), true);
+    mcpTextResult(JSON.stringify({ error: { code, message: sanitizeText(message, secret ? [secret] : []) || "OpenCode subagent failed" } }, null, 2), true);
 
   private formatMcpSuccessResult = (text: string, summary?: { readonly childSessionID: string; readonly agent: string; readonly status: string }) =>
     mcpTextResult(summary?.childSessionID ? `${text}\n\n[subagent session: ${summary.childSessionID} | agent: ${summary.agent || "unknown"} | status: ${summary.status || "completed"}]` : text, false);
@@ -2231,7 +2235,7 @@ export class SubagentBroker {
       },
       listTools: async () => buildSubagentTools([...(await this.discoverSubagentsForParent(capability.cwd, capability.parentAgent)).subagents.values()]),
       callTool: async (toolName, rawArgs) => {
-        if (toolName !== SUBAGENT_TOOL_NAME && toolName !== SUBAGENT_CANCEL_TOOL_NAME) throw new RpcError(-32602, `Unknown tool: ${toolName}`);
+        if (toolName !== SUBAGENT_TOOL_NAME && toolName !== SUBAGENT_CANCEL_TOOL_NAME) throw new RpcError(-32602, `Unknown tool: ${sanitizeText(toolName)}. Accepted tools: run, cancel.`);
         if (this.disposed) return this.formatMcpErrorResult("DISPOSED", "Subagent broker has been shut down", capability.token);
         try {
           const validated = this.validateInput({ ...(readToolArguments(rawArgs) ?? {}), action: toolName });
@@ -2268,9 +2272,9 @@ export class SubagentBroker {
   }
 
   private validateInput(raw: unknown): ValidatedSubagentInput {
-    if (!isPlainRecord(raw)) throw new TypeError("subagent input must be an object");
+    if (!isPlainRecord(raw)) throw new TypeError("Subagent input must be an object");
     for (const key of Object.keys(raw)) {
-      if (/^(?:modelID|modelId|provider|providerID|providerId|session|cwd|workspace|antigravity|agy)$/i.test(key)) throw new TypeError("Subagent input may not select a provider, session, or workspace");
+      if (/^(?:modelID|modelId|provider|providerID|providerId|session|cwd|workspace|antigravity|agy)$/i.test(key)) throw new TypeError(`Subagent input field "${key}" is not allowed (provider, session, workspace, and antigravity overrides are blocked)`);
       if (!SUBAGENT_INPUT_ALLOWED_KEYS.has(key)) throw new TypeError(`unknown subagent field: ${key}`);
     }
     const action = raw.action ?? "run";
@@ -2290,9 +2294,9 @@ export class SubagentBroker {
     if (Buffer.byteLength(prompt, "utf8") > MAX_PROMPT_BYTES) throw new RangeError(`prompt must be at most ${MAX_PROMPT_BYTES} UTF-8 bytes`);
     let agent: string | undefined;
     if (raw.agent !== undefined && !isBlankOptional(raw.agent)) {
-      if (typeof raw.agent !== "string") throw new TypeError("agent must be a non-empty string");
+      if (typeof raw.agent !== "string") throw new TypeError("agent must be a string");
       agent = raw.agent.trim().replace(/^@/, "");
-      if (!agent || agent.length > 64 || !AGENT_ID_PATTERN.test(agent)) throw new TypeError("agent must be a valid OpenCode subagent name");
+      if (!agent || agent.length > 64 || !AGENT_ID_PATTERN.test(agent)) throw new TypeError("agent must be a valid OpenCode subagent name (1-64 characters: letters, digits, '.', '_', or '-')");
     }
     return { action: "run", description, prompt, agent, model: raw.model === undefined || isBlankOptional(raw.model) ? undefined : parseSubagentModel(reqStr("model")), sessionID };
   }
@@ -2304,7 +2308,7 @@ export class SubagentBroker {
       if (dup) throw this.duplicateActiveRunFailure(dup);
     }
     const claimed = options?.childSessionID ?? options?.continueSessionID;
-    if (claimed && this.childRuns.has(claimed)) throw new SubagentFailure("BUSY", `OpenCode subagent child session "${claimed}" already has an active run`);
+    if (claimed && this.childRuns.has(claimed)) throw new SubagentFailure("BUSY", `OpenCode subagent child session "${claimed}" already has an active run. Wait for it to finish or cancel it before continuing.`);
     if (!options?.detached) {
       const reuseId = options?.continueSessionID ?? options?.childSessionID;
       if (reuseId && this.reloadCancelledChildren.delete(reuseId)) void this.persistReloadCancelledChildren();
@@ -2329,8 +2333,8 @@ export class SubagentBroker {
 
   private async verifyOwnedChildSession(parentSessionID: string, childSessionID: string, expectedRun?: Pick<SubagentRun, "parentCwd">): Promise<SessionInfo> {
     const child = await this.ctx.session.get({ sessionID: childSessionID }).catch(() => undefined);
-    if (!child || child.id !== childSessionID) throw new SubagentFailure("INVALID_INPUT", `OpenCode subagent child session "${childSessionID}" was not found`);
-    if (child.time?.archived) throw new SubagentFailure("INVALID_INPUT", `OpenCode subagent child session "${childSessionID}" is archived`);
+    if (!child || child.id !== childSessionID) throw new SubagentFailure("INVALID_INPUT", `OpenCode subagent child session "${childSessionID}" was not found. Start a fresh subagent session.`);
+    if (child.time?.archived) throw new SubagentFailure("INVALID_INPUT", `OpenCode subagent child session "${childSessionID}" is archived. Start a fresh subagent session.`);
     const dir = child.location?.directory;
     if (typeof dir === "string" && dir.trim()) {
       const canonical = await canonicalizeWorkspaceDirCached(dir);
@@ -2339,12 +2343,12 @@ export class SubagentBroker {
       }
     }
     const meta = isPlainRecord(child.metadata?.opencodeAgyClientSubagent) ? child.metadata.opencodeAgyClientSubagent : undefined;
-    if (child.parentID !== parentSessionID || meta?.parentSessionID !== parentSessionID) throw new SubagentFailure("DEPTH_LIMIT", `Session "${childSessionID}" is not an OpenCode subagent child of this parent session`);
+    if (child.parentID !== parentSessionID || meta?.parentSessionID !== parentSessionID) throw new SubagentFailure("WRONG_PARENT", `Session "${childSessionID}" is not an OpenCode subagent child of this parent session`);
     const active = this.childRuns.get(child.id);
     if (active && active !== expectedRun) {
       if (active.childSettled && active.completionPromise) await Promise.race([active.completionPromise, delay(2_000)]);
       const still = this.childRuns.get(child.id);
-      if (still && still !== expectedRun) throw new SubagentFailure("BUSY", `OpenCode subagent child session "${child.id}" already has an active run`);
+      if (still && still !== expectedRun) throw new SubagentFailure("BUSY", `OpenCode subagent child session "${child.id}" already has an active run. Wait for it to finish or cancel it before continuing.`);
     }
     return child;
   }
@@ -2353,7 +2357,7 @@ export class SubagentBroker {
     try {
       this.throwIfAborted(run);
       const initialParent = await this.revalidateParent(run, { parentCwdCanonical: true });
-      if (!isAllowedSubagentModel(run.model)) throw new SubagentFailure("MODEL_INVALID", "Subagent model must not use an Antigravity Orchestrator model");
+      if (!isAllowedSubagentModel(run.model)) throw new SubagentFailure("MODEL_INVALID", "Subagent model must not use an Antigravity Orchestrator model. Choose a standard chat model from tools.opencode.models.");
       const blocked = run.model.providerID.toLowerCase() === ACP_PROVIDER_ID ? this.checkAgyModelBlocked?.(run.model.id) : undefined;
       if (blocked) throw new SubagentFailure("MODEL_BLOCKED", blocked);
       const waitedForPermission = await this.requestApproval(run);
@@ -2418,7 +2422,7 @@ export class SubagentBroker {
       const def = subagents.has("explore") ? "explore" : subagents.has("general") ? "general" : [...subagents.keys()].sort((a, b) => a.localeCompare(b))[0] ?? "explore";
       const base = this.lookupAllowedTarget(validated.agent ?? def, subagents), model = validated.model ?? base.model;
       if (!model) throw new SubagentFailure("MODEL_REQUIRED", `Subagent "${base.id}" has no configured model and OpenCode has no eligible default model. Pass model as "provider/model" or "provider/model#variant" (look up available models via tools.opencode.models), or configure a model on "${base.id}" in OpenCode.`);
-      if (!isAllowedSubagentModel(model)) throw new SubagentFailure("MODEL_INVALID", "Subagent model must not use an Antigravity Orchestrator model");
+      if (!isAllowedSubagentModel(model)) throw new SubagentFailure("MODEL_INVALID", "Subagent model must not use an Antigravity Orchestrator model. Choose a standard chat model from tools.opencode.models.");
       if (validated.model) this.assertExplicitChatModel(validated.model, chatModels);
       return { ...base, model };
     }
@@ -2432,11 +2436,11 @@ export class SubagentBroker {
     const target = this.lookupAllowedTarget(childAgent, subagents);
     const expectedModel = typeof subMeta?.model === "string" ? parseSubagentModel(subMeta.model) : target.model;
     if (!expectedModel) throw new SubagentFailure("MODEL_REQUIRED", `OpenCode subagent child session "${validated.sessionID}" has no recorded model and "${childAgent}" has no default model.`);
-    if (!isAllowedSubagentModel(expectedModel)) throw new SubagentFailure("MODEL_INVALID", "Subagent model must not use an Antigravity Orchestrator model");
-    if (validated.model && !isModelSame(expectedModel, validated.model)) throw new SubagentFailure("MODEL_INVALID", `Requested model "${formatModel(validated.model)}" does not match existing subagent session model "${formatModel(expectedModel)}"`);
+    if (!isAllowedSubagentModel(expectedModel)) throw new SubagentFailure("MODEL_INVALID", "Subagent model must not use an Antigravity Orchestrator model. Choose a standard chat model from tools.opencode.models.");
+    if (validated.model && !isModelSame(expectedModel, validated.model)) throw new SubagentFailure("MODEL_INVALID", `Requested model "${formatModel(validated.model)}" does not match existing subagent session model "${formatModel(expectedModel)}". Retry with "${formatModel(expectedModel)}" or start a fresh subagent session.`);
     const liveModel = child.model !== undefined ? parseModelObject(child.model) : undefined;
     if ((child.model !== undefined && !liveModel) || (liveModel && (!isAllowedSubagentModel(liveModel) || !isModelSame(expectedModel, liveModel)))) {
-      throw new SubagentFailure("MODEL_DRIFT", "OpenCode subagent child changed away from the configured model");
+      throw new SubagentFailure("MODEL_DRIFT", modelDriftMessage(expectedModel, liveModel));
     }
     return { ...target, model: expectedModel, verifiedChild: child };
   }
@@ -2449,6 +2453,7 @@ export class SubagentBroker {
     resumeBaseline?: { readonly prevIdleAt?: number; readonly prevContextStamp: string },
   ): Promise<void> {
     let status: "completed" | "failed" | "cancelled" = "failed";
+    let failureReason: string | undefined;
     try {
       const text = await this.waitForChild(run, childSessionID, priorAssistantCount, initialLastText, resumeBaseline);
       if (!hasVisibleText(text, 1_000_000)) throw new SubagentFailure("EMPTY_RESPONSE", "OpenCode subagent child returned no text");
@@ -2460,11 +2465,17 @@ export class SubagentBroker {
         await this.settleChild(run, { removeIfUnsettled: run.abortCode !== "DISPOSED" }).catch(() => {});
       }
       const code = run.abortCode ?? (error instanceof SubagentFailure ? error.code : "SUBAGENT_FAILED");
-      if (["CANCELLED", "PARENT_INTERRUPTED", "CHILD_INTERRUPTED", "REVOKED", "DISPOSED", "CHILD_DELETED", "CHILD_FORKED", "CHILD_MOVED", "CHILD_REVERTED"].includes(code)) status = "cancelled";
+      if (["CANCELLED", "PARENT_INTERRUPTED", "CHILD_INTERRUPTED", "REVOKED", "DISPOSED", "CHILD_DELETED", "CHILD_FORKED", "CHILD_MOVED", "CHILD_ARCHIVED", "CHILD_REVERTED"].includes(code)) status = "cancelled";
+      else failureReason = sanitizeText(errorText(error)) || undefined;
     } finally {
       if (run.childSessionID) {
         this.pruneMapByAge(this.completedRuns, COMPLETED_RUN_TTL_MS, (rec) => rec.finishedAt);
-        this.completedRuns.set(run.childSessionID, { parentSessionID: run.parentSessionID, status, finishedAt: Date.now() });
+        this.completedRuns.set(run.childSessionID, {
+          parentSessionID: run.parentSessionID,
+          status,
+          ...(status === "failed" && failureReason ? { error: failureReason } : {}),
+          finishedAt: Date.now(),
+        });
       }
       this.finishRun(run);
     }
@@ -2487,12 +2498,12 @@ export class SubagentBroker {
       this.pruneMapByAge(this.completedRuns, COMPLETED_RUN_TTL_MS, (rec) => rec.finishedAt);
       const done = this.completedRuns.get(sessionID);
       return done?.parentSessionID === capability.parentSessionID
-        ? `OpenCode subagent child session "${sessionID}" already finished with status "${done.status}".`
-        : `No active subagent found for child session "${sessionID}".`;
+        ? `OpenCode subagent child session "${sessionID}" already finished with status "${done.status}"${done.error ? `: ${done.error}` : ""}.`
+        : `No active subagent found for child session "${sessionID}" (unknown, expired, already finished, or belongs to another session).`;
     }
     if (run.parentSessionID !== capability.parentSessionID) throw new SubagentFailure("INVALID_INPUT", `Child session "${sessionID}" does not belong to this parent session`);
     const hadBackgroundWork = run.awaitingBackground || run.backgroundJobs.size > 0 || run.activeJobs.size > 0;
-    await this.cancelRun(run, "CANCELLED", "SubagentRun cancelled by request");
+    await this.cancelRun(run, "CANCELLED", "OpenCode subagent cancelled by request");
     if (run.succeeded) return `OpenCode subagent child session "${sessionID}" already finished with status "completed".`;
     this.markSettledChild(sessionID);
     return hadBackgroundWork
@@ -2508,7 +2519,7 @@ export class SubagentBroker {
       const info = options?.prefetchedInfo !== undefined ? options.prefetchedInfo : await this.ctx.session.get({ sessionID: ref.parentSessionID }).catch(() => undefined);
       if (!info || info.id !== ref.parentSessionID) throw new SubagentFailure("INVALID_PARENT", "Parent session was not found");
       if (info.parentID || (isPlainRecord(info.metadata) && Object.prototype.hasOwnProperty.call(info.metadata, "opencodeAgyClientSubagent"))) {
-        throw new SubagentFailure("DEPTH_LIMIT", info.parentID ? "SubagentRun is allowed only from a root session" : "SubagentRun is not allowed from a derived subagent session");
+        throw new SubagentFailure("DEPTH_LIMIT", info.parentID ? "OpenCode subagents can only start from a root session" : "OpenCode subagents cannot start from inside another subagent session");
       }
       if (info.time?.archived) throw new SubagentFailure("INVALID_PARENT", "Parent session is archived");
       const model = info.model ?? (info as any)?.data?.model;
@@ -2519,15 +2530,15 @@ export class SubagentBroker {
           ? ACP_PROVIDER_ID
           : this.resolveSessionProviderID ? await this.resolveSessionProviderID(ref.parentSessionID).catch(() => undefined) : undefined;
       }
-      if (providerID !== ACP_PROVIDER_ID) throw new SubagentFailure("PROVIDER_MISMATCH", `Parent session must use the ${ACP_PROVIDER_ID} provider`);
-      if (isOrchestratorModel(options?.activeModelID ?? model?.id ?? model?.modelID ?? activeCapModelID)) throw new SubagentFailure("MODEL_UNSUPPORTED", "OpenCode subagent is disabled for Antigravity Orchestrator models");
+      if (providerID !== ACP_PROVIDER_ID) throw new SubagentFailure("PROVIDER_MISMATCH", `Parent session must use the ${ACP_PROVIDER_ID} provider.`);
+      if (isOrchestratorModel(options?.activeModelID ?? model?.id ?? model?.modelID ?? activeCapModelID)) throw new SubagentFailure("MODEL_UNSUPPORTED", "OpenCode subagents are disabled for Antigravity Orchestrator models. Switch to a non-Orchestrator model.");
       const dir = info.location?.directory;
       const [canonicalDir, canonicalParentCwd] = await Promise.all([
         typeof dir === "string" ? canonicalizeWorkspaceDirCached(dir) : Promise.resolve(""),
         options?.parentCwdCanonical ? Promise.resolve(ref.parentCwd) : canonicalizeWorkspaceDirCached(ref.parentCwd),
       ]);
       if (!canonicalDir || !isPathInsideRoot(this.workspaceRoot, canonicalDir)) throw new SubagentFailure("WORKSPACE_MISMATCH", "Parent session is outside this plugin workspace");
-      if (!isPathInsideRoot(canonicalDir, canonicalParentCwd)) throw new SubagentFailure("WORKSPACE_MISMATCH", "SubagentRun directory is outside the parent session directory");
+      if (!isPathInsideRoot(canonicalDir, canonicalParentCwd)) throw new SubagentFailure("WORKSPACE_MISMATCH", "OpenCode subagent directory is outside the parent session directory");
       return { info, canonicalDir };
     } catch (err) {
       if (options?.revokeOnFailure !== false) await this.revokeSession(ref.parentSessionID).catch(() => {});
@@ -2551,12 +2562,12 @@ export class SubagentBroker {
       this.ctx.permission.assert({ sessionID: run.parentSessionID, agent: run.parentAgent, action: SUBAGENT_PERMISSION_ACTION, resources: [run.agent], metadata: { runID: run.runID, description: run.description, agent: run.agent, model: formatModel(run.model), cwd: run.parentCwd } }),
     );
     try { await this.waitWithAbort(approval, run); } catch (error) {
-      if (run.abortCode) await this.rejectPendingPermissions(run.parentSessionID, "SubagentRun approval window ended", run.runID);
+      if (run.abortCode) await this.rejectPendingPermissions(run.parentSessionID, "OpenCode subagent approval window ended", run.runID);
       if (error instanceof SubagentFailure) throw error;
-      throw new SubagentFailure("APPROVAL_DENIED", sanitizeText(errorText(error)) || "SubagentRun approval was denied");
+      throw new SubagentFailure("APPROVAL_DENIED", sanitizeText(errorText(error)) || "OpenCode subagent approval was denied");
     }
     if (run.abortCode || run.controller.signal.aborted) {
-      await this.rejectPendingPermissions(run.parentSessionID, "SubagentRun approval window ended", run.runID);
+      await this.rejectPendingPermissions(run.parentSessionID, "OpenCode subagent approval window ended", run.runID);
       throw this.abortFailure(run);
     }
     return !run.autoAllowedByParentAgent || Boolean(run.askedUserForApproval);
@@ -2727,7 +2738,7 @@ export class SubagentBroker {
 
   private detectChildDrift(expected: { readonly agent: string; readonly model: SubagentModel }, info: SessionInfo): { readonly code: "AGENT_DRIFT" | "MODEL_DRIFT"; readonly message: string } | undefined {
     const model = parseModelObject(info.model);
-    if (!model || !isAllowedSubagentModel(model) || !isModelSame(expected.model, model)) return { code: "MODEL_DRIFT", message: "OpenCode subagent child changed away from the configured model" };
+    if (!model || !isAllowedSubagentModel(model) || !isModelSame(expected.model, model)) return { code: "MODEL_DRIFT", message: modelDriftMessage(expected.model, model) };
     const agent = nonEmpty(info.agent);
     return agent !== expected.agent ? { code: "AGENT_DRIFT", message: agentDriftMessage(expected.agent, agent) } : undefined;
   }
@@ -2807,7 +2818,12 @@ export class SubagentBroker {
           if (active) active.askedUserForApproval = true;
           event.effect = "ask";
           const desc = typeof event.metadata?.description === "string" ? sanitizeText(event.metadata.description, [], 200) : "";
-          event.message = desc ? `Approve one OpenCode subagent for "${desc}" from this Antigravity session.` : "Approve one OpenCode subagent from this Antigravity session.";
+          const agentLabel = sanitizeText(nonEmpty(event.metadata?.agent) || nonEmpty(active?.agent) || "subagent", [], 64) || "subagent";
+          const modelLabel = sanitizeText(nonEmpty(event.metadata?.model) || (active?.model ? formatModel(active.model) : ""), [], 160);
+          const modelSuffix = modelLabel ? `, ${modelLabel}` : "";
+          event.message = desc
+            ? `Approve one OpenCode subagent (${agentLabel}${modelSuffix}) for "${desc}" from this Antigravity session.`
+            : `Approve one OpenCode subagent (${agentLabel}${modelSuffix}) from this Antigravity session.`;
         }
         return;
       }
@@ -2816,7 +2832,7 @@ export class SubagentBroker {
       const metaTool = run.model.providerID.toLowerCase() === ACP_PROVIDER_ID ? nonEmpty(event.metadata?.tool).toLowerCase() : "";
       const denied = this.isDeniedAction(action, nonEmpty(event.metadata?.namespace), run)
         ?? (metaTool ? this.isDeniedAction(`antigravity.${metaTool}`, "", run) : undefined);
-      if (denied) { event.effect = "deny"; event.message = denied === "blocked" ? `Action ${event.action} is disabled for OpenCode subagent sessions.` : `Action ${event.action} is disabled for read-only OpenCode subagent sessions.`; return; }
+      if (denied) { event.effect = "deny"; event.message = denied === "blocked" ? `Action ${event.action} is blocked by subagent safety policy.` : `Action ${event.action} is blocked for read-only OpenCode subagent sessions.`; return; }
       const resources = Array.isArray(event.resources) ? event.resources : [];
       const rawMetaPath = event.metadata?.path;
       const metaPath = typeof rawMetaPath === "string" && rawMetaPath.trim() ? rawMetaPath : undefined;
@@ -2832,18 +2848,18 @@ export class SubagentBroker {
           if (hit?.kind === "agy") { event.effect = "deny"; event.message = "OpenCode subagent sessions cannot invoke agy."; return; }
           if (hit?.kind === "sensitive") sensitiveHit = true;
         }
-        if (sensitiveHit) { event.effect = "deny"; event.message = "OpenCode subagent sessions cannot access credential or secret paths."; return; }
+        if (sensitiveHit) { event.effect = "deny"; event.message = SECRET_PATH_DENIAL_MESSAGE; return; }
         return;
       }
       const isReadOnlyAction = READ_SEARCH_ACTIONS.has(action);
       const pathTargets = (action === "grep" || action === "websearch" || resourceIsTitle ? (metaPath ? [metaPath] : [])
         : typeof rawMetaPath === "string" && metaPath !== undefined ? checked : [...new Set([...resources, ...(metaPath ? [metaPath] : [])])]).filter((r): r is string => typeof r === "string");
-      if (action === "grep" && metaIncludes.some((inc) => isSensitiveResource(inc) || isSensitiveSearchGlobToken(inc))) { event.effect = "deny"; event.message = "OpenCode subagent sessions cannot access credential or secret paths."; return; }
+      if (action === "grep" && metaIncludes.some((inc) => isSensitiveResource(inc) || isSensitiveSearchGlobToken(inc))) { event.effect = "deny"; event.message = SECRET_PATH_DENIAL_MESSAGE; return; }
       const resolvedList = await Promise.all(pathTargets.map((r) => resolveResourcePathAsync(run.parentCwd, r, this.homeDir)));
       const resolvedTargets = new Map<string, string | undefined>(), stepOutputMemo = new Map<string, Promise<boolean>>(); pathTargets.forEach((r, i) => resolvedTargets.set(r, resolvedList[i]));
       const isStepOutput = (r: string) => stepOutputMemo.get(r) ?? stepOutputMemo.set(r, this.isChildStepOutputPathForRun(run, r)).get(r)!;
       for (let i = 0; i < pathTargets.length; i++) { const r = pathTargets[i], resolved = resolvedList[i], rawSensitive = isSensitiveResource(r) || (action === "glob" && isSensitiveSearchGlobToken(r));
-        if ((rawSensitive || Boolean(resolved && isSensitiveExternalPath(resolved))) && !(isReadOnlyAction && await isStepOutput(r))) { event.effect = "deny"; event.message = "OpenCode subagent sessions cannot access credential or secret paths."; return; }
+        if ((rawSensitive || Boolean(resolved && isSensitiveExternalPath(resolved))) && !(isReadOnlyAction && await isStepOutput(r))) { event.effect = "deny"; event.message = SECRET_PATH_DENIAL_MESSAGE; return; }
       }
       if (isReadOnlyAction && event.effect !== "deny" && !(resourceIsTitle && action !== "grep" && pathTargets.length === 0)) {
         let inside = true;
@@ -2872,24 +2888,24 @@ export class SubagentBroker {
     if (!run) return;
     const rawTool = String(event.tool ?? "unknown"), lower = rawTool.toLowerCase(), toolName = sanitizeText(rawTool, [], 120) || "unknown";
     const denied = this.isDeniedAction(lower, nonEmpty(event.info?.options?.namespace), run) ?? (run.readOnly ? this.isDeniedAction(nonEmpty(event.info?.options?.permission).toLowerCase(), "", run) : undefined);
-    if (denied) throw new Error(denied === "blocked" ? `Tool ${toolName} is disabled for OpenCode subagent sessions` : `Tool ${toolName} is disabled for read-only OpenCode subagent sessions`);
+    if (denied) throw new Error(denied === "blocked" ? `Tool ${toolName} is blocked by subagent safety policy.` : `Tool ${toolName} is blocked for read-only OpenCode subagent sessions.`);
     const args = isPlainRecord(event?.args) ? event.args : isPlainRecord(event?.input) ? event.input : {};
     const isReadOnlyTool = READ_SEARCH_ACTIONS.has(lower) || lower === "read_file" || lower === "view_file";
     if (lower === "shell" || lower === "bash") {
       const cmd = typeof args.command === "string" ? args.command : typeof args.CommandLine === "string" ? args.CommandLine : "";
       const hit = checkChildShellCommand(cmd, await this.buildShellStepOutputMatcher(run, [cmd]));
-      if (hit) throw new Error(hit.kind === "agy" ? "OpenCode subagent sessions cannot invoke agy" : "OpenCode subagent sessions cannot access credential or secret paths");
+      if (hit) throw new Error(hit.kind === "agy" ? "OpenCode subagent sessions cannot invoke agy" : SECRET_PATH_DENIAL_MESSAGE);
     }
     const sensitiveSearch = (lower === "grep" && typeof args.include === "string" && args.include.trim() && (isSensitiveResource(args.include) || isSensitiveSearchGlobToken(args.include))) || (lower === "glob" && typeof args.pattern === "string" && args.pattern.trim() && (isSensitiveResource(args.pattern) || isSensitiveSearchGlobToken(args.pattern)));
-    if (sensitiveSearch) throw new Error("Accessing credential or secret paths is blocked inside OpenCode subagent runs");
+    if (sensitiveSearch) throw new Error(SECRET_PATH_DENIAL_MESSAGE);
     for (const k of ["path", "filePath", "file_path", "targetPath", "directory", "cwd", "url"]) {
       const val = args[k];
       if (typeof val !== "string" || !val.trim()) continue;
       if (isReadOnlyTool && await this.isChildStepOutputPathForRun(run, val)) continue;
-      if (isSensitiveResource(val)) throw new Error("Accessing credential or secret paths is blocked inside OpenCode subagent runs");
+      if (isSensitiveResource(val)) throw new Error(SECRET_PATH_DENIAL_MESSAGE);
       if (k !== "url") {
         const res = await resolveResourcePathAsync(run.parentCwd, val, this.homeDir);
-        if (res && (isSensitiveExternalPath(res) || isSensitiveRelativePath(path.relative(run.parentCwd, res), { blockGitDir: true }))) throw new Error("Accessing credential or secret files is blocked inside OpenCode subagent runs");
+        if (res && (isSensitiveExternalPath(res) || isSensitiveRelativePath(path.relative(run.parentCwd, res), { blockGitDir: true }))) throw new Error(SECRET_PATH_DENIAL_MESSAGE);
       }
     }
   }

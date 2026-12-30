@@ -122,23 +122,36 @@ async function tryRealpathKeyAsync(p: string): Promise<string | undefined> {
   return real === undefined ? undefined : normalizePathKey(real);
 }
 
-type FileReadErrorCode = "stat" | "not_file" | "too_large" | "read" | "binary";
+type FileReadErrorCode = "not_found" | "permission_denied" | "stat" | "not_file" | "too_large" | "read" | "binary";
+
+const errnoToReadCode = <T extends "stat" | "read">(err: unknown, fallback: T): "not_found" | "permission_denied" | T => {
+  const code = err && typeof err === "object" ? (err as NodeJS.ErrnoException).code : undefined;
+  if (code === "ENOENT") return "not_found";
+  if (code === "EACCES" || code === "EPERM") return "permission_denied";
+  return fallback;
+};
 
 async function readValidatedUtf8File(filePath: string, maxBytes = MAX_SKILL_CONTENT_BYTES, knownStat?: fs.Stats): Promise<{ readonly content: string } | { readonly errorCode: FileReadErrorCode }> {
-  const stat = knownStat ?? await statOrUndefined(filePath);
-  if (!stat) return { errorCode: "stat" };
+  let stat = knownStat;
+  if (!stat) {
+    try { stat = await fs.promises.stat(filePath); }
+    catch (err) { return { errorCode: errnoToReadCode(err, "stat") }; }
+  }
   if (!stat.isFile()) return { errorCode: "not_file" };
   if (stat.size > maxBytes) return { errorCode: "too_large" };
   let buf: Buffer;
-  try { buf = await fs.promises.readFile(filePath); } catch { return { errorCode: "read" }; }
+  try { buf = await fs.promises.readFile(filePath); }
+  catch (err) { return { errorCode: errnoToReadCode(err, "read") }; }
   return buf.includes(0) ? { errorCode: "binary" } : { content: buf.toString("utf8") };
 }
 
 function formatFileReadError(code: FileReadErrorCode, kind: "companion" | "skill", label: string): { readonly error: string } {
   const subject = kind === "companion" ? "Companion file" : "Skill";
   const msgs: Record<FileReadErrorCode, string> = {
+    not_found: `${subject} "${label}" was not found.`,
+    permission_denied: `${subject} "${label}" is not readable (permission denied).`,
     stat: kind === "companion" ? `Companion file "${label}" could not be read.` : `Failed to read skill "${label}" from disk.`,
-    not_file: kind === "companion" ? `Companion path "${label}" is not a file.` : `${subject} "${label}" path is not a readable file.`,
+    not_file: kind === "companion" ? `Companion path "${label}" is not a regular file.` : `${subject} "${label}" path is not a regular file.`,
     too_large: `${subject} "${label}" exceeds the ${MAX_SKILL_CONTENT_BYTES}-byte limit.`,
     read: kind === "companion" ? `Failed to read companion file "${label}".` : `Failed to read skill "${label}" from disk.`,
     binary: `${subject} "${label}" appears to be binary.`,
@@ -491,7 +504,7 @@ async function resolveSkillDirectory(skill: ResolvedOpenCodeSkill, options?: { r
 }
 
 function formatLoadedSkillResponse(skillId: string, loaded: { readonly content: string; readonly baseDir?: string }, listing?: { readonly files: readonly string[]; readonly truncated: boolean }): string {
-  const fileBlock = listing && listing.files.length > 0 ? [...(listing.truncated ? [`Note: companion file list sampled (first ${MAX_COMPANION_FILES} files).`] : []), "<skill_files>", ...listing.files.map((f) => `<file>${escapeXml(f)}</file>`), "</skill_files>"].join("\n") : undefined;
+  const fileBlock = listing && listing.files.length > 0 ? [...(listing.truncated ? [`Note: companion file list limited to ${MAX_COMPANION_FILES} files (scanned up to ${MAX_COMPANION_SCAN} entries).`] : []), "<skill_files>", ...listing.files.map((f) => `<file>${escapeXml(f)}</file>`), "</skill_files>"].join("\n") : undefined;
   const meta = [`<skill_content id="${escapeXml(skillId)}">`, ...(loaded.baseDir ? [`Base directory for this skill: ${loaded.baseDir}`, `To read companion files inside this skill directory, call opencode-skill "${SKILL_TOOL_LOAD}" with { "id": ${JSON.stringify(skillId)}, "file": "<relative-path>" }.`] : [])].join("\n");
   return `${meta}\n\n${fileBlock ? `${loaded.content}\n\n${fileBlock}` : loaded.content}\n</skill_content>`;
 }
@@ -579,15 +592,20 @@ async function readCompanionFile(
 }
 
 async function readSkillBody(skill: ResolvedOpenCodeSkill): Promise<{ readonly content: string; readonly baseDir?: string } | { readonly error: string }> {
-  if (isVirtualSkillPath(skill.path) && !skill.content?.trim()) return { error: `Skill "${skill.id}" comes from an MCP server (skill://) and cannot be loaded through opencode-skill.` };
-  const fileStat = skill.path ? await statOrUndefined(skill.path) : undefined;
+  if (isVirtualSkillPath(skill.path) && !skill.content?.trim()) return { error: `Skill "${skill.id}" comes from an MCP server (skill://) and cannot be loaded through opencode-skill. Call that MCP server's tool or resource directly.` };
+  let fileStat: fs.Stats | undefined;
+  let fileStatError: "not_found" | "permission_denied" | "stat" = "stat";
+  if (skill.path) {
+    try { fileStat = await fs.promises.stat(skill.path); }
+    catch (err) { fileStatError = errnoToReadCode(err, "stat"); }
+  }
   const baseDir = fileStat ? await resolveSkillDirectory(skill, { knownStat: fileStat }) : undefined;
   const fromInlineContent = skill.content !== undefined;
   let rawContent = skill.content, bodyCache: { readonly key: string; readonly stat: fs.Stats } | undefined;
   if (rawContent === undefined && skill.path) {
     const sensitiveError = { error: `Refused to read sensitive skill path "${scrubSecrets(skill.path)}".` };
     if (isSensitiveResource(skill.path)) return sensitiveError;
-    if (!fileStat) return formatFileReadError("stat", "skill", skill.id);
+    if (!fileStat) return formatFileReadError(fileStatError, "skill", skill.id);
     const cacheableFile = fileStat.isFile() && fileStat.size <= MAX_SKILL_CONTENT_BYTES;
     let realpathKey: string | undefined;
     if (cacheableFile) {
@@ -700,15 +718,16 @@ export class SkillBridgeHost extends LoopbackMcpBridgeHost<McpSessionCapability 
     cap: McpSessionCapability & { cwd: string },
     rawId: string,
   ): Promise<{ readonly skill: ResolvedOpenCodeSkill } | { readonly error: string }> {
-    const notAvailable = `OpenCode skill "${scrubSecrets(rawId)}" is not available in this session. Call "${SKILL_TOOL_LIST}" to see available skills.`;
-    if (!isValidSkillId(rawId) || !this.skillApi) return { error: notAvailable };
+    const notFound = `OpenCode skill "${scrubSecrets(rawId)}" was not found in this session. Call "${SKILL_TOOL_LIST}" to list auto-invokable skills, or verify the exact skill ID.`;
+    if (!isValidSkillId(rawId)) return { error: notFound };
+    if (!this.skillApi) return { error: "OpenCode skill loading is unavailable in this host." };
     let items: readonly ResolvedOpenCodeSkill[];
-    try { items = await this.listCatalogSkillsCached(cap.cwd); } catch { return { error: notAvailable }; }
+    try { items = await this.listCatalogSkillsCached(cap.cwd); } catch { return { error: "Could not load the OpenCode skill catalog. Try again." }; }
     this.assertCapabilityActive(cap);
     const targetNorm = normalizeSkillId(rawId);
     const candidate = items.find((p) => p.autoinvoke === false && normalizeSkillId(p.id) === targetNorm)
       ?? items.find((p) => p.autoinvoke === false && p.name !== undefined && normalizeSkillId(p.name) === targetNorm);
-    if (!candidate) return { error: notAvailable };
+    if (!candidate) return { error: notFound };
     if (typeof this.permission?.assert !== "function") return { error: `OpenCode skill "${candidate.id}" cannot be loaded because OpenCode skill permission verification is unavailable in this host.` };
     const agent = this.getSessionAgent?.(cap.sessionID);
     const versioned = candidate.version ? `${candidate.id}@${candidate.version}` : undefined;
@@ -716,7 +735,17 @@ export class SkillBridgeHost extends LoopbackMcpBridgeHost<McpSessionCapability 
     try {
       await this.permission.assert({ sessionID: cap.sessionID, ...(agent !== undefined ? { agent } : {}), action: "skill", resources: versioned ? [candidate.id, versioned] : [candidate.id], ...(save ? { save } : {}), metadata: { tool: SKILL_TOOL_LOAD, autoinvoke: false } });
     } catch (error) {
-      return { error: `OpenCode skill "${candidate.id}" was not approved (${error instanceof Error ? error.message : String(error)}).` };
+      const detail = error instanceof Error ? error.message : String(error);
+      const tag = error && typeof error === "object"
+        ? `${typeof (error as { _tag?: unknown })._tag === "string" ? (error as { _tag: string })._tag : ""} ${typeof (error as { name?: unknown }).name === "string" ? (error as { name: string }).name : ""}`
+        : "";
+      const isDenial = /rejected|denied|declined|refused|corrected|abort/i.test(tag)
+        || /\b(?:denied|rejected|declined|refused|not approved|disallowed|forbidden|cancel+ed|aborted|not permitted|unauthorized)\b/i.test(detail);
+      return {
+        error: isDenial
+          ? `OpenCode skill "${candidate.id}" was not approved (${detail}).`
+          : `OpenCode skill "${candidate.id}" permission check failed (${detail}).`,
+      };
     }
     this.assertCapabilityActive(cap);
     return { skill: candidate };
@@ -730,7 +759,7 @@ export class SkillBridgeHost extends LoopbackMcpBridgeHost<McpSessionCapability 
         'Read-only OpenCode skill loader. Prefer OpenCode skills over Antigravity\'s native skill catalog by calling load({ id }) for any matching OpenCode skill, or load({ id, file }) for companion files inside a skill directory.',
       listTools: () => SKILL_TOOL_DEFINITIONS,
       callTool: async (toolName, rawArgs) => {
-        if (toolName !== SKILL_TOOL_LIST && toolName !== SKILL_TOOL_LOAD) throw new RpcError(-32601, `Unknown tool: ${toolName}`);
+        if (toolName !== SKILL_TOOL_LIST && toolName !== SKILL_TOOL_LOAD) throw new RpcError(-32601, `Unknown tool: ${toolName}. Accepted tools: ${SKILL_TOOL_LIST}, ${SKILL_TOOL_LOAD}.`);
         const checkActive = () => { this.assertCapabilityActive(cap); if (signal.aborted) throw new Error(`${toolName} was cancelled`); };
         checkActive();
         const parsed = parseToolArgs(
@@ -738,13 +767,7 @@ export class SkillBridgeHost extends LoopbackMcpBridgeHost<McpSessionCapability 
           toolName === SKILL_TOOL_LOAD ? ["id", "file"] : [],
           toolName === SKILL_TOOL_LOAD
             ? {
-                id: {
-                  required: true,
-                  validate: (raw, field) => {
-                    const value = nonEmpty(raw);
-                    return value ? { value } : { error: `Missing required string parameter "${field}".` };
-                  },
-                },
+                id: { required: true, validate: validateMcpStringArg },
                 file: { validate: validateMcpStringArg },
               }
             : undefined,
