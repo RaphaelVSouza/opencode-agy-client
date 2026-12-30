@@ -322,7 +322,7 @@ describe("src/tui.tsx", () => {
     expect(d.patches).toEqual([{ quotaBridge: { port: null } }, { quotaBridge: { port: null } }]);
     expect(d.promptOpts).toHaveLength(2);
     for (const opts of d.promptOpts) {
-      expect(opts).toMatchObject({ title: "Quota bridge port", description: "Enter a port from 1 to 65535, or leave empty for an automatic port.", value: "", placeholder: "Automatic" });
+      expect(opts).toMatchObject({ title: "Quota bridge port", description: "Enter a port from 1 to 65535, or leave empty (or 0) for an automatic port.", value: "", placeholder: "Automatic" });
     }
     const messages = h.toasts.map((t: any) => t.message);
     expect(messages.filter((message: string) => message === "Quota bridge port set to automatic.")).toHaveLength(2);
@@ -339,7 +339,7 @@ describe("src/tui.tsx", () => {
     expect(option("quotaBridge.token")).not.toHaveProperty("disabled");
     expect(option("tui.sidebar")).not.toHaveProperty("disabled");
     expect(d.promptCalls).toBe(0);
-    expect(h.toasts).toContainEqual(expect.objectContaining({ title: "Quota bridge token", message: "Read-only while OPENCODE_AGY_QUOTA_BRIDGE_TOKEN is set.", variant: "info" }));
+    expect(h.toasts).toContainEqual(expect.objectContaining({ title: "Quota bridge token", message: "Read-only while OPENCODE_AGY_QUOTA_BRIDGE_TOKEN is set. Unset that variable to edit it here.", variant: "info" }));
   }, { flush: 1, setup: (h) => {
       h.rpc.getSettings = async () => ({
         ...baseSettings,
@@ -403,8 +403,8 @@ describe("src/tui.tsx", () => {
       ["disables forwarding opt-in", { mcpForward: { allow: ["docs"] } }, ["mcpForward.servers", "docs", undefined, undefined], [{ mcpForward: { allow: [], deny: [] } }]],
       ["removes stale Code Mode entries", { codeMode: { mcpAllow: ["ghost"], mcpDeny: ["ghost"] } }, ["codeMode.mcpServers", "ghost", undefined, undefined], [{ codeMode: { mcpAllow: [], mcpDeny: [] } }]],
       ["removes stale forwarding entries", { mcpForward: { allow: ["ghost"], deny: ["ghost"] } }, ["mcpForward.servers", "ghost", undefined, undefined], [{ mcpForward: { allow: [], deny: [] } }]],
-      ["toasts ineligible Code Mode server", {}, ["codeMode.mcpServers", "remote-api", undefined, undefined], [], { title: "Code Mode MCP servers", message: "remote-api cannot run in Code Mode.", variant: "info" }],
-      ["toasts ineligible forwarding server", {}, ["mcpForward.servers", "local-only", undefined, undefined], [], { title: "MCP forwarding servers", message: "local-only cannot be forwarded.", variant: "info" }],
+      ["toasts ineligible Code Mode server", {}, ["codeMode.mcpServers", "remote-api", undefined, undefined], [], { title: "Code Mode MCP servers", message: "remote-api cannot run in Code Mode (remote · connected · cannot run in Code Mode).", variant: "info" }],
+      ["toasts ineligible forwarding server", {}, ["mcpForward.servers", "local-only", undefined, undefined], [], { title: "MCP forwarding servers", message: "local-only cannot be forwarded (local · connected · cannot be forwarded).", variant: "info" }],
     ];
     test.each(rows)("MCP picker %s", async (_label, effectivePatch, picks, expectedPatches, toast) => {
       await runTui(undefined, { flush: 1, setup: (h) => {
@@ -779,7 +779,7 @@ describe("src/tui.tsx", () => {
     const d = createSettingsDialogDriver(h, ["quotaBridge.token", "quotaBridge.token", undefined], ["   ", ""]);
     await globalCommand(h, "agy-client.settings").run();
     expect(d.patches).toEqual([{ quotaBridge: { token: null } }]);
-    expect(h.toasts).toContainEqual(expect.objectContaining({ title: "Quota bridge token", message: "Remove spaces at the start or end of the token.", variant: "error" }));
+    expect(h.toasts).toContainEqual(expect.objectContaining({ title: "Quota bridge token", message: "Remove spaces or whitespace at the start or end of the token.", variant: "error" }));
   }, { flush: 1 });
   {
     let clears = 0;
@@ -806,11 +806,11 @@ describe("src/tui.tsx", () => {
   });
   tuiTest("block transitions carry sessionID on the toast and notify attention with error/done sounds, swallowing rejections", sessionRouter, async (h) => {
     emitState(h, { kind: "cooldown", untilMs: Date.now() + 60_000, message: "Rate limited; retry later." });
-    expect(h.toasts.at(-1)).toEqual({ title: "Antigravity paused", message: "Antigravity quota is paused during cooldown.", variant: "warning", sessionID: "sess-1" });
-    expect(h.attentions.at(-1)).toEqual({ title: "Antigravity paused", message: "Antigravity quota is paused during cooldown.", notification: { when: "blurred" }, sound: { name: "error", when: "always" } });
+    expect(h.toasts.at(-1)).toEqual({ title: "Antigravity paused", message: "Antigravity requests and quota checks are paused during cooldown.", variant: "warning", sessionID: "sess-1" });
+    expect(h.attentions.at(-1)).toEqual({ title: "Antigravity paused", message: "Antigravity requests and quota checks are paused during cooldown.", notification: { when: "blurred" }, sound: { name: "error", when: "always" } });
     emitState(h, { kind: "none" });
     expect(h.toasts.at(-1)).toMatchObject({ title: "Antigravity resumed", variant: "success", sessionID: "sess-1" });
-    expect(h.attentions.at(-1)).toEqual({ title: "Antigravity resumed", message: "Antigravity quota checks are active again.", notification: { when: "blurred" }, sound: { name: "done", when: "always" } });
+    expect(h.attentions.at(-1)).toEqual({ title: "Antigravity resumed", message: "Antigravity requests and quota checks are active again.", notification: { when: "blurred" }, sound: { name: "done", when: "always" } });
     h.context.attention.notify = async (opts: any) => { h.attentions.push(opts); throw new Error("attention boom"); };
     expect(() => emitState(h, { kind: "tos_disabled", message: "Account disabled for a Terms of Service violation." })).not.toThrow();
     await flushMicrotasks();
@@ -820,8 +820,8 @@ describe("src/tui.tsx", () => {
     await flushMicrotasks(25);
     h.rpc.status = async () => ({ ...baseStatus, block: { kind: "cooldown", untilMs: Date.now() + 60_000, message: "Rate limited; retry later." } });
     await globalCommand(h, "agy-client.status").run();
-    expect(h.toasts.at(-1)).toEqual({ title: "Antigravity paused", message: "Antigravity quota is paused during cooldown.", variant: "warning", sessionID: "sess-1" });
-    expect(h.attentions.at(-1)).toEqual({ title: "Antigravity paused", message: "Antigravity quota is paused during cooldown.", notification: { when: "blurred" }, sound: { name: "error", when: "always" } });
+    expect(h.toasts.at(-1)).toEqual({ title: "Antigravity paused", message: "Antigravity requests and quota checks are paused during cooldown.", variant: "warning", sessionID: "sess-1" });
+    expect(h.attentions.at(-1)).toEqual({ title: "Antigravity paused", message: "Antigravity requests and quota checks are paused during cooldown.", notification: { when: "blurred" }, sound: { name: "error", when: "always" } });
   }, { flush: 15 });
   {
     let timeouts!: ReturnType<typeof captureTimeouts>;
@@ -831,7 +831,7 @@ describe("src/tui.tsx", () => {
       expect(scheduled).toBeDefined();
       scheduled!();
       await flushMicrotasks(20);
-      const message = 'Update available for Antigravity plugin (current: 0.9.0). Run "Antigravity: Check for updates" to install.';
+      const message = 'Antigravity plugin update available (0.9.0). Run "Antigravity: Check for updates" to install.';
       expect(h.toasts).toContainEqual(expect.objectContaining({ title: "Antigravity Update Available", message, variant: "info", duration: 8000 }));
       expect(h.attentions.at(-1)).toEqual({ title: "Antigravity Update Available", message, notification: { when: "blurred" }, sound: { name: "done", when: "always" } });
       expect(h.attentions.at(-1)?.sound?.name).not.toBe("error");
@@ -1079,7 +1079,7 @@ describe("src/tui.tsx", () => {
       const modal = h2.layers.filter((layer) => layer.mode === "modal").at(-1);
       modal.commands.find((c: any) => c.bind === "c").run();
       const tree = h2.dialogShows.at(-1)!();
-      expect(findAll(tree, "text").map((node: any) => node.props.children)).toContain("Copy unavailable");
+      expect(findAll(tree, "text").map((node: any) => node.props.children)).toContain("Clipboard copy unavailable in this terminal.");
     } finally { cleanup2(); await flushMicrotasks(10); }
   });
   {

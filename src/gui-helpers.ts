@@ -81,7 +81,7 @@ export function computeComposerPillCapsule(input: GuiComposerPillCapsuleInput, n
   if (quotaBadge) {
     label = formatGuiPillLabel(quotaBadge);
     if (quotaBadge.isAlert) { icon = quotaBadge.level === "low" ? "circle-exclamation" : "warning"; tone = quotaBadge.level === "low" ? "danger" : "warning"; }
-  } else if (sidebarAlert || input.hasError) { label = "AGY"; icon = "warning"; tone = "warning"; }
+  } else if (sidebarAlert || input.hasError) { label = "AGY !"; icon = "warning"; tone = input.block?.kind === "tos_disabled" ? "danger" : "warning"; }
   return { label, icon, ...(tone !== undefined ? { tone } : {}), title: "Antigravity", ...(quotaBadge !== undefined ? { quotaBadge } : {}), ...(sidebarAlert !== undefined ? { sidebarAlert } : {}), ...(activeBlock !== undefined ? { activeBlock } : {}) };
 }
 
@@ -140,7 +140,7 @@ export function buildModelQuotaBadges(
 export function buildMcpServerRows(availableServers: readonly AgyAvailableMcpServer[], allow: readonly string[], deny: readonly string[], scope: "codeMode" | "mcpForward") {
   return buildMcpServerRowModels(availableServers, allow, deny, scope).map((row) => ({
     name: row.name, enabled: row.enabled, available: row.available, eligible: row.eligible,
-    description: row.available ? row.detail : "Not in OpenCode MCP settings",
+    description: row.available ? row.detail : "Not in OpenCode MCP settings (click to remove)",
   }));
 }
 
