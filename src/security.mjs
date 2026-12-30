@@ -95,11 +95,6 @@ const QUERY_PARAM_ASSIGN_RE = /[?&](?:[A-Za-z0-9_.+~-]|%[0-9A-Fa-f]{2}|[\x5B\x5D
 const AUTH_HEADER_HINT_RE = /authorization|cookie|x-api-key/i;
 const KEY_VALUE_HINT_RE = /password|passwd|pwd|token|secret|[-_]key|apikey|accessToken|clientSecret|privateKey|refreshToken|authToken|secretKey|accessKey/i;
 
-function computeScrubTriggers(text) {
-  const hasColon = text.includes(":");
-  return { hasColon, hasColonOrEq: hasColon || text.includes("="), hasQuerySep: text.includes("?") || text.includes("&"), hasNonPunctTrigger: NON_PUNCT_TRIGGER_RE.test(text) };
-}
-
 /**
  * Returns precomputed scrub trigger flags when `text` might contain a secret, or undefined for clean text.
  * Pass the result to `scrubSecrets(text, secrets, triggers)` to skip rescanning the same string.
@@ -268,8 +263,9 @@ function scrubSecretsWithSorted(text, sorted, precomputedTriggers) {
       if (scrubbed.includes(v)) { scrubbed = scrubbed.split(v).join("[REDACTED]"); secretsReplaced = true; }
     }
   }
-  const { hasColon, hasColonOrEq, hasQuerySep, hasNonPunctTrigger } = precomputedTriggers && !secretsReplaced ? precomputedTriggers : computeScrubTriggers(scrubbed);
-  if (!hasColonOrEq && !hasQuerySep && !hasNonPunctTrigger) return scrubbed;
+  const triggers = precomputedTriggers && !secretsReplaced ? precomputedTriggers : analyzeSecretTriggers(scrubbed);
+  if (!triggers) return scrubbed;
+  const { hasColon, hasColonOrEq, hasQuerySep, hasNonPunctTrigger } = triggers;
   if (hasNonPunctTrigger && PEM_TRIGGER_RE.test(scrubbed)) {
     scrubbed = scrubbed.replace(/(?:\b[A-Za-z0-9_]*key["']?\s*[:=]\s*)?["']?\s*-----BEGIN[A-Z ]*-----[\s\S]{0,16384}?-----END [A-Z ]+-----["']?/gi, "[REDACTED]");
   }
@@ -357,18 +353,13 @@ export function isPathInsideRoot(root, candidate) {
   return relative === "" || (!relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative));
 }
 
-function nextPathSegment(text, length, from) {
-  const isSlash = (c) => c === 47 || c === 92;
-  let start = from;
-  while (start < length && isSlash(text.charCodeAt(start))) start += 1;
-  let end = start;
-  while (end < length && !isSlash(text.charCodeAt(end))) end += 1;
-  return [start, end];
-}
+const isPathSlash = (c) => c === 47 || c === 92;
+const nextPathSegmentStart = (text, length, from) => { while (from < length && isPathSlash(text.charCodeAt(from))) from += 1; return from; };
+const nextPathSegmentEnd = (text, length, start) => { let end = start; while (end < length && !isPathSlash(text.charCodeAt(end))) end += 1; return end; };
 
 function hasPathTraversalSegment(text, start, length) {
   for (let pos = start; pos < length; ) {
-    const [s, e] = nextPathSegment(text, length, pos);
+    const s = nextPathSegmentStart(text, length, pos), e = nextPathSegmentEnd(text, length, s);
     if (e === s) break;
     if (e - s === 2 && text.charCodeAt(s) === 46 && text.charCodeAt(s + 1) === 46) return true;
     pos = e;
@@ -415,8 +406,8 @@ function isSensitiveDirectoryPart(s, blockGitDir) {
 
 function isGeminiSkillsExemption(raw, length, segmentEnd, traversal) {
   if (traversal) return false;
-  const [firstStart, firstEnd] = nextPathSegment(raw, length, segmentEnd);
-  const [secondStart, secondEnd] = nextPathSegment(raw, length, firstEnd);
+  const firstStart = nextPathSegmentStart(raw, length, segmentEnd), firstEnd = nextPathSegmentEnd(raw, length, firstStart);
+  const secondStart = nextPathSegmentStart(raw, length, firstEnd), secondEnd = nextPathSegmentEnd(raw, length, secondStart);
   return firstEnd > firstStart && secondEnd > secondStart &&
     segmentLowerEquals(raw, firstStart, firstEnd, "config") && segmentLowerEquals(raw, secondStart, secondEnd, "skills");
 }
@@ -429,13 +420,20 @@ export function isSensitiveRelativePath(relativePath, options = {}) {
     const drive = /^[\\/]?[A-Za-z]:[\\/]/.exec(raw);
     if (drive) scanStart = drive[0].length;
   }
-  const blockColon = options.blockColonSegments === true, blockGitDir = options.blockGitDir;
+  const blockColon = options.blockColonSegments === true;
   let pos = scanStart;
   let sawSegment = false;
   let traversal;
   let lastLowerSegment = "";
+  const isSensitiveSegmentPart = (part, segmentEnd, blockGitDir) => {
+    if (part === ".gemini") {
+      if (traversal === undefined) traversal = hasPathTraversalSegment(raw, scanStart, length);
+      if (isGeminiSkillsExemption(raw, length, segmentEnd, traversal)) return false;
+    }
+    return isSensitiveDirectoryPart(part, blockGitDir);
+  };
   while (true) {
-    const [segmentStart, segmentEnd] = nextPathSegment(raw, length, pos);
+    const segmentStart = nextPathSegmentStart(raw, length, pos), segmentEnd = nextPathSegmentEnd(raw, length, segmentStart);
     pos = segmentEnd;
     if (pos <= segmentStart) break;
     sawSegment = true;
@@ -452,11 +450,7 @@ export function isSensitiveRelativePath(relativePath, options = {}) {
       while (trimmedEnd > segmentStart && (raw.charCodeAt(trimmedEnd - 1) === 46 || raw.charCodeAt(trimmedEnd - 1) === 32)) trimmedEnd -= 1;
       if (trimmedEnd > segmentStart && SENSITIVE_SEGMENT_FIRST[raw.charCodeAt(segmentStart)]) {
         const part = trimmedEnd === segmentEnd ? rawSegment : raw.slice(segmentStart, trimmedEnd);
-        if (part === ".gemini") {
-          if (traversal === undefined) traversal = hasPathTraversalSegment(raw, scanStart, length);
-          if (isGeminiSkillsExemption(raw, length, segmentEnd, traversal)) continue;
-        }
-        if (isSensitiveDirectoryPart(part, blockGitDir)) return true;
+        if (isSensitiveSegmentPart(part, segmentEnd, options.blockGitDir)) return true;
       }
       continue;
     }
@@ -465,23 +459,13 @@ export function isSensitiveRelativePath(relativePath, options = {}) {
     lastLowerSegment = lowerSegment;
     if (blockColon && hasColon) return true;
     if (hasColon) {
-      if (forEachColonPart(lowerSegment, (s) => {
-        if (s === ".gemini") {
-          if (traversal === undefined) traversal = hasPathTraversalSegment(raw, scanStart, length);
-          if (isGeminiSkillsExemption(raw, length, segmentEnd, traversal)) return false;
-        }
-        return isSensitiveDirectoryPart(s, blockGitDir);
-      })) return true;
+      if (forEachColonPart(lowerSegment, (s) => isSensitiveSegmentPart(s, segmentEnd, options.blockGitDir))) return true;
     } else {
       let trimmedEnd = lowerSegment.length;
       while (trimmedEnd > 0 && (lowerSegment.charCodeAt(trimmedEnd - 1) === 46 || lowerSegment.charCodeAt(trimmedEnd - 1) === 32)) trimmedEnd -= 1;
       if (trimmedEnd > 0) {
         const part = trimmedEnd === lowerSegment.length ? lowerSegment : lowerSegment.slice(0, trimmedEnd);
-        if (part === ".gemini") {
-          if (traversal === undefined) traversal = hasPathTraversalSegment(raw, scanStart, length);
-          if (isGeminiSkillsExemption(raw, length, segmentEnd, traversal)) continue;
-        }
-        if (isSensitiveDirectoryPart(part, blockGitDir)) return true;
+        if (isSensitiveSegmentPart(part, segmentEnd, options.blockGitDir)) return true;
       }
     }
   }

@@ -20,7 +20,7 @@ export type QuotaBadgeLevel = "ok" | "warn" | "low";
 export interface QuotaEntryLike { readonly name: string; readonly percentRemaining: number; readonly label: string; readonly resetTimeIso?: string; }
 export interface QuotaUpdatedEventPayload { readonly entries: readonly QuotaEntryLike[]; readonly text: string; readonly updatedAt: number; }
 export interface QuotaBadgeView { readonly prefix: string; readonly filled: string; readonly empty: string; readonly pctText: string; readonly resetText: string; readonly level: QuotaBadgeLevel; readonly isAlert?: boolean; }
-export interface QuotaSidebarRow { readonly key: string; readonly label: string; readonly filled: string; readonly empty: string; readonly pct: number; readonly pctText: string; readonly resetText: string; readonly level: QuotaBadgeLevel; }
+export interface QuotaSidebarRow { readonly label: string; readonly filled: string; readonly empty: string; readonly pct: number; readonly pctText: string; readonly resetText: string; readonly level: QuotaBadgeLevel; }
 export interface QuotaSidebarAlert { readonly level: "warn" | "low"; readonly text: string; }
 export interface QuotaSidebarView { readonly title: string; readonly rows: readonly QuotaSidebarRow[]; readonly alert?: QuotaSidebarAlert; }
 
@@ -346,7 +346,7 @@ export function formatSidebarAlert(rawAlert?: string, block?: AgyBlockState, now
 
 export function formatQuotaSidebar(entries: readonly QuotaEntryLike[], options?: { readonly alert?: string; readonly block?: AgyBlockState; readonly nowMs?: number }): QuotaSidebarView | undefined {
   const nowMs = options?.nowMs ?? Date.now();
-  const rows: QuotaSidebarRow[] = normalizeQuotaEntries(entries).map((item) => { const row = assessQuotaRow(item.entry, item.pct, nowMs); return { key: item.key, label: item.label, ...buildBarCells(item.pct, 24), pct: item.pct, pctText: `${item.pct}%`, resetText: row.sidebarResetCell, level: row.level }; });
+  const rows: QuotaSidebarRow[] = normalizeQuotaEntries(entries).map((item) => { const row = assessQuotaRow(item.entry, item.pct, nowMs); return { label: item.label, ...buildBarCells(item.pct, 24), pct: item.pct, pctText: `${item.pct}%`, resetText: row.sidebarResetCell, level: row.level }; });
   const alert = formatSidebarAlert(options?.alert, options?.block, nowMs);
   return rows.length > 0 || alert ? { title: "Antigravity Quota", rows, ...(alert ? { alert } : {}) } : undefined;
 }

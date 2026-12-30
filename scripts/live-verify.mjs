@@ -245,8 +245,7 @@ async function main() {
     };
 
     const modelFetch = await harness.waitForModels(Math.min(options.timeoutMs, 30_000));
-    let requestedModel = splitVariantRef(options.model).base;
-    if (requestedModel.startsWith("agy-client/")) requestedModel = requestedModel.slice("agy-client/".length);
+    const requestedModel = modelBase.replace(/^agy-client\//, "");
     const chosenModel = modelFetch.ids.includes(requestedModel)
       ? requestedModel
       : (modelFetch.ids.find((id) => !id.toLowerCase().includes("orchestrator")) ?? modelFetch.ids[0]);

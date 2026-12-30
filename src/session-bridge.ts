@@ -25,7 +25,7 @@ import {
   ACP_PROVIDER_ID, ACP_STREAM_API_ERROR_NOTICE_PATTERN, ACP_STREAM_UNKNOWN_MODEL_KEY_PATTERN,
   ACP_UNKNOWN_MODEL_KEY_HINT, API_ERROR_ABORT_PATTERN, BACKGROUND_RESULT_RE, buildHistoryCheckpointWindow, buildPlainTextHandoffBlock, buildThinPromptBlocks,
   canonicalJson, capHistoryWindowAtToolBoundary, capSubagentBackgroundResults, classifyQuotaError, defaultContextLimitForModel,
-  decideHistorySync, extendPromptGroupFingerprints, extractPriorPromptMessages, extractTrailingUserMessages, fingerprintPromptGroups, formatCooldownDuration, FULL_HANDOFF_MAX_CHARS, HISTORY_CHECKPOINT_MAX_PERSISTED,
+  decideHistorySync, DEFAULT_HANDOFF_MAX_CHARS, extendPromptGroupFingerprints, extractPriorPromptMessages, extractTrailingUserMessages, fingerprintPromptGroups, formatCooldownDuration, FULL_HANDOFF_MAX_CHARS, HISTORY_CHECKPOINT_MAX_PERSISTED,
   hasNonAcpAssistantHistory, isAcpStreamApiErrorNotice, isAuthFailureText, isGlobalBreakerError, isLocalStatusMessage, isOrchestratorModel, isQuotaFailureError, isTosDisabledError, MAX_ACP_PROMPT_BYTES, parseBackgroundResultAttrs, PLUGIN_VERSION, posInt, quotaBucketForModel,
   remainingHandoffByteBudget, sliceDeltaMessages, type HistoryCheckpoint, type PersistedHistoryWindow, type QuotaBucket, type QuotaErrorClassification, type QuotaErrorKind,
 } from "./prompt-guard.js";
@@ -37,12 +37,12 @@ import {
 } from "./session-permissions.js";
 import {
   DEFAULT_TOOL_INPUT_MAX_CHARS, GENERIC_CALL_MCP_TITLE_RE, QUESTION_TOOL_DISPLAY_NAME, SUPPRESSED_ACP_UI_TOOLS, TOOL_OUTPUT_MAX_CHARS,
-  buildCodeModeInstructionBlock, deriveCodeModeSummary, deriveToolTitle, extractEditPermissionMetadata, extractStepsFromPayload, extractToolContentText, extractToolExitCode, extractToolResult,
+  deriveCodeModeSummary, deriveToolTitle, extractEditPermissionMetadata, extractStepsFromPayload, extractToolContentText, extractToolExitCode, extractToolResult,
   formatCodeModeToolOutput, formatStepsChecklist, formatStepsTitle, joinHeadTailWithCap, mapCodeModeInnerToolName, normalizeToolDisplayName, normalizeToolInput, scrubAndTruncateToolOutput, scrubUnknownValueBounded,
   serializeCappedToolInput, stepsSignature, toOpenCodeTodos, truncateToolOutput, unwrapLazyMcpToolCall, type NormalizedStep,
 } from "./session-tools.js";
 import {
-  extractQuestionAnswersFromForm, extractRawQuestionTexts, formatQuestionAnswersMarkdown, formatQuestionToolOutput,
+  extractQuestionAnswersFromForm, extractRawQuestionTexts, formatQuestionAnswerOutputs,
   isInteractionPermissionRequest, mapElicitationToOpenCodeForm, mapFormAnswerToElicitationContent, type ResolvedQuestionItem,
 } from "./session-forms.js";
 import { formatStatusMarkdown, formatStatusPlain, type AgyStatusFormatOptions, type AgyStatusSnapshot } from "./session-status.js";
@@ -1432,7 +1432,6 @@ export function filterSettledBackgroundPrompt(
   for (const m of trailing) {
     const scan = (text: string) => {
       if (!text.includes("<background-result")) return;
-      BACKGROUND_RESULT_RE.lastIndex = 0;
       for (const match of text.matchAll(BACKGROUND_RESULT_RE)) {
         const a = parseBackgroundResultAttrs(match[1] ?? "");
         trailingBlocks.push(a);
@@ -1497,7 +1496,6 @@ export function filterSettledBackgroundPrompt(
   const replaceBlocks = (text: string, isTrailing: boolean): string => {
     if (!isTrailing && remainingQuota.size === 0) return text;
     if (!text.includes("<background-result")) return text;
-    BACKGROUND_RESULT_RE.lastIndex = 0;
     return text.replace(BACKGROUND_RESULT_RE, (full: string, attrText: string) => {
       const a = isTrailing ? trailingBlocks[trailingBlockIdx++] : parseBackgroundResultAttrs(attrText ?? "");
       if (!a || a.kind !== "subagent" || !a.sessionID) return full;
@@ -2894,7 +2892,7 @@ export class AgySessionBridge {
       });
     });
     const [proxiedMcpNames, skBlock] = await Promise.all([mcpPromise, skBlockPromise]);
-    const codeBlock = proxiedMcpNames && this.codeModeHost ? buildCodeModeInstructionBlock(proxiedMcpNames, this.codeModeHost.getOpenCodeToolNames()) : undefined;
+    const codeBlock = proxiedMcpNames && this.codeModeHost ? this.codeModeHost.getMemoizedInstructionBlock?.() || undefined : undefined;
     const wtBlock = wtAttached && this.worktreesEnabled && !this.worktreeBridgeWarning && this.worktreeBridgeHost ? buildOpenCodeWorktreeInstructionBlock(this.worktreeBridgeHost.getAvailableToolNames()) : undefined;
     const bridgeText = [codeBlock, wtBlock, skBlock].filter(Boolean).join("\n\n") || undefined;
     const baseText = (turnCtx?.instructions ?? storedCtx?.instructions)?.trim() || undefined;
@@ -3443,7 +3441,9 @@ export class AgySessionBridge {
 
         let disposedByBridge = false, subagentAttached = false, skillAttached = false, worktreeAttached = false, hasPluginMcp = false, nextMcpSig = "", proc: AcpProcess | undefined = warmProc, eagerServerNames: readonly string[] = [];
         const initialClaimCwd = s.cwd;
-        const claimedWarm = !warmProc && !s.proc ? await this.claimWarmProc(auth, initialClaimCwd, (await this.resolveBinaryDiagnosticAsync()).path ?? undefined) : undefined;
+        const claimedWarm = !warmProc && !s.proc && (this.warmProc || this.warmProcParkInFlight)
+          ? await this.claimWarmProc(auth, initialClaimCwd, (await this.resolveBinaryDiagnosticAsync()).path ?? undefined)
+          : undefined;
         const claimedWarmProc = claimedWarm?.proc, claimedWarmCwd = claimedWarm?.canonicalCwd;
         if (claimedWarmProc) proc = claimedWarmProc;
         let includeSub = false, includeSk = false;
@@ -3471,7 +3471,6 @@ export class AgySessionBridge {
 
         const runPrep = async () => {
           const permWaitPromise = this.hydratePermissionWaits(s);
-          void permWaitPromise.catch(() => {});
           try {
             const info = await this.ctx.session.get({ sessionID: s.sessionID }, { signal: setupAbort.signal });
             if (!s.agentExplicit && typeof info?.agent === "string" && info.agent.trim()) s.agent = info.agent.trim();
@@ -3487,7 +3486,7 @@ export class AgySessionBridge {
             const rawTitle = typeof info?.title === "string" ? info.title : undefined;
             await Promise.all([this.hydrateTitleState(s, rawTitle, forkParentId), permWaitPromise]);
             if (!s.userRenamedTitle && s.lastAcpTitle && rawTitle?.trim() !== s.lastAcpTitle) this.pushAcpTitle(s, s.lastAcpTitle, true);
-          } catch { await Promise.allSettled([this.hydrateTitleState(s, undefined, forkParentId), permWaitPromise.catch(() => this.hydratePermissionWaits(s))]); }
+          } catch { await Promise.allSettled([this.hydrateTitleState(s, undefined, forkParentId), permWaitPromise]); }
 
           s.isChildSession = Boolean(s.isChildSession || infoIsChild || this.isBrokerChildSession(s.sessionID));
           const isBrokerReadOnlyChild = Boolean(this.bridgeOptions.subagentBroker?.isReadOnlyChildSession?.(s.sessionID));
@@ -5211,13 +5210,12 @@ export class AgySessionBridge {
   private async hydratePermissionWaits(s: BridgeSession): Promise<void> {
     if (s.permissionWaits !== undefined) return;
     const raw = await this.storeGet(`${KEY_PREFIX.permWait}${s.sessionID}`);
-    if (!Array.isArray(raw)) return;
-    const valid = raw.flatMap((item: any) =>
+    const valid = Array.isArray(raw) ? raw.flatMap((item: any) =>
       item && typeof item === "object" && typeof item.tool === "string" && item.tool && typeof item.durationMs === "number" && Number.isFinite(item.durationMs) && item.durationMs >= 0 && (item.outcome === "allowed" || item.outcome === "denied" || item.outcome === "cancelled")
         ? [{ tool: item.tool.slice(0, 120), durationMs: Math.round(item.durationMs), outcome: item.outcome as PermissionWaitLogEntry["outcome"] }]
         : [],
-    );
-    if (valid.length > 0) s.permissionWaits = valid.slice(-PERMISSION_WAIT_LOG_MAX);
+    ) : [];
+    s.permissionWaits = valid.length > 0 ? valid.slice(-PERMISSION_WAIT_LOG_MAX) : [];
   }
 
   private detachController(t: ActiveTurn) { const c = t.controller; t.controller = undefined; t.controllerCleanup?.(); t.controllerCleanup = undefined; return c; }
@@ -5516,8 +5514,8 @@ export class AgySessionBridge {
           question: toolState.rawQuestions && toolState.rawQuestions.length === resolved.items.length && toolState.rawQuestions[idx] ? toolState.rawQuestions[idx] : item.question,
           answers: item.answers,
         }));
-        this.emitToolResult(turn, callId, toolState.displayName, formatQuestionToolOutput(mergedItems), false);
-        const qaMd = formatQuestionAnswersMarkdown(mergedItems);
+        const { toolOutput, markdown: qaMd } = formatQuestionAnswerOutputs(mergedItems);
+        this.emitToolResult(turn, callId, toolState.displayName, toolOutput, false);
         if (qaMd) { this.closeOpenBlocks(turn); this.emitTextBlock(turn, qaMd); turn.trimNextTextLeadingNewlines = true; }
         if (turn.activeNativeTools.size === 0) this.maybeTriggerSteerPivot(s.sessionID, { atToolBoundary: true });
         return;
@@ -5642,7 +5640,6 @@ export class AgySessionBridge {
       const stripText = (text: string) => {
         if (!text.includes("<background-result")) return { text, stripped: false };
         let stripped = false;
-        BACKGROUND_RESULT_RE.lastIndex = 0;
         return { text: text.replace(BACKGROUND_RESULT_RE, (full) => (set.has(capSubagentBackgroundResults(full)) ? ((stripped = true), "") : full)), stripped };
       };
       const out: any[] = [];
@@ -5671,7 +5668,6 @@ export class AgySessionBridge {
     if (!flushBufferedOnly && flushed.length > 0) {
       const present = new Set<string>();
       for (const b of tailBlocks) if (b?.type === "text" && typeof b.text === "string" && b.text.includes("<background-result")) {
-        BACKGROUND_RESULT_RE.lastIndex = 0;
         for (const m of b.text.matchAll(BACKGROUND_RESULT_RE)) { present.add(m[0]); present.add(capSubagentBackgroundResults(m[0])); }
       }
       const remaining = flushed.filter((b) => !present.has(b));
@@ -5742,7 +5738,7 @@ export class AgySessionBridge {
     const mandatoryBlocks = [...headBlocks, ...tailBlocks];
     const handoffBudget = remainingHandoffByteBudget(mandatoryBlocks, {
       maxPromptBytes: MAX_ACP_PROMPT_BYTES,
-      maxHandoffBytes: sessionState === "fresh" ? FULL_HANDOFF_MAX_CHARS : 64_000,
+      maxHandoffBytes: sessionState === "fresh" ? FULL_HANDOFF_MAX_CHARS : DEFAULT_HANDOFF_MAX_CHARS,
     });
     const filterFlushed = (msgs: readonly any[]) => (flushedSet ? stripFlushedBackgroundResults(msgs, flushedSet) : msgs);
     let handoff: ReturnType<typeof buildPlainTextHandoffBlock>;
@@ -6008,7 +6004,7 @@ export class AgySessionBridge {
 
             let blocks = buildThinPromptBlocks(prompt, { embeddedContext: proc.supportsEmbeddedContext(), image: proc.supportsImage(), audio: proc.supportsAudio() });
             const priorPrompt = extractPriorPromptMessages(prompt);
-            const handoffBudget = remainingHandoffByteBudget(blocks, { maxPromptBytes: MAX_ACP_PROMPT_BYTES, maxHandoffBytes: 64_000 });
+            const handoffBudget = remainingHandoffByteBudget(blocks, { maxHandoffBytes: DEFAULT_HANDOFF_MAX_CHARS });
             let handoff: ReturnType<typeof buildPlainTextHandoffBlock>;
             if (!usedFork) {
               handoff = buildPlainTextHandoffBlock(this.prependCompactionSummaryIfMissing(priorPrompt, compactionSummary), { mode: "full", maxBytes: handoffBudget });
@@ -6033,7 +6029,7 @@ export class AgySessionBridge {
             const rawMsg = err instanceof Error ? err.message : String(err ?? "");
             const catchSecrets = this.activeAuthSecrets(secrets);
             const safeMessage = scrubSecrets(timedOut ? `Side question timed out after ${btwTimeoutMs}ms` : rawMsg, catchSecrets) || "Antigravity side question failed";
-            if (!isLocalGateRefusal && (isTosDisabledError(safeMessage) || isQuotaFailureError(safeMessage) || isGlobalBreakerError(safeMessage))) {
+            if (!isLocalGateRefusal && (isQuotaFailureError(safeMessage) || isGlobalBreakerError(safeMessage))) {
               try { this.recordUpstreamFailure(safeMessage, { modelID, secrets: catchSecrets, identity: btwAuthIdentity }); } catch {}
             }
             closeTextBlock();

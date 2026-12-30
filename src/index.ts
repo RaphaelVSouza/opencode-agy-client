@@ -73,9 +73,9 @@ const extractProviderID = (model: unknown): string | undefined => {
 const isLocalCommandReportMessage = (msg: any) => msg?.role === "user" && Boolean(msg?.metadata?.[ACP_PROVIDER_ID]?.localStatus);
 const isNativeCompactedCheckpointMessage = (msg: any): boolean =>
   msg?.role === "user" && msg?.metadata?.[ACP_PROVIDER_ID]?.nativeCompacted === true && !msg?.metadata?.[ACP_PROVIDER_ID]?.compactionSkipped;
-const prepareInboundMessages = (input: any, extractSummary: boolean): string | undefined => {
+const prepareInboundMessages = (input: any, extractSummary: boolean): { readonly summary?: string; readonly stripped: boolean } => {
   const messages = input?.messages;
-  if (!Array.isArray(messages)) return undefined;
+  if (!Array.isArray(messages)) return { stripped: false };
   let summary: string | undefined, hasLocalReports = false;
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const msg = messages[i];
@@ -84,15 +84,10 @@ const prepareInboundMessages = (input: any, extractSummary: boolean): string | u
       if (text) summary = text;
     }
     if (!hasLocalReports && isLocalCommandReportMessage(msg)) hasLocalReports = true;
+    if (hasLocalReports && (summary !== undefined || !extractSummary)) break;
   }
   if (hasLocalReports) input.messages = messages.filter((m: any) => !isLocalCommandReportMessage(m));
-  return summary;
-};
-const stripLocalReports = (input: any): boolean => {
-  const messages = input?.messages;
-  if (!Array.isArray(messages)) return false;
-  prepareInboundMessages(input, false);
-  return input.messages !== messages;
+  return { summary, stripped: input.messages !== messages };
 };
 const extractCommandArgs = (input: any): string =>
   typeof input?.prompt?.text === "string" ? input.prompt.text : typeof input?.text === "string" ? input.text : typeof input?.arguments === "string" ? input.arguments : "";
@@ -455,7 +450,7 @@ export default Plugin.define({
         ctx.aisdk.hook("sdk", (input) => { input.sdk = { languageModel: (id: string) => bridge.createLanguageModel(id) }; }, { providerID: ACP_PROVIDER_ID }),
         ctx.aisdk.hook("language", (input) => { input.language = bridge.createLanguageModel(String(input.model.modelID ?? input.model.id)); }, { providerID: ACP_PROVIDER_ID }),
         ctx.session.hook("context", async (input) => {
-          const compactionSummary = prepareInboundMessages(input, input.model?.providerID === ACP_PROVIDER_ID);
+          const { summary: compactionSummary } = prepareInboundMessages(input, input.model?.providerID === ACP_PROVIDER_ID);
           if (input.model?.providerID !== ACP_PROVIDER_ID) { sanitizeForNonAcpModel(input.messages); return; }
           flagAcpToolErrors(input.messages);
           sanitizeForAcpModel(input.messages);
@@ -488,7 +483,7 @@ export default Plugin.define({
           bridge.handlePromptAdmitted({ sessionID: input.sessionID, messageID: input.messageID, delivery: input.delivery });
         }),
         ctx.session.hook("generate", (input) => {
-          const compactionSummary = prepareInboundMessages(input, input.model?.providerID === ACP_PROVIDER_ID);
+          const { summary: compactionSummary } = prepareInboundMessages(input, input.model?.providerID === ACP_PROVIDER_ID);
           if (input.model?.providerID !== ACP_PROVIDER_ID) { sanitizeForNonAcpModel(input.messages); return; }
           flagAcpToolErrors(input.messages);
           sanitizeForNonAcpModel(input.messages);
@@ -498,7 +493,7 @@ export default Plugin.define({
         (async () => {
           const first = await ctx.session.hook("title", (input) => {
             if (input.model?.providerID !== ACP_PROVIDER_ID) sanitizeForNonAcpModel(input.messages);
-            if (!stripLocalReports(input) || input.result !== undefined) return;
+            if (!prepareInboundMessages(input, false).stripped || input.result !== undefined) return;
             const hasText = input.messages.some((m) => Array.isArray(m?.content) && m.content.some((p) => p?.type === "text" && typeof p?.text === "string" && p.text.trim() !== ""));
             if (!hasText) input.result = "";
           });
@@ -514,7 +509,7 @@ export default Plugin.define({
         })(),
         (async () => {
           const first = await ctx.session.hook("compaction", (input) => {
-            stripLocalReports(input);
+            prepareInboundMessages(input, false);
             if (input.model?.providerID !== ACP_PROVIDER_ID) sanitizeForNonAcpModel(input.messages);
           });
           const second = await ctx.session.hook("compaction", async (input) => {

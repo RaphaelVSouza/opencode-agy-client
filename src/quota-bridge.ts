@@ -131,10 +131,7 @@ export async function startAgyQuotaBridge(options: AgyQuotaBridgeOptions): Promi
   let lastEmittedSnapshot: unknown, lastEmittedPayload: QuotaV1Response | undefined;
   const fireCallback = <A extends readonly unknown[]>(cb: ((...args: A) => void | Promise<void>) | undefined, ...args: A) => {
     if (typeof cb !== "function" || closed) return;
-    void (async () => {
-      if (closed) return;
-      try { await cb(...args); } catch {}
-    })();
+    try { void Promise.resolve(cb(...args)).catch(() => {}); } catch {}
   };
 
   const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {

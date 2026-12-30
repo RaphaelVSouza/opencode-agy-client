@@ -133,15 +133,13 @@ export const sanitizeStoredOverrides = (raw: unknown): StoredSettingsOverrides =
 
 export const pruneEmptyOverrides = (overrides: StoredSettingsOverrides): StoredSettingsOverrides => copyOverrides(overrides, false) as StoredSettingsOverrides;
 
+const sameStringList = (a: unknown, b: unknown): boolean => !Array.isArray(a) || !Array.isArray(b) ? a === b : a.length === b.length && a.every((v, i) => v === b[i]);
+
 export function areStoredOverridesEqual(a: StoredSettingsOverrides, b: StoredSettingsOverrides): boolean {
   const left = isPlainRecord(a) ? a : {}, right = isPlainRecord(b) ? b : {};
   for (const spec of SETTING_FIELDS) {
     const lv = readSpec(left, spec), rv = readSpec(right, spec);
-    if (spec.kind === "stringList") {
-      if (!Array.isArray(lv) || !Array.isArray(rv)) { if (lv !== rv) return false; continue; }
-      if (lv.length !== rv.length) return false;
-      for (let i = 0; i < lv.length; i += 1) if (lv[i] !== rv[i]) return false;
-    } else if (lv !== rv) return false;
+    if (spec.kind === "stringList" ? !sameStringList(lv, rv) : lv !== rv) return false;
   }
   return true;
 }
@@ -238,7 +236,7 @@ export function diffEffectiveSettings(
     if (spec.secret) continue;
     const a = readSpec(prev as unknown as Record<string, any>, spec);
     const b = readSpec(next as unknown as Record<string, any>, spec);
-    const same = spec.kind === "stringList" ? Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v, i) => v === b[i]) : a === b;
+    const same = spec.kind === "stringList" ? sameStringList(a, b) : a === b;
     if (!same) changed.push(spec.key);
   }
   if (prevToken !== nextToken) {

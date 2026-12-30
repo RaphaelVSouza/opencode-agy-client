@@ -1755,7 +1755,7 @@ test("matchesSensitiveGlobToken caches segments and lowercased targets without s
   expect(matchesSensitiveGlobToken("[z-a]*", options)).toBe(false);
   expect(matchesSensitiveGlobToken("src/*.ts", options)).toBe(false);
   targets.push("private-key");
-  expect(matchesSensitiveGlobToken("src/*/PRIVATE-KEY", options)).toBe(true);
+  expect(matchesSensitiveGlobToken("src/keys/PRIVATE-KEY*", options)).toBe(true);
   expect(matchesSensitiveGlobToken("src/*.ts", options)).toBe(false);
 });
 

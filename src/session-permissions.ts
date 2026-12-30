@@ -218,15 +218,7 @@ function searchSavePatternExemptIndices(tokens: readonly string[], cmd0Key: stri
   return exempt;
 }
 
-function isGitGrepOpenPagerShortOption(token: string): boolean {
-  if (!token.startsWith("-") || token.startsWith("--") || token.length < 2) return false;
-  for (let i = 1; i < token.length; i += 1) {
-    const ch = token[i];
-    if (ch === "O") return true;
-    if ("efmABC".includes(ch)) return false;
-  }
-  return false;
-}
+const isGitGrepOpenPagerShortOption = (token: string): boolean => /^-[^-efmABC]*O/.test(token);
 
 /** Derives an OpenCode `save` command-prefix pattern (e.g. `"git status *"`) for a single, clean ACP `shell` command. */
 export function deriveSafeShellSavePattern(command: string, cwd?: string): string | undefined {

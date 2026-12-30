@@ -51,20 +51,13 @@ export function normalizeToolDisplayName(rawName: string, kind?: string): string
   return toWords(trimmed) || "tool";
 }
 
+const CODE_MODE_INNER_TOOL_NAMES: ReadonlyMap<string, string> = new Map<string, string>([
+  ["read", "read"], ["glob", "glob"], ["grep", "grep"], ["webfetch", "webfetch"], ["fetch", "webfetch"],
+  ["opencode.websearch", "websearch"], ["search", "codemode_search"],
+]);
 export function mapCodeModeInnerToolName(rawTool: string): string {
   const tool = rawTool.trim();
-  switch (tool) {
-    case "read": return "read";
-    case "glob": return "glob";
-    case "grep": return "grep";
-    case "webfetch":
-    case "fetch": return "webfetch";
-    case "opencode.websearch": return "websearch";
-    case "search": return "codemode_search";
-    default: break;
-  }
-  if (tool.includes(".")) return tool;
-  return tool ? `code.${tool}` : "code.tool";
+  return CODE_MODE_INNER_TOOL_NAMES.get(tool) ?? (tool.includes(".") ? tool : tool ? `code.${tool}` : "code.tool");
 }
 
 type NormalizedStepStatus = "pending" | "in_progress" | "done" | "skipped" | "failed";

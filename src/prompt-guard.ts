@@ -7,7 +7,7 @@ import { scrubSecrets, trimUtf8, truncateMiddleUtf8, truncateUtf8WithSuffix } fr
 export const ACP_PROVIDER_ID = "agy-client";
 export const PLUGIN_ID = "opencode-agy-client";
 export const PLUGIN_VERSION = "0.12.6";
-const DEFAULT_HANDOFF_MAX_CHARS = 64_000;
+export const DEFAULT_HANDOFF_MAX_CHARS = 64_000;
 export const FULL_HANDOFF_MAX_CHARS = 128_000;
 export const MAX_ACP_PROMPT_BYTES = 131_072;
 const DEFAULT_BACKGROUND_RESULT_MAX_BYTES = 32_768;
@@ -53,15 +53,13 @@ export function quotaBucketForModel(modelID: string): QuotaBucket {
 export type QuotaErrorKind = "unavailable" | "allowance" | "burst";
 export interface QuotaErrorClassification { readonly kind: QuotaErrorKind; readonly retrySeconds?: number; }
 
-const VALID_UNITS = [
-  ["d", 86_400], ["h", 3_600], ["m", 60], ["s", 1], ["ms", 0.001],
-] as const;
-const DURATION_UNIT_SECONDS: Readonly<Record<string, { readonly scale: number; readonly group: string }>> = Object.fromEntries([
-  ["day", "d"], ["days", "d"], ["hr", "h"], ["hrs", "h"], ["hour", "h"], ["hours", "h"],
-  ["min", "m"], ["mins", "m"], ["minute", "m"], ["minutes", "m"], ["sec", "s"], ["secs", "s"], ["second", "s"], ["seconds", "s"],
-  ["msec", "ms"], ["msecs", "ms"], ["millisecond", "ms"], ["milliseconds", "ms"],
-  ...VALID_UNITS.map(([g]) => [g, g] as const),
-].map(([k, g]) => [k, { scale: VALID_UNITS.find(([u]) => u === g)![1], group: g }] as const));
+const DURATION_UNIT_SECONDS: Readonly<Record<string, { readonly scale: number; readonly group: string }>> = {
+  day: { scale: 86_400, group: "d" }, days: { scale: 86_400, group: "d" }, d: { scale: 86_400, group: "d" },
+  hr: { scale: 3_600, group: "h" }, hrs: { scale: 3_600, group: "h" }, hour: { scale: 3_600, group: "h" }, hours: { scale: 3_600, group: "h" }, h: { scale: 3_600, group: "h" },
+  min: { scale: 60, group: "m" }, mins: { scale: 60, group: "m" }, minute: { scale: 60, group: "m" }, minutes: { scale: 60, group: "m" }, m: { scale: 60, group: "m" },
+  sec: { scale: 1, group: "s" }, secs: { scale: 1, group: "s" }, second: { scale: 1, group: "s" }, seconds: { scale: 1, group: "s" }, s: { scale: 1, group: "s" },
+  msec: { scale: 0.001, group: "ms" }, msecs: { scale: 0.001, group: "ms" }, millisecond: { scale: 0.001, group: "ms" }, milliseconds: { scale: 0.001, group: "ms" }, ms: { scale: 0.001, group: "ms" },
+};
 
 const DUR_TOK = "\\d+(?:\\.\\d+)?\\s*(?:milliseconds?|msecs?|ms|days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)(?![a-zA-Z])";
 const COMP_DUR = `${DUR_TOK}(?:(?:\\s*,\\s*|\\s+and\\s+|\\s*)${DUR_TOK}){0,4}`;
@@ -81,7 +79,6 @@ const QUOTA_GENERIC_RE = /\bquota\s+(?:exhausted|depleted|exceeded|reached|will\
 function parseDurationFragment(raw: string): number | undefined {
   let total = 0, matched = false;
   const seen = new Set<string>();
-  DURATION_TOKEN_RE.lastIndex = 0;
   for (const m of raw.matchAll(DURATION_TOKEN_RE)) {
     const val = Number(m[1]), info = DURATION_UNIT_SECONDS[m[2].toLowerCase()];
     if (!Number.isFinite(val) || !info) continue;
@@ -94,7 +91,6 @@ function parseDurationFragment(raw: string): number | undefined {
 }
 
 function firstIsoSeconds(re: RegExp, text: string, nowMs: number): number | undefined {
-  re.lastIndex = 0;
   for (const m of text.matchAll(re)) {
     const ts = Date.parse(m[1] ?? "");
     if (Number.isFinite(ts) && ts > nowMs) { const sec = Math.ceil((ts - nowMs) / 1000); if (sec > 0) return sec; }
@@ -103,7 +99,6 @@ function firstIsoSeconds(re: RegExp, text: string, nowMs: number): number | unde
 }
 
 function firstDurationSeconds(re: RegExp, text: string): number | undefined {
-  re.lastIndex = 0;
   for (const m of text.matchAll(re)) { const p = parseDurationFragment(m[1] ?? ""); if (p !== undefined) return p; }
   return undefined;
 }
@@ -111,7 +106,6 @@ function firstDurationSeconds(re: RegExp, text: string): number | undefined {
 /** Parses an explicit retry or quota reset duration (in seconds) from an upstream Google/ACP error message. */
 export function parseQuotaRetrySeconds(text: string, nowMs = Date.now()): number | undefined {
   if (typeof text !== "string" || !text.trim()) return undefined;
-  STRUCTURED_RETRY_DELAY_RE.lastIndex = 0;
   for (const m of text.matchAll(STRUCTURED_RETRY_DELAY_RE)) {
     const raw = m[1]?.trim() ?? "";
     const parsed = raw ? (/[a-zA-Z]/.test(raw) ? parseDurationFragment(raw) : Math.ceil(Number(raw))) : undefined;
@@ -339,11 +333,9 @@ export function buildThinPromptBlocks(prompt: readonly any[], options?: { readon
   return blocks.length > 0 ? blocks : [{ type: "text", text: "Continue." }];
 }
 
+const acpMetaBag = (b: any): boolean => Boolean(b && typeof b === "object" && (ACP_PROVIDER_ID in b || b.acp === true));
 const hasAcpMeta = (obj: any): boolean =>
-  Boolean(obj && typeof obj === "object" && (
-    [obj.providerMetadata, obj.providerOptions, obj.metadata, obj.native].some((b) => b && typeof b === "object" && (ACP_PROVIDER_ID in b || b.acp === true)) ||
-    obj.model?.providerID === ACP_PROVIDER_ID || obj.providerID === ACP_PROVIDER_ID
-  ));
+  Boolean(obj && typeof obj === "object" && (acpMetaBag(obj.providerMetadata) || acpMetaBag(obj.providerOptions) || acpMetaBag(obj.metadata) || acpMetaBag(obj.native) || obj.model?.providerID === ACP_PROVIDER_ID || obj.providerID === ACP_PROVIDER_ID));
 const hasAcpMarker = (msg: any) => msg?.role === "assistant" && (hasAcpMeta(msg) || (Array.isArray(msg.content) && msg.content.some(hasAcpMeta)));
 const isLocalStatusMeta = (h: any): boolean => {
   if (!h || typeof h !== "object") return false;
@@ -412,10 +404,11 @@ export const canonicalJson = (value: unknown) => canonicalJsonInner(value, new S
 const canonicalJsonWithoutProviderOptions = (value: unknown) => canonicalJsonInner(value, new Set(), true) ?? "null";
 const sha256Hex = (value: unknown) => createHash("sha256").update(canonicalJson(value)).digest("hex");
 
-const readAcpToolFlags = (part: any): Record<string, unknown> | undefined =>
-  [part?.providerMetadata, part?.providerOptions, part?.metadata, part?.native].map((b) => b?.[ACP_PROVIDER_ID]).find((f) => f && typeof f === "object");
+const acpFlagsFrom = (b: any): Record<string, unknown> | undefined => (b?.[ACP_PROVIDER_ID] && typeof b[ACP_PROVIDER_ID] === "object" ? b[ACP_PROVIDER_ID] : undefined);
+const readAcpToolFlags = (part: any): Record<string, unknown> | undefined => acpFlagsFrom(part?.providerMetadata) ?? acpFlagsFrom(part?.providerOptions) ?? acpFlagsFrom(part?.metadata) ?? acpFlagsFrom(part?.native);
 const toolResultPayload = (part: any) => part?.result ?? part?.output ?? part?.content;
-const isErrorToolResult = (part: any) => ["error", "error-text", "error-json"].includes(toolResultPayload(part)?.type);
+const ERROR_TOOL_RESULT_TYPES = new Set(["error", "error-text", "error-json"]);
+const isErrorToolResult = (part: any) => ERROR_TOOL_RESULT_TYPES.has(toolResultPayload(part)?.type);
 const isAbortedToolResult = (part: any) => {
   const p = toolResultPayload(part), v = p && typeof p === "object" && "value" in p ? p.value : p;
   return Boolean(v && typeof v === "object" && v.error?.type === "aborted");

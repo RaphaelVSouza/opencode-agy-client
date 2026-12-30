@@ -2,7 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import os from "node:os";
 import type { AcpMcpServer } from "./code-mode-config.js";
 import { armTimer, clearTimers, createNdjsonLineParser } from "./mcp-http.js";
-import { SECRET_ENV_KEY_RE } from "./security.mjs";
+import { SECRET_ENV_KEY_RE, scrubDeepValue } from "./security.mjs";
 import { PLUGIN_VERSION } from "./prompt-guard.js";
 import {
   AgyNotFoundError,
@@ -99,6 +99,9 @@ export interface AcpProcessOptions {
 }
 
 const cleanDisplayName = (raw: string | undefined, fallback: string) => (raw ?? fallback).replace(/\s*\(ACP\)\s*$/i, "").trim() || fallback;
+const DEFAULT_THOUGHT_ORDER: readonly string[] = ["low", "medium", "high", "xhigh", "max"];
+const posInt = (n: number | undefined) => (typeof n === "number" && Number.isFinite(n) && Math.trunc(n) > 0 ? Math.trunc(n) : undefined);
+const contextLimitFor = (contextLimitsByModel: ReadonlyMap<string, number> | undefined, id: string, defId: string): number | undefined => posInt(contextLimitsByModel?.get(id)) ?? posInt(contextLimitsByModel?.get(defId));
 
 /** Builds the normalized OpenCode model catalog from an ACP `session/new` response. */
 export function buildModelCatalog(
@@ -113,19 +116,12 @@ export function buildModelCatalog(
   const currentModelId: string | undefined = typeof sessionResult?.models?.currentModelId === "string" ? sessionResult.models.currentModelId.trim() : undefined;
   const activeConfigModel: string | undefined = typeof modelOpt?.currentValue === "string" ? modelOpt.currentValue.trim() : undefined;
   const activeThoughtLevel: string | undefined = typeof thoughtOpt?.currentValue === "string" ? thoughtOpt.currentValue.trim().toLowerCase() : undefined;
-  const thoughtOrder: string[] = Array.isArray(thoughtOpt?.options) ? thoughtOpt.options.map((o: any) => String(o.value)) : ["low", "medium", "high", "xhigh", "max"];
+  const thoughtOrder: readonly string[] = Array.isArray(thoughtOpt?.options) ? thoughtOpt.options.map((o: any) => String(o.value)) : DEFAULT_THOUGHT_ORDER;
   const knownLevels = new Set(thoughtOrder);
   const baseList: Array<{ value: string; name: string }> = Array.isArray(modelOpt?.options) ? modelOpt.options.map((o: any) => ({ value: String(o.value), name: String(o.name ?? o.value) })) : [];
 
-  const limitFor = (id: string, defId: string): number | undefined => {
-    for (const k of [id, defId]) {
-      const raw = contextLimitsByModel?.get(k);
-      if (typeof raw === "number" && Number.isFinite(raw) && Math.trunc(raw) > 0) return Math.trunc(raw);
-    }
-    return undefined;
-  };
   const makeEntry = (id: string, name: string | undefined, variants: readonly AcpModelVariant[], defaultAcpModelId: string): AcpDiscoveredModel => {
-    const contextLimit = limitFor(id, defaultAcpModelId);
+    const contextLimit = contextLimitFor(contextLimitsByModel, id, defaultAcpModelId);
     return { id, name: cleanDisplayName(name, id), family: id, variants, defaultAcpModelId, ...(contextLimit ? { contextLimit } : {}) };
   };
 
@@ -246,6 +242,8 @@ export class AcpProcess {
   private binary: string;
   private stderrSecrets: readonly string[];
   private readonly processEnvSecrets: readonly string[];
+  private readonly mergedEnv: NodeJS.ProcessEnv;
+  private lastMcpServers?: readonly AcpMcpServer[];
   private _agentVersion?: string;
   private _agentCapabilities?: Record<string, any>;
   private _protocolVersion?: number;
@@ -253,10 +251,12 @@ export class AcpProcess {
 
   constructor(private options: AcpProcessOptions) {
     const envOverrides = options.env;
+    this.mergedEnv = envOverrides ? { ...process.env, ...envOverrides } : process.env;
     const resolveEnv = envOverrides && (envOverrides.AGY_BIN !== undefined || envOverrides.PATH !== undefined || envOverrides.Path !== undefined) ? envOverrides : process.env;
     this.binary = options.command ?? options.binaryPath ?? resolveAgyBinary(resolveEnv);
     const spawnEnv = buildAgySpawnEnv(process.env, process.platform, options.authMethod, options.apiKey, envOverrides);
     this.processEnvSecrets = collectEnvApiKeySecrets(options.apiKey, spawnEnv);
+    this.lastMcpServers = options.mcpServers;
     this.stderrSecrets = [...new Set([...this.processEnvSecrets, ...collectMcpEnvSecrets(options.mcpServers)])];
     this.stdoutParser = createNdjsonLineParser((line) => this.handleLine(line), {
       maxBytes: MAX_STDOUT_BUFFER_BYTES,
@@ -338,7 +338,8 @@ export class AcpProcess {
 
   setMcpServers(servers: readonly AcpMcpServer[]): void {
     this.options = { ...this.options, mcpServers: servers };
-    this.stderrSecrets = [...new Set([...this.processEnvSecrets, ...collectMcpEnvSecrets(servers)])];
+    if (servers === this.lastMcpServers) return;
+    this.lastMcpServers = servers; this.stderrSecrets = [...new Set([...this.processEnvSecrets, ...collectMcpEnvSecrets(servers)])];
   }
 
   private sessionCap = (key: "resume" | "fork" | "close") => {
@@ -400,8 +401,7 @@ export class AcpProcess {
     if (rawData === undefined || typeof rawData === "string") {
       scrubbedData = typeof rawData === "string" ? scrubSecrets(rawData, this.stderrSecrets) : rawData;
     } else {
-      const scrubbed = scrubSecrets(JSON.stringify(rawData), this.stderrSecrets);
-      try { scrubbedData = JSON.parse(scrubbed); } catch { scrubbedData = scrubbed; }
+      scrubbedData = scrubDeepValue(rawData, this.stderrSecrets);
     }
     return new AcpRpcError(scrubSecrets(msg, this.stderrSecrets), code, scrubbedData);
   }
@@ -518,7 +518,7 @@ export class AcpProcess {
   closeSession = (sessionId: string, timeoutMs = 5_000) => this.request("session/close", { sessionId }, timeoutMs).catch(() => false);
 
   private effectiveEnv() {
-    return this.options.env ? { ...process.env, ...this.options.env } : process.env;
+    return this.mergedEnv;
   }
 
   async authenticateIfConfigured(authMethod?: string): Promise<boolean> {

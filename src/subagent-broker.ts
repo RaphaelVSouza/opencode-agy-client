@@ -170,13 +170,10 @@ function sessionContextStamp(info: SessionInfo): string {
   return `${info.outcome ?? ""}\0${updated ?? ""}`;
 }
 
-type ShellQuoteChar = "'" | '"';
-
 interface ShellWord {
   readonly raw: string;
   readonly value: string;
   readonly quoted: boolean;
-  readonly quoteChar?: ShellQuoteChar;
   readonly substitutions: readonly string[];
 }
 
@@ -184,7 +181,6 @@ interface MutableShellWord {
   raw: string;
   value: string;
   quoted: boolean;
-  quoteChar?: ShellQuoteChar;
   substitutions: string[];
 }
 
@@ -269,7 +265,7 @@ function parseShell(command: string): ShellSegment[] {
     if (ch === "$" && command[i + 1] === '"') { ensureCurrent().raw += "$"; i += 1; continue; }
     if (ch === "'" || (ch === "$" && command[i + 1] === "'")) {
       const ansiC = ch === "$", word = ensureCurrent();
-      word.quoted = true; word.quoteChar ??= "'";
+      word.quoted = true;
       word.raw += ansiC ? "$'" : "'";
       i += ansiC ? 2 : 1;
       while (i < length && command[i] !== "'") {
@@ -302,7 +298,7 @@ function parseShell(command: string): ShellSegment[] {
     }
     if (ch === '"') {
       const word = ensureCurrent();
-      word.quoted = true; word.quoteChar ??= '"'; word.raw += ch; i += 1;
+      word.quoted = true; word.raw += ch; i += 1;
       while (i < length && command[i] !== '"') {
         const c = command[i]!;
         if (c === "\\" || c === "`") {
@@ -1922,8 +1918,7 @@ export class SubagentBroker {
     const existingRec = await this.readStoredInterruptedRuns(storageKey);
     const existing = existingRec.status === "ok" ? existingRec : undefined;
     const activeRuns = candidateRuns.filter(isPersistableRun);
-    const activeRunSet = new Set(activeRuns);
-    const droppedChildIDs = new Set(candidateRuns.filter((r) => !activeRunSet.has(r)).map((r) => r.childSessionID!));
+    const droppedChildIDs = new Set(candidateRuns.filter((r) => !isPersistableRun(r)).map((r) => r.childSessionID!));
     const mergedReason: "reload" | "shutdown" = reason === "shutdown" || existing?.reason === "shutdown" ? "shutdown" : "reload";
     const mergedByChild = new Map<string, Record<string, unknown>>();
     if (existing) {
@@ -2124,7 +2119,6 @@ export class SubagentBroker {
 
           if (itemInvalidated()) { if (this.disposed) return; dropItem(item); continue; }
           const parentResult = prefetch.parentResult;
-          if (itemInvalidated()) { if (this.disposed) return; dropItem(item); continue; }
           const parent = parentResult?.info;
           const child = prefetch.child;
           const canonicalChildDir = prefetch.canonicalChildDir;

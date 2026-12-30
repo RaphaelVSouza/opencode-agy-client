@@ -25,28 +25,22 @@ export function getRootMcpNamespace(name: string): string {
 
 export const normalizeMcpNamespace = (serverName: string): string => serverName.replace(/[^a-zA-Z0-9_-]+/g, "_");
 
-function matchesNameVariant(set: ReadonlySet<string>, lower: string): boolean {
+const RESERVED_OR_BUILTIN_MCP_NAMES: ReadonlySet<string> = new Set([...RESERVED_MCP_NAMES, ...CODE_MODE_BUILTIN_NAMES]);
+const lowerNameVariants = (lower: string): string[] => {
   const root = getRootMcpNamespace(lower);
-  return [lower, root, lower.replace(/_/g, "-"), root.replace(/_/g, "-")].some((candidate) => set.has(candidate));
-}
-
+  return [lower, root, lower.replace(/_/g, "-"), root.replace(/_/g, "-")];
+};
 function matchesReservedMcpName(name: string): boolean {
   const lower = name.trim().toLowerCase();
-  return !lower || matchesNameVariant(RESERVED_MCP_NAMES, lower);
+  return !lower || lowerNameVariants(lower).some((candidate) => RESERVED_MCP_NAMES.has(candidate));
 }
-
-export function isReservedOrBuiltinMcpName(name: string): boolean {
+function isReservedOrBuiltinMcpName(name: string): boolean {
   const lower = name.trim().toLowerCase();
-  return matchesReservedMcpName(lower) || matchesNameVariant(CODE_MODE_BUILTIN_NAMES, lower);
+  return !lower || lowerNameVariants(lower).some((candidate) => RESERVED_OR_BUILTIN_MCP_NAMES.has(candidate));
 }
-
 /** Returns true when `name` or any dotted or flattened variant matches a reserved or built-in MCP name. */
 export function isReservedOrBuiltinMcpNameVariant(name: string): boolean {
-  const lower = name.trim().toLowerCase();
-  if (!lower) return true;
-  const root = getRootMcpNamespace(lower);
-  return [lower, root, lower.replace(/_/g, "-"), root.replace(/_/g, "-")].some((candidate) =>
-    matchesNameVariant(RESERVED_MCP_NAMES, candidate) || matchesNameVariant(CODE_MODE_BUILTIN_NAMES, candidate));
+  return isReservedOrBuiltinMcpName(name);
 }
 const CODE_MODE_LOCAL_MCP_PROTOCOLS = new Set(["legacy", "auto", "2026-07-28"]);
 type CodeModeLocalMcpProtocol = "legacy" | "auto" | "2026-07-28";
@@ -428,7 +422,7 @@ export function getSafeRootMcpNamespace(rawNs: unknown): string | undefined {
   const ns = rawNs.trim();
   if (!ns || !isSafeMcpIdentifier(ns) || isReservedOrBuiltinMcpName(ns)) return undefined;
   const rootNs = getRootMcpNamespace(ns);
-  return rootNs && isSafeMcpIdentifier(rootNs) && !isReservedOrBuiltinMcpName(rootNs) ? rootNs : undefined;
+  return rootNs && isSafeMcpIdentifier(rootNs) ? rootNs : undefined;
 }
 
 function collectEligibleMcpEntries<T extends boolean>(

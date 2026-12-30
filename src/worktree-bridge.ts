@@ -102,8 +102,11 @@ const createCanonicalizeCache = (): ((value: string) => Promise<string>) => {
   };
 };
 async function findLexicalFirst<T extends RecordedWorktree>(entries: readonly T[], isLexical: (entry: T) => boolean, isCanonical: (entry: T) => Promise<boolean>): Promise<T | undefined> {
-  const lexical = entries.map(isLexical), canonical = await Promise.all(entries.map(isCanonical));
-  return entries.find((_, i) => lexical[i] && canonical[i]) ?? entries.find((_, i) => !lexical[i] && canonical[i]);
+  const lexical = entries.filter(isLexical), lexicalCanonical = await Promise.all(lexical.map(isCanonical));
+  const match = lexical.find((_, i) => lexicalCanonical[i]);
+  if (match) return match;
+  const rest = entries.filter((entry) => !isLexical(entry)), restCanonical = await Promise.all(rest.map(isCanonical));
+  return rest.find((_, i) => restCanonical[i]);
 }
 const expandDir = (raw: string, cwd: string) => raw === "~" ? os.homedir() : raw.startsWith("~/") || raw.startsWith("~\\") ? path.join(os.homedir(), raw.slice(2)) : path.isAbsolute(raw) ? raw : path.resolve(cwd, raw);
 

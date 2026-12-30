@@ -670,42 +670,30 @@ export default Plugin.define({
     async function openSettingsDialog(): Promise<void> {
       if (disposed) return;
       const dialogSeq = ++settingsDialogSeq;
+      const requestSeq = ++settingsRefreshSeq;
+      const isCurrent = () => !disposed && dialogSeq === settingsDialogSeq && requestSeq === settingsRefreshSeq;
       const showNotices = (snapshot: AgySettingsSnapshot) => {
         if (snapshot.legacyOptionsNotice) toast("Antigravity Settings", snapshot.legacyOptionsNotice, "info", 8000);
         if (snapshot.duplicateConnectionsNotice) toast("Antigravity Settings", snapshot.duplicateConnectionsNotice, "warning", 8000);
       };
+      const applyFresh = (raw: unknown): boolean => {
+        const fresh = isCurrent() ? parseSettingsSnapshot(raw) : undefined;
+        if (!fresh) return false;
+        applySettingsSnapshot(fresh);
+        showNotices(fresh);
+        return true;
+      };
+      const reportError = (err: unknown) => { if (isCurrent()) toast("Antigravity Settings", formatSettingsError(err), "error"); };
+      const fetchFresh = () => {
+        try { return Promise.resolve(rpc.getSettings({}, currentRpcOptions())); }
+        catch (err) { reportError(err); return Promise.resolve(undefined); }
+      };
       if (settingsSnapshot()) {
-        const requestSeq = ++settingsRefreshSeq;
-        const applyFresh = (raw: unknown) => {
-          if (disposed || dialogSeq !== settingsDialogSeq || requestSeq !== settingsRefreshSeq) return;
-          const fresh = parseSettingsSnapshot(raw);
-          if (!fresh) return;
-          applySettingsSnapshot(fresh);
-          showNotices(fresh);
-        };
-        const reportError = (err: unknown) => {
-          if (disposed || dialogSeq !== settingsDialogSeq || requestSeq !== settingsRefreshSeq) return;
-          toast("Antigravity Settings", formatSettingsError(err), "error");
-        };
-        let pending: Promise<unknown>;
-        try {
-          pending = rpc.getSettings({}, currentRpcOptions());
-        } catch (err) {
-          reportError(err);
-          pending = Promise.resolve(undefined);
-        }
-        void pending.then(applyFresh, reportError);
+        void fetchFresh().then(applyFresh, reportError);
       } else {
-        const requestSeq = ++settingsRefreshSeq;
-        try {
-          const fresh = parseSettingsSnapshot(await rpc.getSettings({}, currentRpcOptions()));
-          if (disposed || dialogSeq !== settingsDialogSeq || requestSeq !== settingsRefreshSeq || !fresh) return;
-          applySettingsSnapshot(fresh);
-          showNotices(fresh);
-        } catch (err) {
-          if (!disposed && dialogSeq === settingsDialogSeq && requestSeq === settingsRefreshSeq) toast("Antigravity Settings", formatSettingsError(err), "error");
-          return;
-        }
+        let raw: unknown;
+        try { raw = await fetchFresh(); } catch (err) { reportError(err); return; }
+        if (!applyFresh(raw)) return;
       }
 
       type DialogChoice = SettingsRowId | "refresh.now";

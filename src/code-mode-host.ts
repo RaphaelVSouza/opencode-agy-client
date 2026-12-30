@@ -1167,7 +1167,7 @@ export class CodeModeHost {
     return this.derivedCatalogCache.get(key) ?? this.derivedCatalogCache.set(key, {});
   }
 
-  private getMemoizedInstructionBlock = (): string => {
+  getMemoizedInstructionBlock = (): string => {
     const proxiedNames = this.getProxiedMcpNames(), openCodeNames = this.getOpenCodeToolNames();
     const entry = this.derivedCatalogEntry(this.catalogCacheKey(proxiedNames, openCodeNames));
     if (entry.instructionBlock === undefined) entry.instructionBlock = buildCodeModeInstructionBlock(proxiedNames, openCodeNames);

@@ -2,7 +2,9 @@
  * Runtime surface of the generated `src/rune/helpers.js` bundle.
  */
 
-export { AGY_RPC_ID } from "./rpc-events.js";
+import { AGY_RPC_ID } from "./rpc-events.js";
+export { AGY_RPC_ID };
+export const AGY_RPC_EVENT_PREFIX = `rpc.${AGY_RPC_ID}.`;
 export {
   AGY_COMMAND_DESCRIPTORS,
   RUNE_SETTINGS_CONTROL_ROWS,

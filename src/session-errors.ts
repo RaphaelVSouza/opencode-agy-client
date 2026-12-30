@@ -92,13 +92,11 @@ function classifySpecificUpstreamError(msg: string, retryAfter?: number): ErrorM
   if (/content[_\s-]?policy|content[_\s-]?filter|prohibited_content|moderation_blocked|violating our usage policy|blocked by content filtering/i.test(msg)) return { statusCode: 400, errorCode: "content_policy_violation" };
   if (/\b403\b|\bforbidden\b/i.test(msg)) return classifyStructuredStatus(403, msg, retryAfter);
   if (isAuthFailureText(msg)) return classifyStructuredStatus(401, msg);
-  if (/\b429\b|RESOURCE_EXHAUSTED|NON_RETRYABLE_QUOTA_EXCEEDED|too\s+many\s+requests|rate[_\s-]?limit|quota\s+(?:exceeded|exhausted|reached)|usage\s+limit\s+reached/i.test(msg) || RATE_EXCLUSION_RE.test(msg)) return quota429Match(msg, retryAfter);
+  if (/NON_RETRYABLE_QUOTA_EXCEEDED|quota\s+(?:exceeded|exhausted|reached)|usage\s+limit\s+reached/i.test(msg) || RATE_EXCLUSION_RE.test(msg)) return quota429Match(msg, retryAfter);
   if (/\b503\b|\b529\b|\bUNAVAILABLE\b|overloaded|at\s+capacity|service\s+unavailable|temporarily\s+unavailable/i.test(msg)) return classifyStructuredStatus(/\b529\b/.test(msg) ? 529 : 503, msg, retryAfter);
   if (/\b504\b|\b408\b|DEADLINE_EXCEEDED|gateway\s+timeout|request\s+timed?\s*out/i.test(msg)) return classifyStructuredStatus(/\b408\b/.test(msg) ? 408 : 504, msg);
-  if (/\b400\b|\b404\b|INVALID_ARGUMENT|invalid[_\s-]?request|model[_\s-]?not[_\s-]?found|unknown\s+model\s+key/i.test(msg)) {
-    const notFound = /\b404\b|model[_\s-]?not[_\s-]?found|unknown\s+model\s+key/i.test(msg);
-    return classifyStructuredStatus(notFound ? 404 : 400, msg);
-  }
+  const notFound = /\b404\b|model[_\s-]?not[_\s-]?found|unknown\s+model\s+key/i.test(msg);
+  if (/\b400\b|INVALID_ARGUMENT|invalid[_\s-]?request/i.test(msg) || notFound) return classifyStructuredStatus(notFound ? 404 : 400, msg);
   const status5xx = /\b(5\d\d)\b/.exec(msg);
   return status5xx ? classifyStructuredStatus(Number(status5xx[1]), msg) : undefined;
 }

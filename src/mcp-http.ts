@@ -64,7 +64,7 @@ export function mcpJsonResult(value: unknown, secrets?: readonly string[]): McpT
 
 export function setBoundedMapEntry<K, V>(map: Map<K, V>, key: K, value: V, maxSize: number): void {
   map.delete(key);
-  while (map.size >= maxSize && !map.has(key)) {
+  while (map.size >= maxSize) {
     const oldest = map.keys().next();
     if (oldest.done) break;
     map.delete(oldest.value);
@@ -180,7 +180,7 @@ export function validateOptionalBooleanArg(raw: unknown, field: string): Validat
   return { error: `Parameter "${field}" must be a boolean.` };
 }
 
-export function validateMcpArgumentKeys(
+function validateMcpArgumentKeys(
   args: Record<string, unknown>,
   allowed: readonly string[],
 ): ValidatedMcpInput<Record<string, unknown>> {
@@ -190,7 +190,7 @@ export function validateMcpArgumentKeys(
     : { value: args };
 }
 
-export interface McpToolArgSpec<T = unknown> {
+interface McpToolArgSpec<T = unknown> {
   readonly required?: boolean;
   readonly validate: (raw: unknown, field: string) => ValidatedMcpInput<T>;
 }
@@ -434,7 +434,7 @@ export class LoopbackMcpHttpServer<TCap extends McpSessionCapability> {
 
   revokeSession(sessionID: string): boolean {
     const removed = this.capabilities.delete(sessionID);
-    this.abortSessionInFlightRequests(sessionID);
+    this.abortInFlightRequests(`${sessionID}\0`);
     return removed;
   }
 
@@ -503,17 +503,12 @@ export class LoopbackMcpHttpServer<TCap extends McpSessionCapability> {
 
   private requestKey = (sessionID: string, id: string | number) => `${sessionID}\0${typeof id}:${String(id)}`;
 
-  private abortSessionInFlightRequests(sessionID: string): void {
-    const prefix = `${sessionID}\0`;
+  private abortInFlightRequests(sessionPrefix?: string): void {
     for (const [key, controllers] of [...this.inFlightRequests]) {
-      if (!key.startsWith(prefix)) continue;
+      if (sessionPrefix !== undefined && !key.startsWith(sessionPrefix)) continue;
       this.inFlightRequests.delete(key);
       for (const ac of [...controllers]) ac.abort();
     }
-  }
-
-  private abortInFlightRequests(): void {
-    for (const [key, controllers] of [...this.inFlightRequests]) { this.inFlightRequests.delete(key); for (const ac of [...controllers]) ac.abort(); }
   }
 
   dispose(): Promise<void> {

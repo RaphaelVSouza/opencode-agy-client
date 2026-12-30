@@ -41,8 +41,10 @@ const cooldownBucket = (block, nowMs) => {
     const rem = block?.kind === "cooldown" && Number.isFinite(block.untilMs) ? block.untilMs - nowMs : 0;
     return rem > 0 ? (rem <= 60_000 ? Math.ceil(rem / 1000) : 1000 + Math.ceil(rem / 60_000)) : 0;
 };
-/** @param {any} block @param {number} nowMs @returns {{ cBucket: number, mBucket: number }} */
-const quotaTimeBucket = (block, nowMs) => { const cBucket = cooldownBucket(block, nowMs); return { cBucket, mBucket: cBucket > 0 ? 0 : Math.floor(nowMs / 60_000) }; };
+/** @param {any[] | undefined} entries @param {number} nowMs @returns {boolean} */
+const hasFutureReset = (entries, nowMs) => Array.isArray(entries) && entries.some((e) => { const ms = typeof e?.resetTimeIso === "string" ? Date.parse(e.resetTimeIso) : NaN; return Number.isFinite(ms) && ms > nowMs; });
+/** @param {any} block @param {number} nowMs @param {any[]} [entries] @returns {{ cBucket: number, mBucket: number }} */
+const quotaTimeBucket = (block, nowMs, entries) => { const cBucket = cooldownBucket(block, nowMs); return { cBucket, mBucket: cBucket > 0 || !hasFutureReset(entries, nowMs) ? 0 : Math.floor(nowMs / 60_000) }; };
 
 /** @param {any} snap @returns {boolean} */
 const canClearQuotaBridgePort = (snap) => Boolean(snap?.overrides?.quotaBridge?.port !== undefined || (snap?.quotaBridgePort?.source === "storage" && snap.quotaBridgePort.port > 0));
@@ -198,7 +200,7 @@ module.exports = plugin.defineWindow((ctx) => {
             const serverKeyNow = currentServerKey();
             const serverMatches = state.quotaServerKey === "" || serverKeyNow === "" || state.quotaServerKey === serverKeyNow;
             const block = serverMatches ? state.block : { kind: "none" };
-            const now = System.Now(), isBlocked = helpers.isBlockActive(block, now), bucket = quotaTimeBucket(block, now);
+            const now = System.Now(), isBlocked = helpers.isBlockActive(block, now), bucket = quotaTimeBucket(block, now, serverMatches ? state.quotaEntries : []);
             const cBucket = bucket.cBucket, mBucket = !isBlocked && state.quotaEntries.length > 0 ? bucket.mBucket : 0;
             const inputKeyOf = () => [serverMatches ? 1 : 0, quotaStateVersion, isBlocked ? 1 : 0, cBucket, mBucket, cachedCatalogKey].join("|");
             const freshModels = hasCachedModels && cachedModelsGeneration === modelsChangedGeneration;
@@ -984,7 +986,7 @@ module.exports = plugin.defineWindow((ctx) => {
     function buildPillCapsuleForSession(sessionId, pillCtx) {
         if (!pillCtx) { pillCache.delete(sessionId); return undefined; }
         const { mode, session: s, serverKey, serverMatches, quotaMatches } = pillCtx;
-        const nowMs = System.Now(), block = serverMatches ? state.block : { kind: "none" }, { cBucket, mBucket } = quotaTimeBucket(block, nowMs);
+        const nowMs = System.Now(), block = serverMatches ? state.block : { kind: "none" }, { cBucket, mBucket } = quotaTimeBucket(block, nowMs, quotaMatches ? state.quotaEntries : []);
         const loading = state.quotaLoading && quotaMatches, alert = serverMatches ? state.alert : "";
         const key = `${sessionId}|${mode}|${quotaStateVersion}|${serverKey}|${state.quotaServerKey}|${state.quotaSessionId}|${quotaMatches}|${serverMatches}|${s.providerId || ""}|${s.modelId || ""}|${loading}|${alert}|${block?.kind || "none"}|${block?.untilMs ?? ""}|${block?.message ?? ""}|${cBucket}|${mBucket}`;
         const cached = pillCache.get(sessionId);
@@ -1032,7 +1034,7 @@ module.exports = plugin.defineWindow((ctx) => {
         renderMenu: (view, props) => {
             const pillContext = resolvePillContext(props.sessionId);
             const session = pillContext?.session || null;
-            const nowMs = System.Now(), block = pillContext?.serverMatches ? state.block : { kind: "none" }, { cBucket, mBucket } = quotaTimeBucket(block, nowMs);
+            const nowMs = System.Now(), block = pillContext?.serverMatches ? state.block : { kind: "none" }, { cBucket, mBucket } = quotaTimeBucket(block, nowMs, pillContext?.quotaMatches ? state.quotaEntries : []);
             const version = [quotaChanged.Version(), updateChanged.Version(), props.sessionId, session?.providerId || "", session?.modelId || "", pillContext ? pillContext.mode : getQuotaPillMode(), pillContext ? pillContext.serverKey : currentServerKey(), localeThemeKey(view.dark), cBucket, mBucket].join("|");
             return view.Memo("agy-quota-pill-menu-" + props.sessionId, version, () => {
                 if (!pillContext) return null;
@@ -1230,7 +1232,7 @@ module.exports = plugin.defineWindow((ctx) => {
             },
         },
     );
-    const stopRpcEventConn = Server.OnEvent("rpc.agy-client.").Connect((e) => {
+    const stopRpcEventConn = Server.OnEvent(helpers.AGY_RPC_EVENT_PREFIX).Connect((e) => {
         if (isOriginServerInactive()) return;
         const eventServerId = e && typeof e.serverId === "string" ? e.serverId : "";
         const active = currentServerKey();
@@ -1422,7 +1424,10 @@ module.exports = plugin.defineWindow((ctx) => {
             cancelQuotaPollTimer();
             if (quotaPollWake) quotaPollWake = null;
             if (outcome === "rearm") continue;
-            if (!disposed && windowVisible === true && state.connected === true && !helpers.isBlockActive(state.block, System.Now())) await refreshQuota(false);
+            if (!disposed && windowVisible === true && state.connected === true && getQuotaPillMode() !== "off" && !helpers.isBlockActive(state.block, System.Now())) {
+                const session = routedSession(), mode = getQuotaPillMode();
+                if (session && (session.providerId === RPC_ID || mode === "always")) await refreshQuota(false);
+            }
         }
     }));
 
