@@ -348,20 +348,26 @@ export default Plugin.define({
           const nextTok = resolveQuotaBridgeTokenState(nextOv, extTok).effectiveToken;
           const changedKeys = diffEffectiveSettings(effectiveSettings, nextEff, prevTok, nextTok);
           const snapshotChanged = changedKeys.length > 0 || !areStoredOverridesEqual(storedOverrides, nextOv);
-          if (Object.keys(nextOv).length === 0) await ctx.storage.remove(SETTINGS_STORAGE_KEY);
-          else await ctx.storage.set(SETTINGS_STORAGE_KEY, nextOv as any);
+          const authMethodChanged = changedKeys.includes("authMethod");
+          if (snapshotChanged) {
+            if (Object.keys(nextOv).length === 0) await ctx.storage.remove(SETTINGS_STORAGE_KEY);
+            else {
+              // SAFETY: StoredSettingsOverrides is a JSON-serializable override record accepted by ctx.storage.set.
+              await ctx.storage.set(SETTINGS_STORAGE_KEY, nextOv as any);
+            }
+          }
           if (stopped) return settingsDisposingError(rpcCtx);
           storedOverrides = nextOv; effectiveSettings = nextEff;
           if (snapshotChanged) settingsUpdatedAt = Date.now();
           const requiresRefresh = changedKeys.some((k) => REFRESH_REQUIRED_SETTING_KEYS.has(k));
           if (requiresRefresh) await bridge.updateRuntimeConfig(bridgeConfig());
-          bridge.invalidateAuthCache();
-          if (!stopped && changedKeys.includes("authMethod")) await reconcileProviderAuthActivation({ refreshCredentials: true });
+          if (authMethodChanged) bridge.invalidateAuthCache();
+          if (!stopped && authMethodChanged) await reconcileProviderAuthActivation({ refreshCredentials: true });
           if (changedKeys.some((k) => k === "quotaBridge.enabled" || k === "quotaBridge.token" || k === "quotaBridge.port")) {
             if (quotaBridgeStartupPromise) await quotaBridgeStartupPromise.catch(() => {});
             await reconcileQuotaBridge();
           }
-          const snapshot = await buildCurrentSettingsSnapshot();
+          const snapshot = await buildCurrentSettingsSnapshot(undefined, authMethodChanged ? { skipDuplicateRefresh: true } : undefined);
           if (stopped) return settingsDisposingError(rpcCtx);
           if (snapshotChanged) await rpcRegistration?.events.emit("settings_changed", { ...snapshot, requiresRefresh, changedKeys }).catch(() => {});
           return { ...snapshot, requiresRefresh, changedKeys };
@@ -723,7 +729,7 @@ export default Plugin.define({
                       await bridge.handleShutdownInterrupt(sid).catch(() => {});
                     } else {
                       if (bridge.hasSession(sid)) await bridge.handleInterrupt(sid, "Interrupted by user");
-                      await bridge.clearPersistedInterruptedTurn(sid).catch(() => {});
+                      else await bridge.clearPersistedInterruptedTurn(sid).catch(() => {});
                     }
                   } else {
                     if (t === "session.deleted") { forkSessionIdCache.delete(sid); await bridge.deleteSession(sid); }

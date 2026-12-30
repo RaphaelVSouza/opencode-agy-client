@@ -469,7 +469,7 @@ export const abortError = (signal: AbortSignal): Error =>
     : Object.assign(new Error(typeof signal.reason === "string" && signal.reason ? signal.reason : "Aborted"), { name: "AbortError" });
 export const isAbortError = (err: unknown): boolean => Boolean(err && typeof err === "object" && (err as { readonly name?: unknown }).name === "AbortError");
 
-function collectQuotaSecrets(apiKey: string | undefined, env: Record<string, string | undefined>): readonly string[] {
+export function collectEnvApiKeySecrets(apiKey: string | undefined, env: Record<string, string | undefined>): readonly string[] {
   const secrets = new Set<string>(), isWin = process.platform === "win32";
   if (typeof apiKey === "string" && apiKey.trim()) secrets.add(apiKey.trim());
   for (const [key, value] of Object.entries(env)) {
@@ -599,7 +599,7 @@ export async function fetchAgyQuotaStructured(options?: {
   const startInFlightFetch = (): AgyQuotaInFlightEntry => {
     const generation = agyQuotaCacheGeneration;
     const env = buildAgySpawnEnv(process.env, process.platform, authMethod, options?.apiKey);
-    const quotaSecrets = collectQuotaSecrets(options?.apiKey, env);
+    const quotaSecrets = collectEnvApiKeySecrets(options?.apiKey, env);
     const controller = new AbortController();
     const runUsage = options?.usageRunner ?? ((args: readonly string[]) => runAgyUsage(binary, args, options?.cwd, env, timeoutMs, quotaSecrets, controller.signal));
     const runScrubbedUsage = async (args: readonly string[]) => {

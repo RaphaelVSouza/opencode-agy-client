@@ -94,7 +94,7 @@ function classifySpecificUpstreamError(msg: string, retryAfter?: number): ErrorM
     const notFound = /\b404\b|model[_\s-]?not[_\s-]?found|unknown\s+model\s+key/i.test(msg);
     return classifyStructuredStatus(notFound ? 404 : 400, msg);
   }
-  const status5xx = /\b(50[0-9])\b/.exec(msg);
+  const status5xx = /\b(5\d\d)\b/.exec(msg);
   return status5xx ? classifyStructuredStatus(Number(status5xx[1]), msg) : undefined;
 }
 

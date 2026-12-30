@@ -8,6 +8,7 @@ import {
   AgyNotFoundError,
   MIN_AGY_ACP_VERSION,
   buildAgySpawnEnv,
+  collectEnvApiKeySecrets,
   hasEnvGeminiApiKey,
   isVersionAtLeast,
   parseSemver,
@@ -210,19 +211,6 @@ function collectMcpEnvSecrets(servers?: readonly AcpMcpServer[]): readonly strin
   return [...values];
 }
 
-const collectProcessEnvSecrets = (apiKey: string | undefined, spawnEnv: NodeJS.ProcessEnv): readonly string[] => {
-  const secrets = new Set<string>();
-  if (typeof apiKey === "string" && apiKey.trim()) secrets.add(apiKey.trim());
-  const isWin = process.platform === "win32";
-  for (const [key, value] of Object.entries(spawnEnv)) {
-    const normalized = isWin ? key.toUpperCase() : key;
-    if (normalized !== "GEMINI_API_KEY" && normalized !== "GOOGLE_API_KEY") continue;
-    const trimmed = typeof value === "string" ? value.trim() : "";
-    if (trimmed) secrets.add(trimmed);
-  }
-  return [...secrets];
-};
-
 /** Manages a single unmodified `agy acp --stdio` child process over NDJSON JSON-RPC. */
 export class AcpProcess {
   private proc: ChildProcessWithoutNullStreams;
@@ -252,7 +240,7 @@ export class AcpProcess {
     const resolveEnv = envOverrides && (envOverrides.AGY_BIN !== undefined || envOverrides.PATH !== undefined || envOverrides.Path !== undefined) ? envOverrides : process.env;
     this.binary = options.command ?? options.binaryPath ?? resolveAgyBinary(resolveEnv);
     const spawnEnv = buildAgySpawnEnv(process.env, process.platform, options.authMethod, options.apiKey, envOverrides);
-    this.processEnvSecrets = collectProcessEnvSecrets(options.apiKey, spawnEnv);
+    this.processEnvSecrets = collectEnvApiKeySecrets(options.apiKey, spawnEnv);
     this.stderrSecrets = [...new Set([...this.processEnvSecrets, ...collectMcpEnvSecrets(options.mcpServers)])];
     this.stdoutParser = createNdjsonLineParser((line) => this.handleLine(line), {
       maxBytes: MAX_STDOUT_BUFFER_BYTES,

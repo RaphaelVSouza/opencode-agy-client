@@ -12241,4 +12241,111 @@ describe("session bridge regression fixes (#3 #7 #17 #18 #19)", () => {
     expect(long).toContain("[REDACTED]");
     expect(long).not.toContain(secret);
   });
+
+  test("core: classifyUpstreamError maps HTTP 520 and 524 to server_error", () => {
+    for (const status of [520, 524]) {
+      const err = toUpstreamApiCallError(new Error(`upstream gateway failed with HTTP ${status}`));
+      expect(err.statusCode).toBe(status);
+      expect(err.isRetryable).toBe(false);
+      expect(JSON.stringify(err.responseBody)).toContain("server_error");
+    }
+  });
+
+  test("core: handleProcExit flushes buffered drained subagent batches and rejects owned pending permissions", async () => {
+    const syntheticCalls: any[] = [];
+    const replies: any[] = [];
+    let capturedId = "";
+    const contextOverrides = {
+      permission: {
+        assert: async (req: any) => {
+          capturedId = String(req?.metadata?.acpPermissionId ?? "");
+          await new Promise<void>(() => {});
+        },
+        list: async () => [
+          { id: "req-owned", metadata: { acpPermissionId: capturedId } },
+          { id: "req-other", metadata: { acpPermissionId: "other-permission" } },
+        ],
+        reply: async (input: any) => { replies.push(input); },
+      },
+      session: {
+        get: async () => ({}),
+        synthetic: async (input: any) => { syntheticCalls.push(input); },
+      },
+    };
+    await withTempRegressionBridge("agy-core-procexit-", contextOverrides, { ...MOCK_OPTIONS, batchFlushGraceMs: 0 }, async (bridge, root) => {
+      const b = bridge as unknown as Loose;
+      const s = b.getOrCreateSession("ses_core_procexit");
+      s.cwd = root;
+      s.agent = "build";
+      const pendingPerm = b.handlePermissionRequest(s, {
+        sessionId: "acp_procexit",
+        options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+        toolCall: { toolCallId: "call-procexit", kind: "edit", name: "edit", title: "Edit file", rawInput: {} },
+      });
+      expect(b.pendingPermissions.size).toBe(1);
+      expect(capturedId).not.toBe("");
+      s.bufferedBackgroundResults = ["background result"];
+      const proc = makeFakeAcpProc();
+      s.proc = proc;
+      b.activeProcs.add(proc);
+      b.handleProcExit(s, proc, 1, null, "", false);
+      expect(await pendingPerm).toEqual({ outcome: "cancelled" });
+      expect(syntheticCalls.some((call) => call?.sessionID === "ses_core_procexit" && call?.text === "[opencode-agy-client:batch-flush]")).toBe(true);
+      for (let i = 0; i < 20 && replies.length === 0; i += 1) await new Promise((resolve) => setTimeout(resolve, 1));
+      expect(replies).toEqual([{ sessionID: "ses_core_procexit", requestID: "req-owned", decision: "reject", message: "Antigravity process exited" }]);
+    });
+  });
+
+  test("core: handleSessionForked cleans pendingForks after rejection without unhandled rejection", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      const message = reason instanceof Error ? reason.message : String(reason ?? "");
+      if (message.includes("store read failed")) unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      await withTempRegressionBridge("agy-core-fork-reject-", {}, { ...MOCK_OPTIONS }, async (bridge, root) => {
+        const b = bridge as unknown as Loose;
+        const proc = makeFakeAcpProc({ supportsForkSession: () => true });
+        b.sessions.set("ses_parent_reject", {
+          sessionID: "ses_parent_reject", cwd: root, agent: "build", lastActivityAt: Date.now(), lastError: null,
+          acpSessionId: "acp_parent_reject", proc, injectedAgentInstructions: "build",
+        });
+        const originalStoreGet = b.storeGet;
+        b.storeGet = async () => { throw new Error("store read failed"); };
+        try {
+          await expect(bridge.handleSessionForked("ses_child_reject", {
+            parentID: "ses_parent_reject", boundary: { type: "through", messageID: "msg_1" }, cwd: root,
+          })).rejects.toThrow("store read failed");
+        } finally {
+          b.storeGet = originalStoreGet;
+        }
+        expect(b.pendingForks.has("ses_child_reject")).toBe(false);
+        expect(b.pendingForks.size).toBe(0);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        expect(unhandled).toEqual([]);
+      });
+    } finally {
+      process.removeListener("unhandledRejection", onUnhandled);
+    }
+  });
+
+  test("core: resolveBinaryDiagnosticAsync returns cached diagnostic within TTL when resolver is not injected", async () => {
+    const diagnostic = { path: "/cached/bin/agy", error: null as string | null };
+    const diagSpy = spyOn(binaryModule, "resolveAgyBinaryDiagnosticAsync").mockResolvedValue(diagnostic);
+    try {
+      await withTempRegressionBridge("agy-core-binary-diag-cache-", {}, { ...MOCK_OPTIONS, resolveBinaryDiagnostic: undefined }, async (bridge) => {
+        const b = bridge as unknown as Loose;
+        const callsBefore = diagSpy.mock.calls.length;
+        expect(callsBefore).toBe(1);
+        const first = await b.resolveBinaryDiagnosticAsync();
+        const second = await b.resolveBinaryDiagnosticAsync();
+        expect(first).toEqual({ path: "/cached/bin/agy", error: null });
+        expect(second).toBe(first);
+        expect(diagSpy.mock.calls.length).toBe(callsBefore);
+      });
+    } finally {
+      diagSpy.mockRestore();
+    }
+  });
 });

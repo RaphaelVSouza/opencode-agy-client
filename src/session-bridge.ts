@@ -52,7 +52,7 @@ export type BridgeContext = Pick<Plugin.Context, "location" | "session" | "permi
 };
 interface ResolvedBridgeAuth {
   readonly method?: string; readonly source: "connection" | "option" | "environment" | "cached-login";
-  readonly apiKey?: string; readonly identity: string; readonly connection?: any; readonly connectionLabel?: string; readonly warning?: string;
+  readonly apiKey?: string; readonly apiKeyFingerprint?: string; readonly identity: string; readonly connection?: any; readonly connectionLabel?: string; readonly warning?: string;
 }
 interface AgyProbeResult { readonly agentVersion?: string; readonly models?: unknown; readonly configOptions?: unknown; readonly tier?: string; }
 interface AgyProbeInput { readonly cwd: string; readonly auth: ResolvedBridgeAuth; readonly binaryPath: string; readonly signal: AbortSignal; }
@@ -279,6 +279,7 @@ const COOLDOWN_BUCKETS: readonly CooldownBucket[] = ["global", "claude-gpt", "ge
 const ANTIGRAVITY_DOCS_URL = "https://antigravity.google/docs/faq", ANTIGRAVITY_TERMS_URL = "https://antigravity.google/terms", GEMINI_API_KEY_URL = "https://aistudio.google.com/apikey";
 const ACP_META = { [ACP_PROVIDER_ID]: { acp: true } } as const;
 const LOCAL_META = { providerMetadata: { [ACP_PROVIDER_ID]: { localStatus: true } } } as const;
+const fingerprintApiKey = (key: string): string => createHash("sha256").update(key).digest("hex").slice(0, 16);
 
 const wrapOpenCodeInstructions = (body: string) =>
   `[OpenCode session instructions]\nFollow these additional workspace and session instructions from OpenCode:\n${body}\n[End OpenCode session instructions]`;
@@ -1825,6 +1826,8 @@ export class AgySessionBridge {
   private readonly deletedSessionIds = new Set<string>();
   private readonly explicitlyCancelledIds = new Set<string>();
   private readonly shutdownInterruptedIds = new Set<string>();
+  private readonly pendingShutdownInterruptIds = new Set<string>();
+  private shutdownInterruptFlushPromise?: Promise<void>;
   private readonly btwChains = new Map<string, Promise<void>>();
   private readonly btwQueuedCounts = new Map<string, number>();
   private disposedForShutdown = false;
@@ -2075,8 +2078,8 @@ export class AgySessionBridge {
         try { const res: any = await this.ctx.integration?.connection?.resolve?.(conn); cred = res?.credential ?? res; } catch {}
         const label = typeof conn?.label === "string" && conn.label.trim() ? conn.label.trim() : undefined;
         if (cred?.type === "key" && typeof cred.key === "string" && cred.key.trim()) {
-          const key = cred.key.trim(), fp = createHash("sha256").update(key).digest("hex").slice(0, 16), identity = `conn:${String(conn.id ?? conn.name ?? "key")}#key:${fp}`;
-          return finish(identity, conn, { method: "gemini-api-key", source: "connection", apiKey: key, identity, connection: conn, ...(label ? { connectionLabel: label } : {}) }, fp);
+          const key = cred.key.trim(), fp = fingerprintApiKey(key), identity = `conn:${String(conn.id ?? conn.name ?? "key")}#key:${fp}`;
+          return finish(identity, conn, { method: "gemini-api-key", source: "connection", apiKey: key, apiKeyFingerprint: fp, identity, connection: conn, ...(label ? { connectionLabel: label } : {}) }, fp);
         }
         const connMethod = cred?.type === "external" && typeof cred.methodID === "string" ? normalizeAcpAuthMethod(cred.methodID) : "";
         if (isKnownAcpAuthMethod(connMethod)) {
@@ -2171,6 +2174,7 @@ export class AgySessionBridge {
   private resolveBinaryDiagnosticAsync(): Promise<AgyBinaryDiagnostic> {
     if (this.binaryDiagnosticPromise) return this.binaryDiagnosticPromise;
     const injected = this.bridgeOptions.resolveBinaryDiagnostic;
+    if (!injected && this.cachedBinaryDiagnostic && Date.now() - this.cachedBinaryDiagnostic.at < BINARY_DIAGNOSTIC_CACHE_TTL_MS) return Promise.resolve(this.cachedBinaryDiagnostic.diagnostic);
     const run = (async (): Promise<AgyBinaryDiagnostic> => {
       const diagnostic = injected ? await injected() : await resolveAgyBinaryDiagnosticAsync();
       this.cachedBinaryDiagnostic = { diagnostic, at: Date.now() };
@@ -2205,10 +2209,12 @@ export class AgySessionBridge {
     const auth = await this.resolveAuth({ bypassCache: true });
     const isCurrentAuth = () => this.lastAuthIdentity === auth.identity;
     if (!isCurrentAuth()) return false;
-    const warmBinaryPath = (await this.resolveBinaryDiagnosticAsync()).path ?? undefined;
-    if (!isCurrentAuth()) return false;
-    if (this.warmProc && this.warmProc.authKey !== this.warmProcAuthKey(auth, warmBinaryPath)) void this.disposeWarmProc();
-    if (this.btwWarmProc && this.btwWarmProc.authKey !== this.warmProcAuthKey(auth, warmBinaryPath)) void this.disposeBtwWarmProc();
+    if (this.warmProc || this.btwWarmProc) {
+      const warmBinaryPath = (await this.resolveBinaryDiagnosticAsync()).path ?? undefined;
+      if (!isCurrentAuth()) return false;
+      if (this.warmProc && this.warmProc.authKey !== this.warmProcAuthKey(auth, warmBinaryPath)) void this.disposeWarmProc();
+      if (this.btwWarmProc && this.btwWarmProc.authKey !== this.warmProcAuthKey(auth, warmBinaryPath)) void this.disposeBtwWarmProc();
+    }
     await this.refreshDuplicateConnectionWarning().catch(() => {});
     if (!isCurrentAuth()) return false;
     if (!this.tosDisabledState || this.tosDisabledState.identity !== auth.identity) this.tosDisabledState = undefined;
@@ -2400,7 +2406,7 @@ export class AgySessionBridge {
   }
 
   private warmProcAuthKey(auth: ResolvedBridgeAuth, binaryPath?: string): string {
-    const fp = auth.apiKey ? createHash("sha256").update(auth.apiKey).digest("hex").slice(0, 16) : "";
+    const fp = auth.apiKeyFingerprint ?? (auth.apiKey ? fingerprintApiKey(auth.apiKey) : "");
     return [auth.identity, auth.method ?? "", fp, binaryPath ?? ""].join("\0");
   }
   private activeAuthSecrets(extra?: string | readonly string[]): readonly string[] | undefined {
@@ -3992,10 +3998,11 @@ export class AgySessionBridge {
     if (disposedByBridge || this.disposed || this.intentionallyDisposed.has(proc) || (s.proc && s.proc !== proc)) return;
     s.lastError = scrubSecrets(`agy acp exited (code=${code}, signal=${signal})${tail ? `: ${tail.split("\n").at(-1)}` : ""}`, this.activeAuthSecrets());
     this.resetSessionProcFields(s, proc); void this.revokeSessionCapabilities(s.sessionID, { preserveSubagentRuns: true });
-    const ownedPermissionIds = [...this.pendingPermissions.values()].filter((e) => e.sessionID === s.sessionID).map((e) => e.acpPermissionId);
-    this.cancelPendingPermissions(s.sessionID); void this.cancelPendingForms(s.sessionID);
+    const ownedPermissionIds = this.cancelPendingPermissions(s.sessionID);
+    void this.cancelPendingForms(s.sessionID);
     if (ownedPermissionIds.length > 0) void this.rejectPendingPermissions(s.sessionID, "Antigravity process exited", ownedPermissionIds);
     if (s.activeTurn) { this.finishControllerWithError(s, s.activeTurn, new Error(s.lastError)); s.activeTurn = undefined; }
+    this.retryDrainedBatchFlush(s);
   }
 
   private async rejectPendingPermissions(sessionID: string, reason: string, acpPermissionIds?: readonly string[]): Promise<void> {
@@ -4102,10 +4109,26 @@ export class AgySessionBridge {
     try { controller.error(err); } catch {}
   }
 
+  private flushPendingShutdownInterrupts(): Promise<void> {
+    if (this.shutdownInterruptFlushPromise) return this.shutdownInterruptFlushPromise;
+    const run = (async () => {
+      await Promise.resolve();
+      while (this.pendingShutdownInterruptIds.size > 0) {
+        const ids = [...this.pendingShutdownInterruptIds];
+        this.pendingShutdownInterruptIds.clear();
+        await this.persistInterruptedTurns({ reason: "shutdown", extraSessionIds: ids });
+      }
+    })();
+    const tracked = run.finally(() => { if (this.shutdownInterruptFlushPromise === tracked) this.shutdownInterruptFlushPromise = undefined; });
+    this.shutdownInterruptFlushPromise = tracked;
+    return tracked;
+  }
+
   async handleShutdownInterrupt(sessionID: string): Promise<void> {
     if (!sessionID || !this.hasSession(sessionID)) return;
     this.shutdownInterruptedIds.add(sessionID);
-    await this.persistInterruptedTurns({ reason: "shutdown", extraSessionIds: [sessionID] });
+    this.pendingShutdownInterruptIds.add(sessionID);
+    while (this.pendingShutdownInterruptIds.has(sessionID)) await this.flushPendingShutdownInterrupts();
   }
 
   async handleInterrupt(sessionID: string, reason = "Cancelled", options?: { readonly onlyTurn?: ActiveTurn }): Promise<void> {
@@ -4622,7 +4645,8 @@ export class AgySessionBridge {
       }
     })();
     this.pendingForks.set(sessionID, task);
-    void task.finally(() => { if (this.pendingForks.get(sessionID) === task) this.pendingForks.delete(sessionID); });
+    const cleanup = () => { if (this.pendingForks.get(sessionID) === task) this.pendingForks.delete(sessionID); };
+    void task.then(cleanup, cleanup);
     await task;
   }
 
