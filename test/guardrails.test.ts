@@ -8298,13 +8298,20 @@ propTest(
     ({ platform, configuredMethod, envMethod, envMethodKey, apiKey }) => {
       const source: Record<string, string | undefined> = {
         PATH: "C:\\bin",
-        SAFE: "keep",
+        UNRELATED_PROVIDER_KEY: "unrelated",
+        NODE_OPTIONS: "--import example",
+        LOCALAPPDATA: "C:\\Users\\test\\AppData\\Local",
+        XDG_RUNTIME_DIR: "/run/user/1000",
+        SSH_AUTH_SOCK: "/run/user/1000/ssh-agent",
         GEMINI_API_KEY: "src-gemini",
         GOOGLE_API_KEY: "src-google",
         GOOGLE_APPLICATION_CREDENTIALS: "src-creds",
         OPENCODE_AGY_QUOTA_BRIDGE_TOKEN: "src-quota-token",
       };
       if (platform === "win32") {
+        delete source.GEMINI_API_KEY;
+        delete source.GOOGLE_API_KEY;
+        delete source.GOOGLE_APPLICATION_CREDENTIALS;
         source.gemini_api_key = "lower-gemini";
         source.google_api_key = "lower-google";
         source.google_application_credentials = "lower-creds";
@@ -8334,12 +8341,16 @@ propTest(
           if ((platform === "win32" ? key.toUpperCase() : key) === name) delete expected[key];
         }
       };
+      remove("UNRELATED_PROVIDER_KEY");
+      remove("NODE_OPTIONS");
+      remove("SSH_AUTH_SOCK");
+      if (platform !== "win32" && envMethodKey === "lower") remove(envKey);
       remove("OPENCODE_AGY_QUOTA_BRIDGE_TOKEN");
       if (method !== "gemini-api-key") {
         remove("GEMINI_API_KEY");
         remove("GOOGLE_API_KEY");
-        if (method !== "agent-platform") remove("GOOGLE_APPLICATION_CREDENTIALS");
       }
+      if (method !== "agent-platform") remove("GOOGLE_APPLICATION_CREDENTIALS");
       if (method === "gemini-api-key" && typeof apiKey === "string" && apiKey.trim()) {
         remove("GEMINI_API_KEY");
         expected.GEMINI_API_KEY = apiKey.trim();
@@ -8354,7 +8365,6 @@ propTest(
         ),
       ).toBe(false);
       expect(actual.PATH).toBe("C:\\bin");
-      expect(actual.SAFE).toBe("keep");
       if (method === "gemini-api-key" && typeof apiKey === "string" && apiKey.trim()) {
         expect(actual.GEMINI_API_KEY).toBe(apiKey.trim());
         if (platform === "win32") {

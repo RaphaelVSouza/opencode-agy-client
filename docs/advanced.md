@@ -69,12 +69,11 @@ To try a working tree in Rune directly, pass `--plugin-dir <path>/src/rune`.
 
 When no OpenCode connection is configured, the saved **Fallback sign-in method** setting and `ANTIGRAVITY_ACP_AUTH_METHOD` remain supported as fallback overrides (`oauth-personal`, `gemini-api-key`, `agent-platform`; legacy `oauth-business` values normalize to `oauth-personal`). With no connection and no override, the plugin reuses the cached login from interactive `agy` sign-in. Pre-0.3.0 installations with cached plugin state or an explicit external `authMethod` migrate automatically to an OpenCode external connection on first startup, and disconnecting in OpenCode stays disconnected.
 
-Environment variables passed to the spawned `agy` child process depend on the active auth method:
+The spawned `agy` child inherits an allowlist of runtime variables, including home, config, desktop, proxy, certificate, and common toolchain settings. It does not inherit unrelated provider credentials or `SSH_AUTH_SOCK`. If a forwarded stdio MCP server needs custom environment variables, supply them in that server's configuration.
 
 - `GEMINI_API_KEY` from the environment is passed only when `gemini-api-key` is selected and no key was supplied through `/connect`.
-- For `gemini-api-key`, the child keeps `GEMINI_API_KEY`, `GOOGLE_API_KEY`, and `GOOGLE_APPLICATION_CREDENTIALS`.
-- For `agent-platform`, the child keeps `GOOGLE_APPLICATION_CREDENTIALS`.
-- Credential keys outside the active method are removed from the child environment.
+- For `gemini-api-key`, the child keeps `GEMINI_API_KEY` and `GOOGLE_API_KEY`.
+- For `agent-platform`, the child keeps `GOOGLE_APPLICATION_CREDENTIALS` and supported Google Cloud project and config variables.
 - The quota bridge token is always removed from the child environment.
 
 Additional auth and catalog behavior:

@@ -4623,7 +4623,7 @@ process.stdin.on("data", (chunk) => {
       {
         name: "win32 override strips lowercase key",
         source: { ANTIGRAVITY_ACP_AUTH_METHOD: "gemini-api-key", gemini_api_key: "source-key" },
-        overrides: { ANTIGRAVITY_ACP_AUTH_METHOD: "oauth-personal" },
+        overrides: { antigravity_acp_auth_method: "oauth-personal" },
         platform: "win32" as const,
         expectedKey: undefined,
       },

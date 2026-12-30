@@ -292,20 +292,42 @@ export const resolveExplicitAcpAuthMethod = (env: NodeJS.ProcessEnv = process.en
 export const hasEnvGeminiApiKey = (env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): boolean =>
   Boolean(findEnvValue(env, "GEMINI_API_KEY", platform === "win32")?.trim());
 
-/** Builds child env for spawning `agy`, scrubbing colliding API-key vars unless `gemini-api-key` auth is selected. */
+const AGY_INHERITED_ENV = new Set([
+  "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE", "TZ",
+  "TMPDIR", "TEMP", "TMP", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME",
+  "APPDATA", "LOCALAPPDATA", "USERPROFILE", "USERNAME", "HOMEDRIVE", "HOMEPATH", "PROGRAMDATA",
+  "PROGRAMFILES", "PROGRAMFILES(X86)", "SYSTEMDRIVE", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT",
+  "PROGRAMW6432", "COMMONPROGRAMFILES", "COMMONPROGRAMFILES(X86)", "COMMONPROGRAMW6432", "PSMODULEPATH",
+  "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "BROWSER",
+  "JAVA_HOME", "GOPATH", "GOROOT", "GOBIN", "VIRTUAL_ENV", "CONDA_PREFIX", "CARGO_HOME", "RUSTUP_HOME",
+  "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+  "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS", "ANTIGRAVITY_ACP_AUTH_METHOD",
+]);
+const AGY_AGENT_PLATFORM_ENV = new Set([
+  "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT", "GCLOUD_PROJECT", "GOOGLE_CLOUD_QUOTA_PROJECT",
+  "GOOGLE_CLOUD_LOCATION", "CLOUDSDK_CONFIG",
+]);
+
+/** Inherit runtime settings and only the credential variables for the selected auth method. */
 export function buildAgySpawnEnv(source: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform, configuredMethod?: string, apiKey?: string, overrides?: NodeJS.ProcessEnv): Record<string, string | undefined> {
-  const isWin = platform === "win32", env: Record<string, string | undefined> = overrides ? { ...source, ...overrides } : { ...source };
-  const method = resolveExplicitAcpAuthMethod(env, configuredMethod, platform), doomed = new Set(["OPENCODE_AGY_QUOTA_BRIDGE_TOKEN"]);
-  if (method !== "gemini-api-key") {
-    doomed.add("GEMINI_API_KEY"); doomed.add("GOOGLE_API_KEY");
-    if (method !== "agent-platform") doomed.add("GOOGLE_APPLICATION_CREDENTIALS");
-  }
+  const isWin = platform === "win32";
   const norm = (k: string) => (isWin ? k.toUpperCase() : k);
-  for (const key of Object.keys(env)) if (doomed.has(norm(key))) delete env[key];
-  if (method === "gemini-api-key" && typeof apiKey === "string" && apiKey.trim()) {
-    for (const key of Object.keys(env)) if (norm(key) === "GEMINI_API_KEY") delete env[key];
-    env.GEMINI_API_KEY = apiKey.trim();
+  const merged = new Map<string, [string, string | undefined]>();
+  for (const [key, value] of Object.entries(source)) merged.set(norm(key), [key, value]);
+  for (const [key, value] of Object.entries(overrides ?? {})) merged.set(norm(key), [key, value]);
+  const method = resolveExplicitAcpAuthMethod(Object.fromEntries(merged.values()), configuredMethod, platform);
+  const env: NodeJS.ProcessEnv = {};
+  for (const [normalized, [key, value]] of merged) {
+    if (value === undefined || normalized === "OPENCODE_AGY_QUOTA_BRIDGE_TOKEN") continue;
+    if (normalized === "GEMINI_API_KEY" || normalized === "GOOGLE_API_KEY") {
+      if (method === "gemini-api-key" && !(normalized === "GEMINI_API_KEY" && apiKey?.trim())) env[key] = value;
+    } else if (AGY_AGENT_PLATFORM_ENV.has(normalized)) {
+      if (method === "agent-platform") env[key] = value;
+    } else if (AGY_INHERITED_ENV.has(normalized) || Object.hasOwn(overrides ?? {}, key)) {
+      env[key] = value;
+    }
   }
+  if (method === "gemini-api-key" && apiKey?.trim()) env.GEMINI_API_KEY = apiKey.trim();
   return env;
 }
 
