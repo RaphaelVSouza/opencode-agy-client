@@ -526,6 +526,13 @@ function nestedShellCommandStrings(words: readonly ShellWord[], execIndex: numbe
 
 const SENSITIVE_GLOB_OPTIONS = { targets: SENSITIVE_GLOB_PROBES, skipDoubleStar: true, checkRelativePath: true };
 const isSensitiveGlobToken = (token: string): boolean => matchesSensitiveGlobToken(token, SENSITIVE_GLOB_OPTIONS);
+const GENERIC_SEARCH_GLOB_SEGMENT_RE = /^(?:\*+|\*+\.\*+)$/;
+const isSensitiveSearchGlobToken = (token: string): boolean => {
+  const normalized = token.replaceAll("\\", "/").split("/")
+    .map((segment) => (GENERIC_SEARCH_GLOB_SEGMENT_RE.test(segment) ? "**" : segment))
+    .join("/");
+  return isSensitiveGlobToken(normalized);
+};
 
 const ALLOWED_STEP_OUTPUT_PLACEHOLDER = "__ALLOWED_STEP_OUTPUT__";
 const RESUME_START_GRACE_MS = 15_000;
@@ -2732,11 +2739,11 @@ export class SubagentBroker {
       const pathTargets = action === "grep" || action === "websearch" || resourceIsTitle
         ? (metaPath ? [metaPath] : [])
         : typeof rawMetaPath === "string" && metaPath !== undefined ? checked : [...new Set([...resources, ...(metaPath ? [metaPath] : [])])];
-      if (action === "grep" && metaIncludes.some((inc) => isSensitiveResource(inc) || isSensitiveGlobToken(inc))) { event.effect = "deny"; event.message = "OpenCode subagent sessions cannot access credential or secret paths."; return; }
+      if (action === "grep" && metaIncludes.some((inc) => isSensitiveResource(inc) || isSensitiveSearchGlobToken(inc))) { event.effect = "deny"; event.message = "OpenCode subagent sessions cannot access credential or secret paths."; return; }
       const resolvedList = await Promise.all(pathTargets.map((r) => typeof r === "string" ? resolveResourcePathAsync(run.parentCwd, r, this.homeDir) : undefined));
       const resolvedTargets = new Map<string, string | undefined>(), stepOutputMemo = new Map<string, Promise<boolean>>(); pathTargets.forEach((r, i) => { if (typeof r === "string") resolvedTargets.set(r, resolvedList[i]); });
       const isStepOutput = (r: string) => stepOutputMemo.get(r) ?? stepOutputMemo.set(r, this.isChildStepOutputPathForRun(run, r)).get(r)!;
-      for (let i = 0; i < pathTargets.length; i++) { const r = pathTargets[i], resolved = resolvedList[i], rawSensitive = isSensitiveResource(r) || (action === "glob" && typeof r === "string" && isSensitiveGlobToken(r));
+      for (let i = 0; i < pathTargets.length; i++) { const r = pathTargets[i], resolved = resolvedList[i], rawSensitive = isSensitiveResource(r) || (action === "glob" && typeof r === "string" && isSensitiveSearchGlobToken(r));
         if ((rawSensitive || Boolean(resolved && isSensitiveExternalPath(resolved))) && !(isReadOnlyAction && typeof r === "string" && await isStepOutput(r))) { event.effect = "deny"; event.message = "OpenCode subagent sessions cannot access credential or secret paths."; return; }
       }
       if (isReadOnlyAction && event.effect !== "deny" && !(resourceIsTitle && action !== "grep" && pathTargets.length === 0)) {
@@ -2771,7 +2778,7 @@ export class SubagentBroker {
       const hit = checkChildShellCommand(cmd, await this.buildShellStepOutputMatcher(run, [cmd]));
       if (hit) throw new Error(hit.kind === "agy" ? "OpenCode subagent sessions cannot invoke agy" : "OpenCode subagent sessions cannot access credential or secret paths");
     }
-    const sensitiveSearch = (lower === "grep" && typeof args.include === "string" && args.include.trim() && (isSensitiveResource(args.include) || isSensitiveGlobToken(args.include))) || (lower === "glob" && typeof args.pattern === "string" && args.pattern.trim() && (isSensitiveResource(args.pattern) || isSensitiveGlobToken(args.pattern)));
+    const sensitiveSearch = (lower === "grep" && typeof args.include === "string" && args.include.trim() && (isSensitiveResource(args.include) || isSensitiveSearchGlobToken(args.include))) || (lower === "glob" && typeof args.pattern === "string" && args.pattern.trim() && (isSensitiveResource(args.pattern) || isSensitiveSearchGlobToken(args.pattern)));
     if (sensitiveSearch) throw new Error("Accessing credential or secret paths is blocked inside OpenCode subagent runs");
     for (const k of ["path", "filePath", "file_path", "targetPath", "directory", "cwd", "url"]) {
       const val = args[k];

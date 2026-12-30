@@ -5050,6 +5050,68 @@ describe("SubagentBroker Round 1 reliability and helper regressions", () => {
     });
   });
 
+  test("read-only child hooks allow generic search globs while blocking sensitive targets and shell wildcards", async () => {
+    await withGatedChildRun({ description: "generic search glob task", prompt: "inspect", agent: "explore" }, async ({ harness, childID, run, release }) => {
+      const beforeTool = harness.hookRefs.beforeTool!;
+      const evaluate = harness.hookRefs.evaluate!;
+      for (const pattern of ["*", "**/*", "src/*", "src/**/*", "*/index.ts", "*.*", "**/*.*", "src\\**\\*"]) {
+        await expect(beforeTool({ sessionID: childID, tool: "glob", args: { pattern } })).resolves.toBeUndefined();
+        const globEvent: any = { sessionID: childID, action: "glob", resources: [pattern], metadata: { path: "src" }, effect: undefined };
+        await evaluate(globEvent);
+        expect(globEvent.effect).toBe("allow");
+      }
+      for (const include of ["*", "**/*", "src/**/*", "*.*"]) {
+        await expect(beforeTool({ sessionID: childID, tool: "grep", args: { pattern: "foo", include } })).resolves.toBeUndefined();
+        const grepEvent: any = { sessionID: childID, action: "grep", resources: ["foo"], metadata: { path: "src", include }, effect: undefined };
+        await evaluate(grepEvent);
+        expect(grepEvent.effect).toBe("allow");
+      }
+      const genericIncludeArrayEvent: any = {
+        sessionID: childID,
+        action: "grep",
+        resources: ["foo"],
+        metadata: { path: "src", include: ["**/*", "*.ts"] },
+        effect: undefined,
+      };
+      await evaluate(genericIncludeArrayEvent);
+      expect(genericIncludeArrayEvent.effect).toBe("allow");
+      for (const pattern of ["**/.env", "*/.env", "*/secret", "*/.e*", "*/*credentials*", ".*", "*.env", ".git*"]) {
+        await expect(beforeTool({ sessionID: childID, tool: "glob", args: { pattern } })).rejects.toThrow(/credential or secret/);
+        await expect(beforeTool({ sessionID: childID, tool: "grep", args: { pattern: "foo", include: pattern } })).rejects.toThrow(
+          /credential or secret/,
+        );
+        const globEvent: any = { sessionID: childID, action: "glob", resources: [pattern], metadata: { path: "src" }, effect: undefined };
+        await evaluate(globEvent);
+        expect(globEvent.effect).toBe("deny");
+        const grepEvent: any = { sessionID: childID, action: "grep", resources: ["foo"], metadata: { path: "src", include: pattern }, effect: undefined };
+        await evaluate(grepEvent);
+        expect(grepEvent.effect).toBe("deny");
+      }
+      const sensitiveIncludeArrayEvent: any = {
+        sessionID: childID,
+        action: "grep",
+        resources: ["foo"],
+        metadata: { path: "src", include: ["**/*", "*/.env"] },
+        effect: undefined,
+      };
+      await evaluate(sensitiveIncludeArrayEvent);
+      expect(sensitiveIncludeArrayEvent.effect).toBe("deny");
+      for (const [sensitivePath, pattern] of [[".git", "**/*"], ["~/.ssh", "*"]]) {
+        await expect(beforeTool({ sessionID: childID, tool: "glob", args: { path: sensitivePath, pattern } })).rejects.toThrow(
+          /credential or secret/,
+        );
+        const globEvent: any = { sessionID: childID, action: "glob", resources: [pattern], metadata: { path: sensitivePath }, effect: undefined };
+        await evaluate(globEvent);
+        expect(globEvent.effect).toBe("deny");
+      }
+      for (const command of ["cat *", "cat **/*", "ls .*", "ls .e*"]) {
+        expect(hasSensitiveShellToken(command)).toBe(true);
+      }
+      release();
+      expect((await run).ok).toBe(true);
+    });
+  });
+
   test("read-only children deny native edit aliases across agy-client and non-agy models", async () => {
     const aliases = ["write_file", "edit_file", "write_to_file", "replace_file_content", "multi_replace_file_content"];
     const configs: Array<{ readonly harnessOptions?: HarnessOptions; readonly action: (alias: string) => string }> = [
