@@ -75,7 +75,7 @@ const QUOTA_ALLOWANCE_RETRY_SECONDS = 300;
 const isAllowanceRetry = (retryAfter?: number): boolean => typeof retryAfter === "number" && Number.isFinite(retryAfter) && retryAfter >= QUOTA_ALLOWANCE_RETRY_SECONDS;
 
 function quota429Match(msg: string, retryAfter?: number): ErrorMatch {
-  const isRateLimit = !/NON_RETRYABLE_QUOTA_EXCEEDED/i.test(msg) && !isAllowanceRetry(retryAfter) && classifyQuotaError(msg).kind === "burst";
+  const isRateLimit = !/NON_RETRYABLE_QUOTA_EXCEEDED/i.test(msg) && !isAllowanceRetry(retryAfter) && classifyQuotaError(msg, undefined, retryAfter ?? null).kind === "burst";
   return { statusCode: 429, errorCode: isRateLimit ? "rate_limit_exceeded" : "insufficient_quota", ...(retryAfter !== undefined ? { retryAfter } : {}) };
 }
 

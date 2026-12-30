@@ -269,7 +269,7 @@ export function applyPatchToOverrides(
   getExternalEnvQuotaPort?: () => number | undefined,
 ): OverridesMutationResult {
   if (!isPlainRecord(patch)) return err("invalid_input", "Settings update request must be an object.");
-  const next: Record<string, any> = pruneEmptyOverrides(current);
+  const next: Record<string, any> = isPlainRecord(current) ? Object.fromEntries(Object.entries(current).map(([k, v]) => [k, cloneSection(v)])) : {};
   for (const section of VALID_SECTIONS) {
     const sectionPatch = (patch as Record<string, unknown>)[section];
     if (sectionPatch === undefined) continue;
@@ -351,6 +351,7 @@ export function buildAvailableMcpServers(
     const rootNs = getSafeRootMcpNamespace(rawNs);
     if (rootNs && !INTERNAL_MCP_SERVER_NAMES.has(rootNs.toLowerCase())) liveNamespaceSet.add(rootNs);
   }
+  const cfgEntries = [...configByName.entries()], cfgNames = cfgEntries.map(([n]) => n), cmNames = new Set(resolveCodeModeMcpTargets(cfgEntries, { enabled: true, mcpAllow: cfgNames, mcpDeny: [] }).map((t) => t.name)), fwdNames = new Set(buildForwardedMcpServers(cfgEntries, { enabled: true, allow: cfgNames, deny: [] }).names);
   return [...new Set([...configByName.keys(), ...statusByName.keys(), ...liveNamespaceSet])]
     .sort((a, b) => a.localeCompare(b)).map((name) => {
       const cfg = configByName.get(name);
@@ -362,10 +363,8 @@ export function buildAvailableMcpServers(
         status: statusByName.get(name) ?? (cfg ? normalizeMcpServerStatus(undefined, disabled) : inLiveNamespaces ? "connected" : "unknown"),
         ...(disabled !== undefined ? { disabled } : {}),
         ...(typeof cfg?.codemode === "boolean" ? { codemode: cfg.codemode } : {}),
-        codeModeEligible: cfg
-          ? resolveCodeModeMcpTargets([[name, cfg]], { enabled: true, mcpAllow: [name], mcpDeny: [] }).length > 0
-          : inLiveNamespaces || statusByName.get(name) === "connected",
-        forwardEligible: cfg ? buildForwardedMcpServers([[name, cfg]], { enabled: true, allow: [name], deny: [] }).names.length > 0 : false,
+        codeModeEligible: cfg ? cmNames.has(name) : inLiveNamespaces || statusByName.get(name) === "connected",
+        forwardEligible: cfg ? fwdNames.has(name) : false,
       };
     });
 }

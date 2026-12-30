@@ -72,11 +72,6 @@ const extractProviderID = (model: unknown): string | undefined => {
 const isLocalCommandReportMessage = (msg: any) => msg?.role === "user" && Boolean(msg?.metadata?.[ACP_PROVIDER_ID]?.localStatus);
 const isNativeCompactedCheckpointMessage = (msg: any): boolean =>
   msg?.role === "user" && msg?.metadata?.[ACP_PROVIDER_ID]?.nativeCompacted === true && !msg?.metadata?.[ACP_PROVIDER_ID]?.compactionSkipped;
-const stripLocalReports = (input: any): boolean => {
-  if (!Array.isArray(input?.messages) || !input.messages.some(isLocalCommandReportMessage)) return false;
-  input.messages = input.messages.filter((m: any) => !isLocalCommandReportMessage(m));
-  return true;
-};
 const prepareInboundMessages = (input: any, extractSummary: boolean): string | undefined => {
   const messages = input?.messages;
   if (!Array.isArray(messages)) return undefined;
@@ -91,6 +86,12 @@ const prepareInboundMessages = (input: any, extractSummary: boolean): string | u
   }
   if (hasLocalReports) input.messages = messages.filter((m: any) => !isLocalCommandReportMessage(m));
   return summary;
+};
+const stripLocalReports = (input: any): boolean => {
+  const messages = input?.messages;
+  if (!Array.isArray(messages)) return false;
+  prepareInboundMessages(input, false);
+  return input.messages !== messages;
 };
 const extractCommandArgs = (input: any): string =>
   typeof input?.prompt?.text === "string" ? input.prompt.text : typeof input?.text === "string" ? input.text : typeof input?.arguments === "string" ? input.arguments : "";
@@ -662,7 +663,7 @@ export default Plugin.define({
         try {
           const events = ctx.event.subscribe({
             types: [
-              "agent.updated", "model.updated", "provider.updated", "config.updated", "websearch.updated",
+              "agent.updated", "model.updated", "provider.updated", "config.updated", "skill.updated", "websearch.updated",
               "credential.switched", "credential.updated", "session.execution.interrupted", "session.execution.failed",
               "session.deleted", "session.archived", "session.model.selected", "session.agent.selected", "session.renamed",
               "session.inbox.enqueued", "session.inbox.delivery.changed", "session.inbox.delivered", "session.inbox.cancelled",
@@ -683,6 +684,8 @@ export default Plugin.define({
               }
             } else if (evt.type === "websearch.updated") {
               runCoalescedEvent("websearch", async () => { await bridge.refreshCodeModeWebsearchState().catch(() => {}); });
+            } else if (evt.type === "skill.updated") {
+              void enqueueEvent("subagent", async () => { bridge.invalidateManualSkillsCache(); });
             } else if (evt.type === "experimental.job.updated" || SUBAGENT_REFRESH_EVENT_TYPES.has(evt.type)) {
               void enqueueEvent("subagent", async () => {
                 await subagentBroker?.handleEvent(evt).catch(() => {});

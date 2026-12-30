@@ -128,11 +128,11 @@ export function parseQuotaRetrySeconds(text: string, nowMs = Date.now()): number
 }
 
 /** Classifies a Google/ACP 429 or quota error into `unavailable`, `allowance`, or `burst`. */
-export function classifyQuotaError(text: string, nowMs = Date.now()): QuotaErrorClassification {
-  const normalized = typeof text === "string" ? text : "", retrySeconds = parseQuotaRetrySeconds(normalized, nowMs);
-  const res = (kind: QuotaErrorKind): QuotaErrorClassification => (retrySeconds !== undefined ? { kind, retrySeconds } : { kind });
+export function classifyQuotaError(text: string, nowMs = Date.now(), retrySeconds?: number | null): QuotaErrorClassification {
+  const normalized = typeof text === "string" ? text : "", parsedRetry = retrySeconds === undefined ? parseQuotaRetrySeconds(normalized, nowMs) : retrySeconds ?? undefined;
+  const res = (kind: QuotaErrorKind): QuotaErrorClassification => (parsedRetry !== undefined ? { kind, retrySeconds: parsedRetry } : { kind });
   if (QUOTA_UNAVAILABLE_RE.test(normalized)) return res("unavailable");
-  if (retrySeconds !== undefined && retrySeconds >= 300) return res("allowance");
+  if (parsedRetry !== undefined && parsedRetry >= 300) return res("allowance");
   if (QUOTA_LONG_RE.test(normalized)) return res("allowance");
   if (QUOTA_BURST_RE.test(normalized)) return res("burst");
   return res(QUOTA_GENERIC_RE.test(normalized) ? "allowance" : "burst");
@@ -359,8 +359,11 @@ export const hasNonAcpAssistantHistory = (prompt: readonly any[]) =>
   prompt.some((m) => m?.role === "assistant" && Array.isArray(m.content) && m.content.length > 0 && !isLocalStatusMessage(m) && !hasAcpMarker(m));
 
 export function extractPriorPromptMessages(prompt: readonly any[]) {
-  const nonSystem = prompt.filter((m) => m?.role !== "system");
-  return nonSystem.slice(0, nonSystem.length - extractTrailingUserMessages(nonSystem).length);
+  let end = prompt.length;
+  while (end > 0 && (prompt[end - 1]?.role === "system" || prompt[end - 1]?.role === "user")) end--;
+  const out: any[] = [];
+  for (let i = 0; i < end; i++) if (prompt[i]?.role !== "system") out.push(prompt[i]);
+  return out;
 }
 
 export function sliceDeltaMessages(priorPrompt: readonly any[], count: number) {
@@ -487,9 +490,11 @@ function visibleMessageParts(msg: any): unknown[] {
   return parts;
 }
 
-const isToolMediaMessage = (msg: any) =>
-  msg?.role === "user" && Array.isArray(msg.content) && msg.content.length >= 2 && msg.content[0]?.type === "text" &&
-  typeof msg.content[0]?.text === "string" && msg.content[0].text.trim().startsWith("Attached media from tool result:") && msg.content.slice(1).every((p: any) => p?.type === "file");
+const isToolMediaMessage = (msg: any) => {
+  const c = msg?.content;
+  if (msg?.role !== "user" || !Array.isArray(c) || c.length < 2 || c[0]?.type !== "text" || typeof c[0]?.text !== "string" || !c[0].text.trim().startsWith("Attached media from tool result:")) return false;
+  for (let i = 1; i < c.length; i++) if (c[i]?.type !== "file") return false; return true;
+};
 
 const hashSortedCanonicalMembers = (role: HistoryCheckpoint["role"], sortedCanonical: readonly string[]): string => {
   const hasher = createHash("sha256");
@@ -700,6 +705,8 @@ function hasUnsafeInterruptedToolCalls(messages: readonly any[]): boolean {
   return false;
 }
 
+export const posInt = (v: unknown): number => (typeof v === "number" && Number.isFinite(v) && v > 0 ? Math.trunc(v) : 0);
+
 /** Decides whether live ACP history matches persisted checkpoints or needs delta catch-up. */
 export function decideHistorySync(
   priorPrompt: readonly any[],
@@ -707,7 +714,6 @@ export function decideHistorySync(
   options?: { readonly interrupted?: boolean; readonly prefixCount?: number; readonly prefixDigest?: string; readonly prefixMessages?: number; readonly groups?: readonly HistoryGroup[]; readonly fullGroups?: readonly HistoryGroup[] },
 ): HistorySyncDecision {
   if (!Array.isArray(saved) || saved.length === 0) return { kind: "untracked" };
-  const posInt = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v > 0 ? Math.trunc(v) : 0);
   const summarized = posInt(options?.prefixCount) > 0, prefixMessages = posInt(options?.prefixMessages);
   let groupOffset = 0;
   if (summarized) {
@@ -764,19 +770,9 @@ export function capHistoryWindowAtToolBoundary(prompt: readonly any[], window: P
   return buildHistoryCheckpointWindow(prompt.slice(0, safe.start), { savedPrefix, groups: groups.slice(0, safe.matchedGroups) });
 }
 
-const truncateHandoff = (text: string, maxLen: number) => {
-  if (maxLen <= 0) return "";
-  if (text.length <= maxLen) return text;
-  const suf = "... [truncated]";
-  return maxLen <= suf.length ? text.slice(0, maxLen) : `${text.slice(0, maxLen - suf.length)}${suf}`;
-};
-const truncateHandoffUtf8 = (text: string, maxBytes: number): string => {
-  if (maxBytes <= 0) return "";
-  if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
-  const suf = "... [truncated]";
-  const sufBytes = Buffer.byteLength(suf, "utf8");
-  return maxBytes <= sufBytes ? trimUtf8(text, maxBytes) : `${trimUtf8(text, maxBytes - sufBytes)}${suf}`;
-};
+const HANDOFF_TRUNC_SUFFIX = "... [truncated]", HANDOFF_TRUNC_SUFFIX_BYTES = Buffer.byteLength(HANDOFF_TRUNC_SUFFIX, "utf8");
+const truncateHandoff = (text: string, maxLen: number) => maxLen <= 0 ? "" : text.length <= maxLen ? text : maxLen <= HANDOFF_TRUNC_SUFFIX.length ? text.slice(0, maxLen) : `${text.slice(0, maxLen - HANDOFF_TRUNC_SUFFIX.length)}${HANDOFF_TRUNC_SUFFIX}`;
+const truncateHandoffUtf8 = (text: string, maxBytes: number): string => maxBytes <= 0 ? "" : Buffer.byteLength(text, "utf8") <= maxBytes ? text : maxBytes <= HANDOFF_TRUNC_SUFFIX_BYTES ? trimUtf8(text, maxBytes) : `${trimUtf8(text, maxBytes - HANDOFF_TRUNC_SUFFIX_BYTES)}${HANDOFF_TRUNC_SUFFIX}`;
 const truncateWithCount = (raw: string, maxLen: number) => raw.length <= maxLen ? raw : `${raw.slice(0, maxLen)}\n... [truncated ${raw.length - maxLen} chars]`;
 const stringifyCompact = (v: unknown, maxLen = 2000) => truncateWithCount(typeof v === "string" ? v : JSON.stringify(v) ?? String(v), maxLen);
 function summarizeToolResultValue(result: any, maxLen = 6000): string {

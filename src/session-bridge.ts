@@ -26,7 +26,7 @@ import {
   ACP_UNKNOWN_MODEL_KEY_HINT, API_ERROR_ABORT_PATTERN, BACKGROUND_RESULT_RE, buildHistoryCheckpointWindow, buildPlainTextHandoffBlock, buildThinPromptBlocks,
   canonicalJson, capHistoryWindowAtToolBoundary, capSubagentBackgroundResults, classifyQuotaError, defaultContextLimitForModel,
   decideHistorySync, extendPromptGroupFingerprints, extractPriorPromptMessages, extractTrailingUserMessages, fingerprintPromptGroups, formatCooldownDuration, FULL_HANDOFF_MAX_CHARS, HISTORY_CHECKPOINT_MAX_PERSISTED,
-  hasNonAcpAssistantHistory, isAcpStreamApiErrorNotice, isAuthFailureText, isGlobalBreakerError, isLocalStatusMessage, isOrchestratorModel, isQuotaFailureError, isTosDisabledError, MAX_ACP_PROMPT_BYTES, parseBackgroundResultAttrs, PLUGIN_VERSION, quotaBucketForModel,
+  hasNonAcpAssistantHistory, isAcpStreamApiErrorNotice, isAuthFailureText, isGlobalBreakerError, isLocalStatusMessage, isOrchestratorModel, isQuotaFailureError, isTosDisabledError, MAX_ACP_PROMPT_BYTES, parseBackgroundResultAttrs, PLUGIN_VERSION, posInt, quotaBucketForModel,
   remainingHandoffByteBudget, sliceDeltaMessages, type HistoryCheckpoint, type PersistedHistoryWindow, type QuotaBucket, type QuotaErrorClassification, type QuotaErrorKind,
 } from "./prompt-guard.js";
 import { createAcpApiCallError, mapAcpStopReason, toUpstreamApiCallError, type UnifiedFinishReason } from "./session-errors.js";
@@ -172,7 +172,8 @@ const contentByteSize = (content: readonly unknown[]): number => {
   let n = 0; for (const b of content) { if (!b || typeof b !== "object") { n += 16; continue; } n += 32; for (const v of Object.values(b)) if (typeof v === "string") n += v.length; }
   return n;
 };
-const hasNonWhitespace = (text: string): boolean => /\S/.test(text);
+const NON_WHITESPACE_RE = /\S/;
+const hasNonWhitespace = (text: string): boolean => NON_WHITESPACE_RE.test(text);
 const QUIET_ACP_HANDLERS = {
   onUpdate: () => {},
   onPermissionRequest: async () => ({ outcome: "cancelled" as const }),
@@ -434,7 +435,6 @@ interface PersistedHistoryCheckpoints {
   readonly checkpoints: readonly HistoryCheckpoint[]; readonly interrupted: boolean;
   readonly prefixCount?: number; readonly prefixDigest?: string; readonly prefixMessages?: number;
 }
-const posInt = (raw: unknown) => (typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? Math.trunc(raw) : 0);
 const parseHistoryCheckpointEntries = (raw: unknown): HistoryCheckpoint[] =>
   !Array.isArray(raw) ? [] : raw.slice(-HISTORY_CHECKPOINT_MAX_PERSISTED).flatMap((e: any) => e && typeof e === "object" && typeof e.hash === "string" && e.hash && (e.role === "user" || e.role === "assistant" || e.role === "tool") ? [{ hash: e.hash, role: e.role as HistoryCheckpoint["role"] }] : []);
 
@@ -1152,6 +1152,7 @@ function countTrailingExternalAssistants(prior: readonly any[]): number {
 }
 const finishReasonFor = (unified: UnifiedFinishReason, raw: string, hasToolCall: boolean) => ({ unified: unified === "tool-calls" && !hasToolCall ? ("stop" as const) : unified, raw });
 const catalogJsonCache = new WeakMap<object, string>();
+const catalogJson = (value: object): string => { let json = catalogJsonCache.get(value); if (json === undefined) { json = JSON.stringify(value); catalogJsonCache.set(value, json); } return json; };
 
 function parseStoredStringArray(raw: unknown): string[] | undefined {
   if (!Array.isArray(raw)) return undefined;
@@ -1223,8 +1224,7 @@ export function readAcpTurnContext(providerOptions: unknown): AcpTurnContext {
   return { ...(agent ? { agent } : {}), ...(agentSystem ? { agentSystem } : {}), ...(instructions ? { instructions } : {}), ...(skills ? { skills } : {}), ...(date ? { date } : {}), ...(compactionSummary ? { compactionSummary } : {}) };
 }
 
-export const isPromptTextAlreadyContained = (text: string | undefined, container: string | undefined): boolean =>
-  Boolean((text ?? "").replace(/\s+/g, " ").trim()) && (container ?? "").replace(/\s+/g, " ").includes((text ?? "").replace(/\s+/g, " ").trim());
+export const isPromptTextAlreadyContained = (text: string | undefined, container: string | undefined): boolean => { const t = (text ?? "").replace(/\s+/g, " ").trim(); return Boolean(t) && (container ?? "").replace(/\s+/g, " ").includes(t); };
 
 const AGENT_SYSTEM_CACHE_MAX = 64;
 let agentSystemCacheGeneration = 0;
@@ -1749,6 +1749,8 @@ function normalizeKnownAcpSessionIds(items: readonly unknown[], exclude?: string
 export class AgySessionBridge {
   private sessions = new Map<string, BridgeSession>();
   private catalog: readonly AcpDiscoveredModel[] = [];
+  private modelBaseIdIndex = new Map<string, string>();
+  private readonly parsedStoredCatalogCache = new WeakMap<object, ReturnType<typeof parseStoredCatalog>>();
   private cooldownsByBucket = new Map<CooldownBucket, CooldownEntry>();
   private quotaRecoveryProbeByBucket = new Map<QuotaBucket, Promise<void>>();
   private tosDisabledState?: { readonly identity: string; readonly reason: string };
@@ -1811,11 +1813,13 @@ export class AgySessionBridge {
   private catalogReloadChain: Promise<void> = Promise.resolve();
   private readonly connectionCatalogCache = new Map<string, readonly AcpDiscoveredModel[]>();
   private lastSessionCatalogSource?: { readonly models?: unknown; readonly configOptions?: unknown };
+  private catalogSourceSigCache?: { readonly models: unknown; readonly configOptions: unknown; readonly sig: string };
   private lastCatalogSourceSignature?: string;
   private lastCatalogSourceConnKey?: string;
   private lastCatalogSourceSyncedAt?: number;
   private pendingPermissions = new Map<symbol, { readonly sessionID: string; readonly acpPermissionId: string; readonly cancel: () => void }>();
-  private readonly manualOpenCodeSkillsCache = new Map<string, { readonly value: boolean; readonly at: number; readonly gen: number }>();
+  private readonly manualOpenCodeSkillsCache = new Map<string, { readonly value: boolean; readonly gen: number }>();
+  private readonly sessionPathKeys = new WeakMap<BridgeSession, { readonly cwd: string; readonly key: string }>();
   private readonly pendingForks = new Map<string, Promise<void>>();
   private readonly sessionResetEpochs = new Map<string, number>();
   private readonly deletedSessionIds = new Set<string>();
@@ -2218,8 +2222,8 @@ export class AgySessionBridge {
       const cached = await this.loadConnectionCatalog(activeKey);
       if (!isCurrentAuth()) return false;
       if (this.activeConnectionKey() === activeKey) {
-        if (cached) { this.catalog = cached; this.catalogHydratedFromSource = true; }
-        else { this.catalog = []; this.catalogHydratedFromSource = false; this.catalogUpdatedAt = undefined; }
+        if (cached) { this.replaceCatalog(cached); this.catalogHydratedFromSource = true; }
+        else { this.replaceCatalog([]); this.catalogHydratedFromSource = false; this.catalogUpdatedAt = undefined; }
       }
     }
     await this.syncConnectionHealth().catch(() => {});
@@ -2587,6 +2591,11 @@ export class AgySessionBridge {
   }
 
   getModels = () => this.catalog;
+  private replaceCatalog(next: readonly AcpDiscoveredModel[]): void {
+    const index = new Map<string, string>(); this.catalog = next;
+    for (const model of next) { if (!index.has(model.id)) index.set(model.id, model.id); if (model.defaultAcpModelId && !index.has(model.defaultAcpModelId)) index.set(model.defaultAcpModelId, model.id); for (const variant of model.variants) if (!index.has(variant.acpModelId)) index.set(variant.acpModelId, model.id); }
+    this.modelBaseIdIndex = index;
+  }
   private queueCatalogSync = (task: () => Promise<void>) => {
     this.catalogWriteChain = this.catalogWriteChain.then(async () => { if (!this.disposed) { try { await task(); } catch {} } }).catch(() => {});
   };
@@ -2595,7 +2604,7 @@ export class AgySessionBridge {
     const parsed = parseStoredCatalog(await this.storeGet(CATALOG_STORAGE_KEY));
     for (const [id, l] of parsed.contextLimits) this.contextLimitsByModel.set(id, l);
     for (const [id, lv] of parsed.probed) this.probedThoughtLevels.set(id, lv);
-    if (parsed.models.length > 0) { this.catalog = parsed.models; this.catalogHydratedFromSource = true; this.catalogUpdatedAt = parsed.updatedAt; }
+    if (parsed.models.length > 0) { this.replaceCatalog(parsed.models); this.catalogHydratedFromSource = true; this.catalogUpdatedAt = parsed.updatedAt; }
     if (!this.disposeAbort.signal.aborted && !this.orphanSweepPromise && !this.orphanSweepTimer) {
       const timer = setTimeout(() => {
         if (this.orphanSweepTimer === timer) this.orphanSweepTimer = undefined;
@@ -2720,7 +2729,9 @@ export class AgySessionBridge {
 
   private syncCatalogToStorage(computeNext: (s: ReturnType<typeof parseStoredCatalog>) => { readonly models: readonly AcpDiscoveredModel[]; readonly shouldWrite: boolean; readonly reload?: boolean; readonly updatedAt?: number } | undefined): void {
     this.queueCatalogSync(async () => {
-      const stored = parseStoredCatalog(await this.storeGet(CATALOG_STORAGE_KEY));
+      const rawStored = await this.storeGet(CATALOG_STORAGE_KEY), rawKey = rawStored && typeof rawStored === "object" ? rawStored : undefined;
+      const cachedStored = rawKey ? this.parsedStoredCatalogCache.get(rawKey) : undefined, stored = cachedStored ?? parseStoredCatalog(rawStored);
+      if (rawKey && !cachedStored) this.parsedStoredCatalogCache.set(rawKey, stored);
       for (const [id, l] of stored.contextLimits) if (!this.contextLimitsByModel.has(id)) this.contextLimitsByModel.set(id, l);
       for (const [id, lv] of stored.probed) if (!this.probedThoughtLevels.has(id)) this.probedThoughtLevels.set(id, lv);
       const next = computeNext(stored);
@@ -2757,7 +2768,9 @@ export class AgySessionBridge {
     if (!source || !hasLiveModelSource(source)) return;
     const connKey = this.activeConnectionKey();
     const now = Date.now();
-    const rawSig = JSON.stringify({ models: source.models ?? null, configOptions: source.configOptions ?? null });
+    const sourceModels = source.models ?? null, sourceConfigOptions = source.configOptions ?? null, sigCache = this.catalogSourceSigCache;
+    const rawSig = sigCache && sigCache.models === sourceModels && sigCache.configOptions === sourceConfigOptions ? sigCache.sig : JSON.stringify({ models: sourceModels, configOptions: sourceConfigOptions });
+    if (!sigCache || sigCache.models !== sourceModels || sigCache.configOptions !== sourceConfigOptions) this.catalogSourceSigCache = { models: sourceModels, configOptions: sourceConfigOptions, sig: rawSig };
     if (
       !probedUpdated
       && this.catalogHydratedFromSource
@@ -2785,11 +2798,11 @@ export class AgySessionBridge {
       this.catalogHydratedFromSource = true;
       this.catalogUpdatedAt = now;
       this.cancelStaleCatalogProbeTimer();
-      const mergedJson = JSON.stringify(merged), catalogChanged = mergedJson !== (catalogJsonCache.get(this.catalog) ?? JSON.stringify(this.catalog));
-      catalogJsonCache.set(merged, mergedJson); this.catalog = merged;
+      const mergedJson = catalogJson(merged), catalogChanged = mergedJson !== catalogJson(this.catalog);
+      this.replaceCatalog(merged);
       const cachedConn = this.connectionCatalogCache.get(connKey);
       this.rememberConnectionCatalog(connKey, cachedConn?.length ? mergeDiscoveredCatalog(live, cachedConn, this.contextLimitsByModel) : live, now);
-      const shouldWrite = probedUpdated || catalogChanged || mergedJson !== JSON.stringify(stored.models) || this.probedThoughtLevels.size !== stored.probed.size || this.contextLimitsByModel.size !== stored.contextLimits.size || stored.updatedAt === undefined || (now - stored.updatedAt) >= CATALOG_REFRESH_TTL_MS;
+      const shouldWrite = probedUpdated || catalogChanged || mergedJson !== catalogJson(stored.models) || this.probedThoughtLevels.size !== stored.probed.size || this.contextLimitsByModel.size !== stored.contextLimits.size || stored.updatedAt === undefined || (now - stored.updatedAt) >= CATALOG_REFRESH_TTL_MS;
       return { models: merged, shouldWrite, reload: catalogChanged, updatedAt: now };
     });
   }
@@ -2797,13 +2810,13 @@ export class AgySessionBridge {
   private recordModelContextLimit(rawModelId: string | undefined, size: number): void {
     const limit = typeof rawModelId === "string" && rawModelId.trim() ? posInt(size) : 0;
     if (!limit) return;
-    const trimmed = rawModelId!.trim(), match = this.catalog.find((m) => m.id === trimmed || m.defaultAcpModelId === trimmed || m.variants.some((v) => v.acpModelId === trimmed));
-    const baseId = match?.id ?? trimmed, prev = this.contextLimitsByModel.get(baseId);
+    const trimmed = rawModelId!.trim(), matchedBaseId = this.modelBaseIdIndex.get(trimmed), match = matchedBaseId !== undefined;
+    const baseId = matchedBaseId ?? trimmed, prev = this.contextLimitsByModel.get(baseId);
     if (prev === limit) return;
     const prevEff = prev ?? defaultContextLimitForModel(baseId);
     this.contextLimitsByModel.set(baseId, limit);
     this.lastCatalogSourceSignature = undefined;
-    if (match) this.catalog = this.catalog.map((m) => (m.id === baseId ? { ...m, contextLimit: limit } : m));
+    if (match) this.replaceCatalog(this.catalog.map((m) => (m.id === baseId ? { ...m, contextLimit: limit } : m)));
     this.syncCatalogToStorage((stored) => {
       this.contextLimitsByModel.set(baseId, limit);
       const next: AcpDiscoveredModel[] = this.catalogHydratedFromSource ? [...this.catalog] : [...stored.models], seen = new Set(next.map((m) => m.id));
@@ -3373,18 +3386,17 @@ export class AgySessionBridge {
   clearInstructionRuleCache = () => { clearInstructionRuleCache(); };
   invalidateAgentSystemCache = () => { invalidateAgentSystemCache(); };
 
-  private async hasManualOpenCodeSkillsCached(cwd: string): Promise<boolean> {
-    const key = normalizePathKey(path.resolve(cwd));
-    const now = Date.now();
-    const gen = this.getSkillCatalogGeneration();
-    const cached = this.manualOpenCodeSkillsCache.get(key);
-    if (cached && cached.gen === gen && now - cached.at < 30_000) return cached.value;
+  private sessionPathKey(s: BridgeSession): string {
+    const cached = this.sessionPathKeys.get(s); if (cached && cached.cwd === s.cwd) return cached.key;
+    const key = normalizePathKey(path.resolve(s.cwd)); this.sessionPathKeys.set(s, { cwd: s.cwd, key }); return key;
+  }
+
+  private async hasManualOpenCodeSkillsCached(cwd: string, s?: BridgeSession): Promise<boolean> {
+    const key = s && s.cwd === cwd ? this.sessionPathKey(s) : normalizePathKey(path.resolve(cwd)), gen = this.getSkillCatalogGeneration(), cached = this.manualOpenCodeSkillsCache.get(key);
+    if (cached && cached.gen === gen) return cached.value;
     let value: boolean;
-    try { value = this.skillBridgeHost ? (await this.skillBridgeHost.listCatalogSkillsCached(cwd)).some((sk) => sk.autoinvoke === false) : false; }
-    catch { return false; }
-    if (this.getSkillCatalogGeneration() === gen) {
-      this.manualOpenCodeSkillsCache.set(key, { value, at: Date.now(), gen });
-    }
+    try { value = this.skillBridgeHost ? (await this.skillBridgeHost.listCatalogSkillsCached(cwd)).some((sk) => sk.autoinvoke === false) : false; } catch { return false; }
+    if (this.getSkillCatalogGeneration() === gen) this.manualOpenCodeSkillsCache.set(key, { value, gen });
     return value;
   }
 
@@ -3392,7 +3404,7 @@ export class AgySessionBridge {
     this.disposed || s.deleted === true || proc.isClosed || s.proc !== proc || s.acpSessionId !== sid;
 
   private async shouldEnableSkillBridge(s: BridgeSession): Promise<boolean> {
-    return this.isSkillBridgeEnabled() && (Boolean(s.openCodeSkills?.length) || (await this.hasManualOpenCodeSkillsCached(s.cwd)));
+    return this.isSkillBridgeEnabled() && (Boolean(s.openCodeSkills?.length) || (await this.hasManualOpenCodeSkillsCached(s.cwd, s)));
   }
   private isBrokerChildSession(sessionID: string, metadata?: unknown): boolean {
     return Boolean(this.bridgeOptions.subagentBroker?.isChildSession?.(sessionID) || (metadata && typeof metadata === "object" && Object.prototype.hasOwnProperty.call(metadata, "opencodeAgyClientSubagent")));
@@ -3497,7 +3509,7 @@ export class AgySessionBridge {
           const resolvedModelId = knownModelId ?? infoModelId;
           includeSub = !s.isChildSession && this.isSubagentBrokerEnabled() && !isOrchestratorModel(resolvedModelId);
           const includeWorktrees = !s.isChildSession, includeMcpForward = !s.isReadOnlySubagentChild;
-          includeSk = await this.shouldEnableSkillBridge(s);
+          includeSk = wantSk;
           assertActive();
           let mcp: Awaited<ReturnType<AgySessionBridge["buildMcpServers"]>>;
           try { mcp = await this.buildMcpServers(s.sessionID, s.cwd, includeSub, s.agent, includeSk, includeWorktrees, includeMcpForward, resolvedModelId); }
@@ -3656,7 +3668,7 @@ export class AgySessionBridge {
             await this.clearSessionProc(s, proc).catch(() => {});
             return;
           }
-          s.proc = proc; s.authIdentity = auth.identity; this.authStatusReported = false; void this.publishConnectionStatus(undefined);
+          s.proc = proc; s.authIdentity = auth.identity; this.clearAuthConnectionStatus();
           s.acpSessionId = String(res.sessionId); this.deletedSessionIds.delete(s.sessionID);
           await this.recordKnownAcpSessionId(s, s.acpSessionId, [...storedKnownIds, ...(typeof storedId === "string" && storedId ? [storedId] : [])]);
           s.hasConfigModelOption = false; this.recordSessionConfigOptions(s, res);
@@ -4219,7 +4231,6 @@ export class AgySessionBridge {
     const sessionOpLock = new Promise<void>((resolve) => { releaseSessionOpLock = resolve; });
     s.sessionOpLock = sessionOpLock;
     try {
-    try {
       const { proc, acpSessionId, sessionState } = await this.ensureAcpSession(s);
       if (s.authIdentity && s.authIdentity !== failureIdentity) {
         failureIdentity = s.authIdentity;
@@ -4268,7 +4279,6 @@ export class AgySessionBridge {
       if (!isAbortError(err)) this.recordUpstreamFailure(err instanceof Error ? err.message : String(err), { modelID: s.lastModelId ?? modelId, secrets: failureSecrets, identity: failureIdentity });
       if (s.lastContextUsed === undefined) s.lastContextUsed = prevUsed;
       return { compacted: false, summary: "" };
-    }
     } finally {
       if (s.sessionOpLock === sessionOpLock) s.sessionOpLock = undefined;
       releaseSessionOpLock();
@@ -4319,7 +4329,7 @@ export class AgySessionBridge {
       capped.delete(oldest);
     }
     if (s.suppressedBackgroundCounts && sameCountMap(s.suppressedBackgroundCounts, capped)) return;
-    s.suppressedBackgroundCounts = new Map(capped);
+    s.suppressedBackgroundCounts = capped;
     if (capped.size === 0) await this.storeDel(`${KEY_PREFIX.suppressedBg}${s.sessionID}`);
     else await this.storeSet(`${KEY_PREFIX.suppressedBg}${s.sessionID}`, Object.fromEntries(capped));
   }
@@ -5054,7 +5064,7 @@ export class AgySessionBridge {
         await this.bridgeOptions.subagentBroker.reconcileActiveRuns?.(sessionID).catch(() => {});
         if (this.disposed || ttlExpired()) return;
         if ((this.bridgeOptions.subagentBroker.listActiveRuns?.(sessionID)?.length ?? 0) > 0) {
-          const liveSess = this.getOrCreateSession(sessionID), notice = reason === "shutdown" ? "The server restarted while you were working. Continue from where you left off without repeating completed work." : "[OpenCode plugin reloaded; continue from where you left off.]";
+          const liveSess = this.getOrCreateSession(sessionID), notice = reason === "shutdown" ? `${RESTART_RESUME_NOTICE_PREFIX}. Continue from where you left off without repeating completed work.` : RELOAD_RESUME_NOTICE_TEXT;
           this.clearDeferredRestartWaiting(liveSess); liveSess.deferredRestartWaiting = true; liveSess.deferredRestartNoticeText = notice; dropIds.add(sessionID); return;
         }
       }
@@ -5072,8 +5082,8 @@ export class AgySessionBridge {
       for (let a = 0; a < attempts && !this.disposed && !ttlExpired(); a++) {
         try {
           const payload = reason === "shutdown"
-            ? { text: "The server restarted while you were working. Continue from where you left off without repeating completed work.", description: "Continuing after restart" }
-            : { text: "[OpenCode plugin reloaded; continue from where you left off.]", description: "opencode-agy-client reload resume" };
+            ? { text: `${RESTART_RESUME_NOTICE_PREFIX}. Continue from where you left off without repeating completed work.`, description: "Continuing after restart" }
+            : { text: RELOAD_RESUME_NOTICE_TEXT, description: "opencode-agy-client reload resume" };
           await this.ctx.session.synthetic({ sessionID, ...payload, delivery: "queue", resume: true }, { signal: this.disposeAbort.signal });
           resumed = true; break;
         } catch (err) {
@@ -5096,7 +5106,7 @@ export class AgySessionBridge {
     turn.streamPending = undefined;
     if (pending.kind === "reasoning") { if (turn.openReasoningId) this.emitPart(turn, { type: "reasoning-delta", id: turn.openReasoningId, delta: pending.text }); }
     else if (turn.openTextId) {
-      if (pending.text.trim() !== "") turn.hasVisibleOutput = true;
+      if (!turn.hasVisibleOutput && pending.text.trim() !== "") turn.hasVisibleOutput = true;
       this.emitPart(turn, { type: "text-delta", id: turn.openTextId, delta: pending.text });
     }
   }
@@ -5826,6 +5836,13 @@ export class AgySessionBridge {
     return { error: toUpstreamApiCallError(new Error(responseText)), rawFinish };
   }
 
+  private async admitTurn(sessionID: string, modelID: string, signal?: AbortSignal): Promise<{ readonly status: "ok" } | { readonly status: "aborted" } | { readonly status: "disposed" } | { readonly status: "tos_disabled"; readonly reason: string } | { readonly status: "circuit_open"; readonly cooldown: CooldownEntry & { readonly bucket: CooldownBucket } }> {
+    await this.loadPersistedCooldown(); if (this.disposed) return { status: "disposed" }; if (signal?.aborted) return { status: "aborted" };
+    const s = this.sessions.get(sessionID), lastAuthId = this.getLastAuthIdentity(), tos = this.getTosDisabledState(s?.proc && !s.proc.isClosed && s.authIdentity && (!lastAuthId || s.authIdentity === lastAuthId) ? s.authIdentity : lastAuthId); if (tos) return { status: "tos_disabled", reason: tos.reason };
+    const cooldown = await this.maybeRecoverBucketCooldown(modelID, { signal }); if (signal?.aborted) return { status: "aborted" };
+    return cooldown ? { status: "circuit_open", cooldown } : { status: "ok" };
+  }
+
   private async runEphemeralGenerate(args: {
     readonly sessionID: string;
     readonly modelID: string;
@@ -5835,14 +5852,11 @@ export class AgySessionBridge {
     readonly compactionSummary?: string;
   }): Promise<LanguageModelV3StreamResult> {
     const { sessionID, modelID, headers, prompt, abortSignal, compactionSummary } = args;
-    await this.loadPersistedCooldown();
-    if (this.disposed) return { stream: this.immediateStream("plugin_disposed", PLUGIN_RELOADED_NOTICE) };
-    if (abortSignal?.aborted) return { stream: this.immediateErrorStream(new Error("Aborted"), "error") };
-    const tosDisabled = this.getTosDisabledState(this.sessions.get(sessionID)?.authIdentity ?? this.lastAuthIdentity);
-    if (tosDisabled) return { stream: this.immediateErrorStream(new Error(formatTosDisabledMessage(tosDisabled.reason)), "tos_disabled") };
-    const cooldown = await this.maybeRecoverBucketCooldown(modelID, { signal: abortSignal });
-    if (abortSignal?.aborted) return { stream: this.immediateErrorStream(new Error("Aborted"), "error") };
-    if (cooldown) return { stream: this.immediateErrorStream(new Error(formatCircuitOpenMessage(cooldown)), "circuit_open") };
+    const admission = await this.admitTurn(sessionID, modelID, abortSignal);
+    if (admission.status === "disposed") return { stream: this.immediateStream("plugin_disposed", PLUGIN_RELOADED_NOTICE) };
+    if (admission.status === "aborted") return { stream: this.immediateErrorStream(new Error("Aborted"), "error") };
+    if (admission.status === "tos_disabled") return { stream: this.immediateErrorStream(new Error(formatTosDisabledMessage(admission.reason)), "tos_disabled") };
+    if (admission.status === "circuit_open") return { stream: this.immediateErrorStream(new Error(formatCircuitOpenMessage(admission.cooldown)), "circuit_open") };
     if ((this.btwQueuedCounts.get(sessionID) ?? 0) >= BTW_MAX_QUEUED_PER_SESSION) return { stream: this.immediateErrorStream(new Error("Too many concurrent side questions for this session. Wait for one to finish and try again."), "btw_queue_full") };
 
     const prev = this.btwChains.get(sessionID) ?? Promise.resolve();
@@ -5874,8 +5888,12 @@ export class AgySessionBridge {
           let textStarted = false, textCarry = "", carryWindow = MAX_PATTERN_SECRET_LEN + 64, prompting = false;
           let isLocalGateRefusal = false;
           const textId = "t_1";
-          const emitTextDelta = (delta: string) => {
-            if (delta) { if (!textStarted) { textStarted = true; safeEnqueue({ type: "text-start", id: textId }); } safeEnqueue({ type: "text-delta", id: textId, delta }); }
+          const emitTextDelta = (delta: string) => { if (delta) { if (!textStarted) { textStarted = true; safeEnqueue({ type: "text-start", id: textId }); } safeEnqueue({ type: "text-delta", id: textId, delta }); } };
+          const pushText = (chunk: string) => {
+            textCarry += chunk; if (textCarry.length <= carryWindow) return;
+            const raw = textCarry, hasSecret = secrets?.some((secret) => secret.length > 0 && raw.includes(secret)) === true;
+            const out = hasSecret || mightContainSecret(raw) ? scrubSecrets(raw, secrets) : raw, cut = Math.max(0, out.length - carryWindow);
+            if (!cut) { textCarry = out; return; } textCarry = out.slice(cut); emitTextDelta(out.slice(0, cut));
           };
           const flushTextCarry = () => { const rest = textCarry; textCarry = ""; if (rest) emitTextDelta(scrubSecrets(rest, secrets)); };
           const closeTextBlock = () => { flushTextCarry(); if (textStarted) safeEnqueue({ type: "text-end", id: textId }); };
@@ -5896,21 +5914,18 @@ export class AgySessionBridge {
               timeoutTimer = setTimeout(() => { timedOut = true; combinedAbort.abort(new Error(`Side question timed out after ${btwTimeoutMs}ms`)); }, btwTimeoutMs);
               timeoutTimer.unref?.();
             }
-            if (this.disposed) throw new Error("Plugin disposed");
-            if (abortSignal?.aborted) throw new Error("Aborted");
-            const tosAfterQueue = this.getTosDisabledState(this.sessions.get(sessionID)?.authIdentity ?? this.lastAuthIdentity);
-            if (tosAfterQueue) { isLocalGateRefusal = true; throw new Error(formatTosDisabledMessage(tosAfterQueue.reason)); }
-            const cooldownAfterQueue = await this.maybeRecoverBucketCooldown(modelID, { signal: combinedAbort.signal });
-            if (combinedAbort.signal.aborted) throw new Error("Aborted");
-            if (cooldownAfterQueue) { isLocalGateRefusal = true; throw new Error(formatCircuitOpenMessage(cooldownAfterQueue)); }
+            const queued = await this.admitTurn(sessionID, modelID, combinedAbort.signal);
+            if (queued.status === "disposed") throw new Error("Plugin disposed");
+            if (queued.status === "aborted") throw new Error("Aborted");
+            if (queued.status === "tos_disabled") { isLocalGateRefusal = true; throw new Error(formatTosDisabledMessage(queued.reason)); }
+            if (queued.status === "circuit_open") { isLocalGateRefusal = true; throw new Error(formatCircuitOpenMessage(queued.cooldown)); }
             const auth = await raceAbort(this.resolveAuth());
             secrets = this.activeAuthSecrets(auth.apiKey);
             carryWindow = Math.max(secrets?.reduce((m, s) => Math.max(m, s.length), 0) ?? 0, MAX_PATTERN_SECRET_LEN) + 64;
             btwAuthIdentity = auth.identity;
             const tosAfterAuth = this.getTosDisabledState(auth.identity ?? this.lastAuthIdentity);
             if (tosAfterAuth) { isLocalGateRefusal = true; throw new Error(formatTosDisabledMessage(tosAfterAuth.reason)); }
-            const rawVar = String(headers["x-opencode-variant"] ?? "").trim();
-            const variant = rawVar && rawVar.toLowerCase() !== "default" ? rawVar : undefined;
+            const variant = String(headers["x-opencode-variant"] ?? "").trim() || undefined;
             const target = resolveAcpModelTarget(this.catalog, modelID, variant);
             const parent = this.sessions.get(sessionID);
             const parentBusy = Boolean(parent?.activeTurn || parent?.preparingTurn || parent?.startLock);
@@ -5937,16 +5952,7 @@ export class AgySessionBridge {
               }
               if (!btwHasVisibleText && hasNonWhitespace(content.text)) btwHasVisibleText = true;
               btwHasStreamedContent = true;
-              textCarry += content.text;
-              if (textCarry.length <= carryWindow) return;
-              const cut = textCarry.length - carryWindow, rawHead = textCarry.slice(0, cut), rawTail = textCarry.slice(cut);
-              const hasExplicitSecret = secrets?.some((secret) => secret.length > 0 && textCarry.includes(secret)) === true;
-              if (!hasExplicitSecret && !mightContainSecret(textCarry)) {
-                textCarry = rawTail; emitTextDelta(rawHead); return;
-              }
-              const headScrubbed = scrubSecrets(rawHead, secrets);
-              if (scrubSecrets(textCarry, secrets) !== headScrubbed + scrubSecrets(rawTail, secrets)) return;
-              textCarry = rawTail; emitTextDelta(headScrubbed);
+              pushText(content.text);
             };
             const claimedBtw = await this.claimBtwWarmProc(sessionID, cwd, btwAuthKey);
             if (claimedBtw) {
@@ -6086,7 +6092,7 @@ export class AgySessionBridge {
         if (kind !== "primary") return { stream: bridge.immediateStream("auxiliary_refused", `Blocked background request (${kind}): Antigravity runs user messages only.`) };
         if (!sessionID) return { stream: bridge.immediateStream("session_required", "Refused request: missing x-opencode-session-id header.") };
 
-        const rawTrailingText = msgText(extractTrailingUserMessages(options?.prompt ?? []).at(-1));
+        const rawPrompt = options?.prompt ?? [], rawTrailingMessages = extractTrailingUserMessages(rawPrompt), rawTrailingText = msgText(rawTrailingMessages.at(-1));
         const clearRefusedMarkerFlush = (targetSession?: BridgeSession): void => {
           const target = targetSession ?? bridge.sessions.get(sessionID);
           if (target?.pendingBatchFlush && rawTrailingText === BATCH_FLUSH_MARKER) target.pendingBatchFlush = false;
@@ -6098,17 +6104,11 @@ export class AgySessionBridge {
         const pendingReply = bridge.consumePendingCommandReply(sessionID, options?.prompt);
         if (pendingReply !== undefined) return refuseText("local_command", pendingReply);
 
-        await bridge.loadPersistedCooldown();
-        if (abortSignal?.aborted) return refuseError(new Error("Aborted"));
-        const tosSession = bridge.sessions.get(sessionID), lastAuthId = bridge.getLastAuthIdentity();
-        const tosDisabled = bridge.getTosDisabledState(tosSession?.proc && !tosSession.proc.isClosed && tosSession.authIdentity && (!lastAuthId || tosSession.authIdentity === lastAuthId) ? tosSession.authIdentity : lastAuthId);
-        if (tosDisabled) return refuseError(createAcpApiCallError({ message: formatTosDisabledMessage(tosDisabled.reason), statusCode: 403, errorCode: "permission_denied" }), "tos_disabled");
-        const cooldown = await bridge.maybeRecoverBucketCooldown(modelID, { signal: abortSignal });
-        if (abortSignal?.aborted) return refuseError(new Error("Aborted"));
-        if (cooldown) {
-          const isG = cooldown.bucket === "global", code = isG ? "permission_denied" : cooldown.kind === "allowance" || cooldown.kind === "unavailable" ? "insufficient_quota" : "rate_limit_exceeded";
-          return refuseError(createAcpApiCallError({ message: formatCircuitOpenMessage(cooldown), statusCode: isG ? 403 : 429, retryAfterSeconds: Math.max(1, Math.ceil((cooldown.until - Date.now()) / 1000)), errorCode: code }), "circuit_open");
-        }
+        const admission = await bridge.admitTurn(sessionID, modelID, abortSignal);
+        if (admission.status === "aborted") return refuseError(new Error("Aborted"));
+        if (admission.status === "disposed") return { stream: bridge.immediateStream("plugin_disposed", PLUGIN_RELOADED_NOTICE) };
+        if (admission.status === "tos_disabled") return refuseError(createAcpApiCallError({ message: formatTosDisabledMessage(admission.reason), statusCode: 403, errorCode: "permission_denied" }), "tos_disabled");
+        if (admission.status === "circuit_open") { const c = admission.cooldown, isG = c.bucket === "global", code = isG ? "permission_denied" : c.kind === "allowance" || c.kind === "unavailable" ? "insufficient_quota" : "rate_limit_exceeded"; return refuseError(createAcpApiCallError({ message: formatCircuitOpenMessage(c), statusCode: isG ? 403 : 429, retryAfterSeconds: Math.max(1, Math.ceil((c.until - Date.now()) / 1000)), errorCode: code }), "circuit_open"); }
 
         const turnContext = readAcpTurnContext(options?.providerOptions);
         const forkParentID = String(hdrs["x-opencode-fork-session-id"] ?? "").trim();
@@ -6117,7 +6117,7 @@ export class AgySessionBridge {
         const broker = bridge.bridgeOptions.subagentBroker, s = bridge.getOrCreateSession(sessionID), storedCtx = bridge.sessionStoredTurnContext(s);
         let reconciledSubagentsThisTurn = false;
         const priorSuppressed = await bridge.loadSuppressedBackgroundCounts(s);
-        const bgFilter = filterSettledBackgroundPrompt(options?.prompt ?? [], broker, priorSuppressed);
+        const bgFilter = filterSettledBackgroundPrompt(rawPrompt, broker, priorSuppressed);
         await bridge.saveSuppressedBackgroundCounts(s, bgFilter.nextSuppressedCounts);
         let flushBufferedOnly = false;
         if (bgFilter.suppressTurn) {
@@ -6125,7 +6125,7 @@ export class AgySessionBridge {
           else return refuseText("subagent_background_suppressed", formatSuppressedBackgroundStatus(bgFilter.suppressedReason, bgFilter.suppressedTasks), s);
         }
         const effectivePrompt = bgFilter.prompt;
-        const trailingUserMessages = extractTrailingUserMessages(effectivePrompt);
+        const trailingUserMessages = bgFilter.prompt === rawPrompt ? rawTrailingMessages : extractTrailingUserMessages(effectivePrompt);
         const lastTrailingText = msgText(trailingUserMessages.at(-1));
         if (!flushBufferedOnly && s.pendingBatchFlush && lastTrailingText === BATCH_FLUSH_MARKER) {
           if (s.bufferedBackgroundResults?.length) flushBufferedOnly = true;
@@ -6166,14 +6166,13 @@ export class AgySessionBridge {
           bridge.clearDeferredRestartWaiting(s);
         }
         const deferredRestartFlushNotice = lastTrailingText === BATCH_FLUSH_MARKER && s.deferredRestartWaiting
-          ? (s.deferredRestartNoticeText || "The server restarted while you were working. Continue from where you left off without repeating completed work.")
+          ? (s.deferredRestartNoticeText || `${RESTART_RESUME_NOTICE_PREFIX}. Continue from where you left off without repeating completed work.`)
           : undefined;
         if (!isRestartOnly) bridge.clearDeferredRestartWaiting(s);
         const permissionContinueTurn = lastTrailingText.startsWith(PERMISSION_CONTINUE_PREFIX);
         if (!permissionContinueTurn && lastTrailingText !== BATCH_FLUSH_MARKER) s.permissionAutoContinuesInUserTurn = 0;
 
-        const reqAgent = String(hdrs["x-opencode-agent"] ?? "").trim(), rawVar = String(hdrs["x-opencode-variant"] ?? "").trim();
-        const variant = rawVar && rawVar.toLowerCase() !== "default" ? rawVar : undefined, agentForTurn = turnContext.agent || reqAgent || storedCtx.agent || s.agent;
+        const reqAgent = String(hdrs["x-opencode-agent"] ?? "").trim(), variant = String(hdrs["x-opencode-variant"] ?? "").trim() || undefined, agentForTurn = turnContext.agent || reqAgent || storedCtx.agent || s.agent;
         if (turnContext.agent || reqAgent) { s.agent = agentForTurn; s.agentExplicit = true; }
         const target = resolveAcpModelTarget(bridge.catalog, modelID, variant);
         if (agentForTurn === "orchestrator" && (isOrchestratorModel(modelID) || isOrchestratorModel(target.acpModelId))) {

@@ -252,7 +252,7 @@ export function deriveSafeShellSavePattern(command: string, cwd?: string): strin
   const cmd0Base = cmd0Key.replace(SHELL_TRAILING_VERSION_RE, "");
   if (UNSAFE_SHELL_SAVE_COMMANDS.has(cmd0Key) || (cmd0Base && cmd0Base !== cmd0Key && UNSAFE_SHELL_SAVE_COMMANDS.has(cmd0Base))) return undefined;
 
-  const lowerTokens = [cmd0Key, ...tokens.slice(1).map((t) => t.toLowerCase())];
+  const lowerTokens = [cmd0Key, ...tokens.slice(1, 3).map((t) => t.toLowerCase())];
   const twoWord = lowerTokens.length >= 2 ? lowerTokens.slice(0, 2).join(" ") : "";
   const arity = (Object.hasOwn(SHELL_COMMAND_ARITY, twoWord) ? SHELL_COMMAND_ARITY[twoWord] : undefined)
     ?? (Object.hasOwn(SHELL_COMMAND_ARITY, cmd0Key) ? SHELL_COMMAND_ARITY[cmd0Key] : undefined) ?? 1;

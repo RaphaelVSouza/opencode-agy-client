@@ -186,28 +186,22 @@ function buildDiagnosticRows(snap: AgyStatusSnapshot, md: boolean): Row[] {
   return rows;
 }
 
+const alertRows = (snapshot: AgyStatusSnapshot, md: boolean): string[] => collectAlerts(snapshot).map((a) => md ? `> - ${a.prefix} (\`${a.tag}\`${a.subtag ? `, ${a.subtag}` : ""}): ${a.body}` : `${a.prefix} [${a.tag}${a.subtag ? ` ${a.subtag}` : ""}]: ${a.body}`);
+const bridgeRows = (snapshot: AgyStatusSnapshot, verbose: boolean) => BRIDGE_KEYS.map((k) => ({ key: k, ...formatBridgeRow(k, snapshot, verbose) }));
+
 /** Formats a structured bridge status snapshot as Markdown for `/agy-status`. */
 export function formatStatusMarkdown(snapshot: AgyStatusSnapshot, options?: AgyStatusFormatOptions): string {
-  const verbose = options?.verbose === true, alerts = collectAlerts(snapshot);
-  const lines: string[] = ["## Antigravity Status", ""];
-  if (alerts.length > 0) lines.push("> **Alerts**", ...alerts.map((a) => `> - ${a.prefix} (\`${a.tag}\`${a.subtag ? `, ${a.subtag}` : ""}): ${a.body}`), "");
-  lines.push(...mdTable(["Runtime", "Value"], buildRuntimeRows(snapshot, true)));
+  const verbose = options?.verbose === true, alerts = alertRows(snapshot, true), lines = ["## Antigravity Status", "", ...(alerts.length > 0 ? ["> **Alerts**", ...alerts, ""] : []), ...mdTable(["Runtime", "Value"], buildRuntimeRows(snapshot, true))];
   if (snapshot.session) lines.push("", `### Current Session (\`${snapshot.session.sessionID}\`)`, ...buildSessionRows(snapshot.session, verbose, true).map(([l, v]) => `- **${l}**: ${v}`));
-  lines.push("", "### Bridges", ...mdTable(["Bridge", "Status", "Details"], BRIDGE_KEYS.map((k) => { const r = formatBridgeRow(k, snapshot, verbose); return [r.label, r.status, r.detail]; })));
-  if (verbose) lines.push("", "### Diagnostics", ...mdTable(["Item", "Value"], buildDiagnosticRows(snapshot, true)));
+  lines.push("", "### Bridges", ...mdTable(["Bridge", "Status", "Details"], bridgeRows(snapshot, verbose).map((r) => [r.label, r.status, r.detail]))); if (verbose) lines.push("", "### Diagnostics", ...mdTable(["Item", "Value"], buildDiagnosticRows(snapshot, true)));
   return scrubSecrets(lines.join("\n"));
 }
 
 /** Formats a structured bridge status snapshot as aligned plain text for TUI dialogs and plain callers. */
 export function formatStatusPlain(snapshot: AgyStatusSnapshot, options?: AgyStatusFormatOptions): string {
-  const verbose = options?.verbose === true, alerts = collectAlerts(snapshot), sections: string[] = [];
-  if (alerts.length > 0) sections.push(["Alerts", ...alerts.map((a) => `${a.prefix} [${a.tag}${a.subtag ? ` ${a.subtag}` : ""}]: ${a.body}`)].join("\n"));
-  sections.push(alignRows(buildRuntimeRows(snapshot, false)).join("\n"));
+  const verbose = options?.verbose === true, alerts = alertRows(snapshot, false), sections: string[] = alerts.length > 0 ? [["Alerts", ...alerts].join("\n")] : []; sections.push(alignRows(buildRuntimeRows(snapshot, false)).join("\n"));
   if (snapshot.session) sections.push(alignRows(buildSessionRows(snapshot.session, verbose, false)).join("\n"));
-  sections.push(["Bridges", ...alignRows(BRIDGE_KEYS.map((k) => {
-    const r = formatBridgeRow(k, snapshot, verbose);
-    return [k === "forwardedMcp" ? "Forwarded" : r.label, r.status === "disabled" && r.detail === "none" ? "disabled" : `${r.status} (${r.detail})`] as const;
-  }))].join("\n"));
+  sections.push(["Bridges", ...alignRows(bridgeRows(snapshot, verbose).map((r) => [r.key === "forwardedMcp" ? "Forwarded" : r.label, r.status === "disabled" && r.detail === "none" ? "disabled" : `${r.status} (${r.detail})`] as const))].join("\n"));
   if (verbose) sections.push(["Diagnostics", ...alignRows(buildDiagnosticRows(snapshot, false))].join("\n"));
   return scrubSecrets(sections.join("\n\n"));
 }

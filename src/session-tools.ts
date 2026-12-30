@@ -1,6 +1,6 @@
 import type { AcpPermissionRequestParams, AcpSessionUpdate } from "./acp-client.js";
 import { scrubSecrets } from "./binary.js";
-import { isSensitiveResource } from "./security.mjs";
+import { isSensitiveResource, mightContainSecret } from "./security.mjs";
 import { canonicalizePluginMcpToolName, isCodeModeToolName } from "./session-permissions.js";
 
 export const GENERIC_CALL_MCP_TITLE_RE = /^(?:run\s+)?call[_\s-]?mcp[_\s-]?tool$/i;
@@ -357,11 +357,9 @@ function appendTruncSuffix(text: string, maxChars: number, suffix: string, force
 }
 
 export function serializeCappedToolInput(normalized: unknown, options?: { readonly scrub?: boolean; readonly maxChars?: number }): string {
-  const max = Math.max(0, Math.trunc(options?.maxChars ?? DEFAULT_TOOL_INPUT_MAX_CHARS));
-  const shouldScrub = options?.scrub ?? true;
-  const input = normalized ?? {};
+  const max = Math.max(0, Math.trunc(options?.maxChars ?? DEFAULT_TOOL_INPUT_MAX_CHARS)), shouldScrub = options?.scrub ?? true, input = normalized ?? {};
   const initial = JSON.stringify(input) ?? "{}";
-  if (initial.length <= max && (!shouldScrub || scrubSecrets(initial) === initial)) return initial;
+  if (initial.length <= max && (!shouldScrub || !mightContainSecret(initial))) return initial;
   let current: unknown = shouldScrub ? mapStrings(input, (s) => scrubSecrets(preCapStringForScrub(s, max))) : input;
   let raw = shouldScrub ? (JSON.stringify(current) ?? "{}") : initial;
   if (raw.length <= max) return raw;
@@ -371,11 +369,7 @@ export function serializeCappedToolInput(normalized: unknown, options?: { readon
   let json = JSON.stringify(current) ?? "{}";
   if (json.length <= max) return json;
   const nextCap = Math.max(64, Math.floor(firstCap * (max / json.length) * 0.75));
-  if (nextCap < firstCap) {
-    current = capTo(nextCap);
-    json = JSON.stringify(current) ?? "{}";
-    if (json.length <= max) return json;
-  }
+  if (nextCap < firstCap) { current = capTo(nextCap); if ((json = JSON.stringify(current) ?? "{}").length <= max) return json; }
   raw = json;
   let pLen = Math.max(0, Math.min(raw.length, max - 32)), out = JSON.stringify({ truncated: true, preview: raw.slice(0, pLen) });
   while (out.length > max && pLen > 0) out = JSON.stringify({ truncated: true, preview: raw.slice(0, (pLen = Math.max(0, pLen - Math.max(1, out.length - max)))) });

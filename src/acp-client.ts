@@ -500,9 +500,12 @@ export class AcpProcess {
     return res;
   }
 
-  newSession = (cwd: string, meta?: Record<string, unknown>, signal?: AbortSignal) => this.request("session/new", { cwd, mcpServers: this.options.mcpServers ?? [], ...(meta && Object.keys(meta).length > 0 ? { _meta: meta } : {}) }, 30_000, signal);
-  resumeSession = (sessionId: string, cwd: string, meta?: Record<string, unknown>, signal?: AbortSignal) => this.request("session/resume", { sessionId, cwd, mcpServers: this.options.mcpServers ?? [], ...(meta && Object.keys(meta).length > 0 ? { _meta: meta } : {}) }, 20_000, signal);
-  forkSession = (sessionId: string, cwd: string, meta?: Record<string, unknown>, signal?: AbortSignal) => this.request("session/fork", { sessionId, cwd, mcpServers: this.options.mcpServers ?? [], ...(meta && Object.keys(meta).length > 0 ? { _meta: meta } : {}) }, 20_000, signal);
+  private sessionRpc(method: string, base: Record<string, unknown>, cwd: string, meta: Record<string, unknown> | undefined, timeoutMs: number, signal?: AbortSignal) {
+    return this.request(method, { ...base, cwd, mcpServers: this.options.mcpServers ?? [], ...(meta && Object.keys(meta).length > 0 ? { _meta: meta } : {}) }, timeoutMs, signal);
+  }
+  newSession = (cwd: string, meta?: Record<string, unknown>, signal?: AbortSignal) => this.sessionRpc("session/new", {}, cwd, meta, 30_000, signal);
+  resumeSession = (sessionId: string, cwd: string, meta?: Record<string, unknown>, signal?: AbortSignal) => this.sessionRpc("session/resume", { sessionId }, cwd, meta, 20_000, signal);
+  forkSession = (sessionId: string, cwd: string, meta?: Record<string, unknown>, signal?: AbortSignal) => this.sessionRpc("session/fork", { sessionId }, cwd, meta, 20_000, signal);
   setModel = (sessionId: string, modelId: string, signal?: AbortSignal) => this.request("session/set_model", { sessionId, modelId }, 10_000, signal);
   setConfigOption = (sessionId: string, configId: string, value: string, signal?: AbortSignal) => this.request("session/set_config_option", { sessionId, configId, value }, 10_000, signal);
   prompt = (sessionId: string, prompt: readonly AcpContentBlock[], options?: { readonly signal?: AbortSignal; readonly timeoutMs?: number }): Promise<AcpPromptResult> =>
@@ -510,8 +513,12 @@ export class AcpProcess {
   notifyCancel = (sessionId: string): void => this.notify("session/cancel", { sessionId });
   closeSession = (sessionId: string, timeoutMs = 5_000) => this.request("session/close", { sessionId }, timeoutMs).catch(() => false);
 
+  private effectiveEnv() {
+    return this.options.env ? { ...process.env, ...this.options.env } : process.env;
+  }
+
   async authenticateIfConfigured(authMethod?: string): Promise<boolean> {
-    const env = this.options.env ? { ...process.env, ...this.options.env } : process.env;
+    const env = this.effectiveEnv();
     const methodId = resolveExplicitAcpAuthMethod(env, authMethod ?? this.options.authMethod);
     if (!methodId) return false;
     await this.authenticate(methodId);
@@ -527,7 +534,7 @@ export class AcpProcess {
   }
 
   async authenticate(explicitMethodId?: string): Promise<any | undefined> {
-    const env = this.options.env ? { ...process.env, ...this.options.env } : process.env;
+    const env = this.effectiveEnv();
     const methodId = explicitMethodId ?? resolveExplicitAcpAuthMethod(env, this.options.authMethod) ?? "oauth-personal";
     if (this._authMethods && this._authMethods.length > 0 && !this._authMethods.some((m) => m.id === methodId)) {
       throw new Error(`ACP auth method "${methodId}" is unavailable (available: ${this._authMethods.map((m) => m.id).join(", ")})`);

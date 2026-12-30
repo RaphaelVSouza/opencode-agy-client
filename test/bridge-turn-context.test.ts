@@ -10472,4 +10472,39 @@ describe("session bridge performance dedupe regressions", () => {
       }
     });
   });
+
+  test("recordModelContextLimit resolves variant acpModelId via the base-id index and updates context limit", async () => {
+    await withTempDir("agy-context-limit-variant-", async (directory) => {
+      const bridge = minimalTrackedBridge(directory, createStorage());
+      const catalog = buildModelCatalog({
+        models: { currentModelId: "gemini-4-neon-high", availableModels: ["low", "high"].map((level) => ({ modelId: `gemini-4-neon-${level}`, name: "gemini-4-neon" })) },
+        configOptions: [
+          { id: "model", currentValue: "gemini-4-neon", options: [{ value: "gemini-4-neon", name: "gemini-4-neon" }] },
+          { id: "thought_level", currentValue: "high", options: ["low", "high"].map((value) => ({ value, name: value })) },
+        ],
+      });
+      // SAFETY: test drives private catalog index and context-limit map directly.
+      const anyBridge = bridge as any;
+      anyBridge.replaceCatalog(catalog);
+      anyBridge.recordModelContextLimit("gemini-4-neon-high", 1_000_000);
+      expect([anyBridge.contextLimitsByModel.get("gemini-4-neon"), bridge.getModels().find((m) => m.id === "gemini-4-neon")?.contextLimit]).toEqual([1_000_000, 1_000_000]);
+    });
+  });
+
+  test("invalidateManualSkillsCache forces a fresh skill.list query on the next session check", async () => {
+    await withTempDir("agy-manual-skills-reinvalidate-", async (root) => {
+      let calls = 0;
+      const bridge = minimalTrackedBridge(root, createStorage(), { skills: true }, {
+        skill: { list: async () => (++calls, { data: [{ id: "manual-only", description: "Manual skill", autoinvoke: false, path: path.join(root, "SKILL.md") }] }) },
+      });
+      // SAFETY: test exercises the private manual-skills cache check directly.
+      const anyBridge = bridge as any;
+      expect(await anyBridge.hasManualOpenCodeSkillsCached(root)).toBe(true);
+      expect(await anyBridge.hasManualOpenCodeSkillsCached(root)).toBe(true);
+      expect(calls).toBe(1);
+      bridge.invalidateManualSkillsCache();
+      expect(await anyBridge.hasManualOpenCodeSkillsCached(root)).toBe(true);
+      expect(calls).toBe(2);
+    });
+  });
 });

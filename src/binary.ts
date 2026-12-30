@@ -122,17 +122,14 @@ const shimDiagnostic = (shimPath: string): AgyBinaryDiagnostic => ({
 });
 const binaryErrorDiagnostic = (err: unknown): AgyBinaryDiagnostic => ({ path: null, error: err instanceof Error ? err.message : String(err) });
 
+const pathDirs = (env: NodeJS.ProcessEnv): string[] => (env.PATH ?? env.Path ?? "").split(path.delimiter).map((e) => e.trim().replace(/^"(.*)"$/, "$1")).filter(Boolean);
+
 function windowsPathDirs(env: NodeJS.ProcessEnv): string[] {
-  const dirs: string[] = [];
-  const seenDirs = new Set<string>();
-  for (const dirEntry of (env.PATH ?? env.Path ?? "").split(path.delimiter)) {
-    const dir = dirEntry.trim().replace(/^"(.*)"$/, "$1");
-    if (!dir) continue;
-    const normalized = path.normalize(dir);
-    const dedupKey = (normalized.replace(/[\\/]+$/, "") || normalized).toLowerCase();
+  const dirs: string[] = [], seenDirs = new Set<string>();
+  for (const dir of pathDirs(env)) {
+    const normalized = path.normalize(dir), dedupKey = (normalized.replace(/[\\/]+$/, "") || normalized).toLowerCase();
     if (seenDirs.has(dedupKey)) continue;
-    seenDirs.add(dedupKey);
-    dirs.push(dir);
+    seenDirs.add(dedupKey); dirs.push(dir);
   }
   return dirs;
 }
@@ -145,7 +142,7 @@ function windowsAgyExtensions(env: NodeJS.ProcessEnv): string[] {
 
 /** Ordered PATH candidate tiers so native executables short-circuit before shims and PATHEXT fan-out. */
 function agyPathSearchPlan(env: NodeJS.ProcessEnv, isWin: boolean): { readonly nativeTiers: string[][]; readonly shimTier: string[] } {
-  if (!isWin) return { nativeTiers: [(env.PATH ?? env.Path ?? "").split(path.delimiter).map((e) => e.trim().replace(/^"(.*)"$/, "$1")).filter(Boolean).map((d) => path.join(d, "agy"))], shimTier: [] };
+  if (!isWin) return { nativeTiers: [pathDirs(env).map((d) => path.join(d, "agy"))], shimTier: [] };
   const exts = windowsAgyExtensions(env), isShimExt = (ext: string) => ext === ".cmd" || ext === ".bat" || ext === ".ps1";
   const otherExts = exts.filter((ext) => ext !== ".exe" && !isShimExt(ext)), shimExts = exts.filter(isShimExt), dirs = windowsPathDirs(env);
   const expand = (names: readonly string[]) => dirs.flatMap((dir) => names.map((name) => path.join(dir, name)));
