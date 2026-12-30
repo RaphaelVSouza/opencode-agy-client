@@ -10,9 +10,9 @@ import {
   type AgySettingsChangedEvent, type AgySettingsErrorCode, type AgySettingsOverrides,
   type AgySettingsSnapshot, type AgyTuiSettings, type AgyUpdateSettingsInput,
 } from "./rpc.js";
-import { AGY_RPC_EVENT_TYPES, AUTH_METHODS, BLOCK_KINDS, MCP_STATUSES, MCP_TYPES, QUOTA_BRIDGE_TOKEN_MIN_LENGTH, SETTINGS_ERROR_CODES } from "./rpc-events.js";
+import { AGY_RPC_EVENT_TYPES, AUTH_METHODS, BLOCK_KINDS, MCP_STATUSES, MCP_TYPES, QUOTA_BRIDGE_PORT_ENV, QUOTA_BRIDGE_TOKEN_ENV, QUOTA_BRIDGE_TOKEN_MIN_LENGTH, SETTINGS_ERROR_CODES } from "./rpc-events.js";
 
-export { QUOTA_BRIDGE_TOKEN_MIN_LENGTH };
+export { QUOTA_BRIDGE_PORT_ENV, QUOTA_BRIDGE_TOKEN_ENV, QUOTA_BRIDGE_TOKEN_MIN_LENGTH };
 export type { AgyBlockState };
 
 export interface AgyTuiOptions { readonly enabled: boolean; readonly commands: boolean; readonly quotaIndicator: "auto" | boolean; readonly sidebar: boolean; }
@@ -28,8 +28,6 @@ const QUOTA_PLUGIN_PATTERN = /opencode-quota/i;
 const TOS_DISABLED_PATTERN = /terms of service|account disabled|\btos\b|violation/i;
 const COOLDOWN_PAUSE_PATTERN = /cooldown|paused|rate.?limit|429|resource_exhausted/i;
 
-export const QUOTA_BRIDGE_PORT_ENV = "OPENCODE_AGY_QUOTA_BRIDGE_PORT";
-export const QUOTA_BRIDGE_TOKEN_ENV = "OPENCODE_AGY_QUOTA_BRIDGE_TOKEN";
 export const TOS_DISABLED_MESSAGE = "Google disabled Antigravity on this account for a Terms of Service violation.";
 export const AUTO_UPDATE_TOAST_MESSAGES = { on: "Automatic update checks are on.", off: "Automatic update checks are off." } as const;
 
@@ -800,11 +798,11 @@ export function buildMcpServerPickerItems(availableServers: readonly AgyAvailabl
   }));
 }
 
-export const resolveQuotaBridgeTokenState = (info: AgyQuotaBridgeTokenInfo) => {
+const resolveQuotaBridgeTokenState = (info: AgyQuotaBridgeTokenInfo) => {
   const masked = info.masked || "••••••••";
   return info.readOnly ? { kind: "env" as const, masked } : info.source === "storage" ? { kind: "stored" as const, masked } : { kind: "auto" as const };
 };
-export const resolveQuotaBridgePortState = (info: AgyQuotaBridgePortInfo) =>
+const resolveQuotaBridgePortState = (info: AgyQuotaBridgePortInfo) =>
   info.readOnly ? ("env" as const) : info.source === "storage" ? ("stored" as const) : ("auto" as const);
 
 function formatQuotaBridgeStatusDescription(field: "token" | "port", state: "env" | "stored" | "auto", surface: "tui" | "gui", detail: { readonly masked?: string; readonly configured?: boolean; readonly port?: number } = {}): string {

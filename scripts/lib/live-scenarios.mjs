@@ -15,6 +15,7 @@ import {
   truncate,
   unwrapRpcOutput,
 } from "./isolated-opencode.mjs";
+import { BARE_PLUGIN_TOOL_NONCE } from "./fixture-bare-plugin/index.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const DEFAULT_TIMEOUT_MS = 60_000;
@@ -24,7 +25,6 @@ const FIXTURE_MCP_FORWARD_SERVER = "fixture-mcp-forward";
 const FIXTURE_MCP_FORWARD_NONCE_FILE_NAME = "fixture-mcp-forward-nonce.txt";
 const FIXTURE_MCP_WRITE_NONCE = "FIXTURE-WRITE-OK";
 const FIXTURE_MCP_OP_NONCE = "FIXTURE-OP-OK";
-const BARE_PLUGIN_TOOL_NONCE = "BARE-PLUGIN-TOOL-OK";
 const SOLID_RED_PNG_DATA_URI = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEklEQVR4nGP4z8CAFWEXHbQSACj/P8Fu7N9hAAAAAElFTkSuQmCC";
 const NO_LLM_SCENARIOS = new Set(["bootstrap", "quota-bridge", "rune-ui", "tui-ui"]);
 const UI_SCENARIO_NAMES = ["rune-ui", "tui-ui"];

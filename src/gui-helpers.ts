@@ -3,6 +3,7 @@
  */
 
 import { type AgyAvailableMcpServer, type AgyGuiQuotaPillSetting, type AgyQuotaBridgePortInfo, type AgyQuotaBridgeTokenInfo } from "./rpc.js";
+import { AGY_RPC_ID } from "./rpc-events.js";
 import {
   buildMcpServerRowModels,
   classifyQuotaModel,
@@ -25,7 +26,7 @@ import {
 
 type ComposerPillTone = "success" | "warning" | "danger" | "accent";
 export type IconName = string;
-export const GUI_PROVIDER_ID = "agy-client";
+export const GUI_PROVIDER_ID = AGY_RPC_ID;
 
 export interface GuiComposerPillInput {
   readonly providerID?: string;

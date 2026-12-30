@@ -51,7 +51,7 @@ const QUOTA_FAILURE_PATTERNS = [
   /No Antigravity quota data available/i,
 ];
 
-export const QUOTA_SUCCESS_PATTERNS = [
+const QUOTA_SUCCESS_PATTERNS = [
   /Antigravity quota (?:check )?is paused/i,
   /paused during cooldown/i,
   /Antigravity (?:global )?cooldown is active/i,
@@ -207,7 +207,7 @@ function findExistingTuiTestDir(tuiRunnerDir) {
   return candidates.find((dir) => existsSync(path.join(dir, "node_modules", "@microsoft", "tui-test", "package.json")));
 }
 
-export function computeDeltaText(beforeText, currentText) {
+function computeDeltaText(beforeText, currentText) {
   if (typeof currentText !== "string" || currentText.length === 0) return "";
   if (typeof beforeText !== "string" || beforeText.length === 0) return currentText;
   if (currentText.length > beforeText.length && currentText.startsWith(beforeText)) return currentText.slice(beforeText.length);

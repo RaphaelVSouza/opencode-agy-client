@@ -6,10 +6,9 @@ import {
   closeNodeHttpServer, isAllowedLoopbackOrigin, isLoopbackHostHeader, listenLoopback,
   sha256, verifyBearerAuthorization, writeJsonHttpResponse,
 } from "./mcp-http.js";
-import { QUOTA_BRIDGE_TOKEN_MIN_LENGTH } from "./rpc-events.js";
+import { QUOTA_BRIDGE_PORT_ENV, QUOTA_BRIDGE_TOKEN_ENV, QUOTA_BRIDGE_TOKEN_MIN_LENGTH } from "./rpc-events.js";
 
-export const QUOTA_BRIDGE_PORT_ENV = "OPENCODE_AGY_QUOTA_BRIDGE_PORT";
-export const QUOTA_BRIDGE_TOKEN_ENV = "OPENCODE_AGY_QUOTA_BRIDGE_TOKEN";
+export { QUOTA_BRIDGE_PORT_ENV, QUOTA_BRIDGE_TOKEN_ENV };
 
 interface QuotaV1PercentRow {
   readonly kind: "percent";
