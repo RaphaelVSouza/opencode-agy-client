@@ -7,6 +7,7 @@ import { editDistance, formatError, hasNonDriveColon, isPathInsideRoot, isSensit
 import { deriveSafeShellSavePattern, isUnsafeWorkspacePath } from "../src/session-permissions.js";
 import { requestPinnedTarget } from "../src/code-mode-mcp.mjs";
 import { resolveCodeModeMcpTargets } from "../src/code-mode-config.js";
+import { scrubUnknownValueBounded, serializeCappedToolInput } from "../src/session-tools.js";
 
 const REF_SENSITIVE_QUERY_WORDS = new Set(["token", "secret", "password", "passwd", "pwd", "key", "signature", "sig", "credential", "credentials", "auth", "authorization", "apikey", "jwt", "bearer"]);
 const refIsSensitiveQueryName = (name: string) =>
@@ -1742,5 +1743,36 @@ describe("B27, B28, and B29 shell save pattern regression fixes", () => {
   ];
   test.each(b29Cases)("B29: deriveSafeShellSavePattern handles %s", (command, expected) => {
     expect(deriveSafeShellSavePattern(command, cwd)).toBe(expected);
+  });
+
+  test("serializeCappedToolInput and scrubUnknownValueBounded redact sensitive object keys without false positives", () => {
+    const input = {
+      cookie: "sid=abc123",
+      authorization: "Basic dXNlcjpwYXNz",
+      "proxy-authorization": "Basic cHJveHk6cGFzcw==",
+      accessToken: "tok-123",
+      clientSecret: "sec-456",
+      token: ["a", "b"],
+      password: 12345,
+      sort_key: "name",
+      primary_key: "id",
+      next_page_token: "cursor-1",
+      pwd: "/home/user",
+    };
+    const serialized = serializeCappedToolInput(input);
+    const parsed = JSON.parse(serialized);
+    expect(parsed.cookie).toBe("[REDACTED]");
+    expect(parsed.authorization).toBe("[REDACTED]");
+    expect(parsed["proxy-authorization"]).toBe("[REDACTED]");
+    expect(parsed.accessToken).toBe("[REDACTED]");
+    expect(parsed.clientSecret).toBe("[REDACTED]");
+    expect(parsed.token).toBe("[REDACTED]");
+    expect(parsed.password).toBe("[REDACTED]");
+    expect(parsed.sort_key).toBe("name");
+    expect(parsed.primary_key).toBe("id");
+    expect(parsed.next_page_token).toBe("cursor-1");
+    expect(parsed.pwd).toBe("/home/user");
+    expect(input.cookie).toBe("sid=abc123");
+    expect(scrubUnknownValueBounded({ cookie: "a=b", sort_key: "asc" })).toEqual({ cookie: "[REDACTED]", sort_key: "asc" });
   });
 });

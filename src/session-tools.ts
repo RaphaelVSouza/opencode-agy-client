@@ -301,7 +301,20 @@ export function buildCodeModeInstructionBlock(proxiedNames: readonly string[], o
   return `Prefer the \`code\` MCP server's \`execute\` tool for read-only discovery (tools.glob, tools.grep, tools.read for 2+ files or large-file filtering, tools.webfetch / global fetch(url, init?)).${oc}${ws}${px} Use await search({ query?, server?, namespace?, tool?, includeSchema?, offset?, limit? }) for built-in ("builtin"), OpenCode ("opencode"), and proxied tools, then await tools.<server>.<tool>(args). Send plain JavaScript without markdown code fences or JSON wrappers. Batch independent calls with Promise.allSettled; return a compact summary (target under 9 KB inline). If a large web/MCP result is truncated to a file, read it with native read_file (line ranges or ByteOffset) before re-running. \`execute\` takes \`timeout\` (ms, default 120000; expiry continues in the background) and \`background: true\`. Background jobs notify via <background-result kind="codemode">, can be awaited with \`wait({ jobId?, timeoutMs? })\` (suppressing the duplicate notification), or stopped with \`cancel({ jobId })\`. Do not poll, sleep, or re-run. No timers (setTimeout) or eval. Use native read for one small file and native shell for external binaries or file-modifying commands.`;
 }
 
-function mapStrings(value: unknown, fn: (s: string) => string, depth = 0, seen = new WeakSet<object>()): unknown {
+const SENSITIVE_KEY_EXACT = new Set([
+  "password", "passwd", "token", "secret", "apikey", "api_key", "access_key", "private_key",
+  "client_secret", "authorization", "proxy_authorization", "x_api_key", "cookie", "set_cookie",
+  "credential", "credentials",
+]);
+const SENSITIVE_KEY_SUFFIX_RE = /(?:^|_)(?:password|passwd|secret|credential|credentials|authorization|cookie)$/;
+const SENSITIVE_KEY_QUALIFIED_RE = /(?:^|_)(?:api|access|private|auth|bearer|refresh|session|id|csrf|oauth|client|signing|encryption|master|webhook|jwt)_(?:key|token)$/;
+
+function isSensitiveObjectKey(key: string): boolean {
+  const normalized = key.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "");
+  return SENSITIVE_KEY_EXACT.has(normalized) || SENSITIVE_KEY_SUFFIX_RE.test(normalized) || SENSITIVE_KEY_QUALIFIED_RE.test(normalized);
+}
+
+function mapStrings(value: unknown, fn: (s: string) => string, depth = 0, seen = new WeakSet<object>(), redactSensitiveKeys = false): unknown {
   if (typeof value === "string") return fn(value);
   if (!value || typeof value !== "object") return value;
   if (depth >= 32 || seen.has(value)) return "[truncated]";
@@ -310,7 +323,7 @@ function mapStrings(value: unknown, fn: (s: string) => string, depth = 0, seen =
     if (Array.isArray(value)) {
       let out: unknown[] | undefined;
       for (let i = 0; i < value.length; i++) {
-        const next = mapStrings(value[i], fn, depth + 1, seen);
+        const next = mapStrings(value[i], fn, depth + 1, seen, redactSensitiveKeys);
         if (next !== value[i] && !out) out = value.slice();
         if (out) out[i] = next;
       }
@@ -321,7 +334,8 @@ function mapStrings(value: unknown, fn: (s: string) => string, depth = 0, seen =
     for (let i = 0; i < entries.length; i++) {
       const [k, v] = entries[i];
       const mappedKey = fn(k);
-      const next = mapStrings(v, fn, depth + 1, seen);
+      const shouldRedactValue = redactSensitiveKeys && v !== null && v !== undefined && !(typeof v === "string" && v.trim().length === 0) && isSensitiveObjectKey(k);
+      const next = shouldRedactValue ? "[REDACTED]" : mapStrings(v, fn, depth + 1, seen, redactSensitiveKeys);
       if (!out && (mappedKey !== k || next !== v)) out = entries.slice(0, i);
       if (out) out.push([mappedKey, next]);
     }
@@ -332,7 +346,7 @@ function mapStrings(value: unknown, fn: (s: string) => string, depth = 0, seen =
 }
 
 /** Scrubs secrets across a structured value while bounding oversized strings via head+tail pre-capping. */
-export const scrubUnknownValueBounded = (value: unknown): unknown => mapStrings(value, scrubAndTruncateToolOutput);
+export const scrubUnknownValueBounded = (value: unknown): unknown => mapStrings(value, scrubAndTruncateToolOutput, 0, new WeakSet(), true);
 
 function preCapStringForScrub(value: string, cap: number): string {
   const limit = cap + SCRUB_BOUNDARY_MARGIN_CHARS;
@@ -350,10 +364,8 @@ export function serializeCappedToolInput(normalized: unknown, options?: { readon
   const max = Math.max(0, Math.trunc(options?.maxChars ?? DEFAULT_TOOL_INPUT_MAX_CHARS));
   const shouldScrub = options?.scrub ?? true;
   const input = normalized ?? {};
-  const initial = JSON.stringify(input) ?? "{}";
-  if (initial.length <= max && (!shouldScrub || scrubSecrets(initial) === initial)) return initial;
-  let current: unknown = shouldScrub ? mapStrings(input, (s) => scrubSecrets(preCapStringForScrub(s, max))) : input;
-  let raw = shouldScrub ? (JSON.stringify(current) ?? "{}") : initial;
+  let current: unknown = shouldScrub ? mapStrings(input, (s) => scrubSecrets(preCapStringForScrub(s, max)), 0, new WeakSet(), true) : input;
+  let raw = JSON.stringify(current) ?? "{}";
   if (raw.length <= max) return raw;
   const capTo = (cap: number) => mapStrings(current, (s) => appendTruncSuffix(s, cap, "...[truncated]"));
   const firstCap = Math.max(256, Math.min(4_096, Math.floor(max * 0.75)));
