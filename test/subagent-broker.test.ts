@@ -493,17 +493,21 @@ describe("SubagentBroker node tests", () => {
     await withBrokerHarness(async (harness) => {
       const childID = "writable-child";
       const saved = { action: "read", resource: "docs/**", effect: "allow" };
-      const denial = { action: "edit", resource: "protected/**", effect: "deny" };
+      const childDeny = { action: "edit", resource: "docs/private/**", effect: "deny" };
+      const parentRules = [
+        { action: "edit", resource: "protected/**", effect: "deny" },
+        { action: "edit", resource: "docs/**", effect: "allow" },
+      ];
       seedResumeChild(harness, childID, "previous-run", {
         agent: "general",
-        state: { agent: "general", permissions: [saved], time: { idle: Date.now() } },
+        state: { agent: "general", permissions: [saved, childDeny], time: { idle: Date.now() } },
       });
-      harness.sessions.get("p1")!.permissions = [denial];
+      harness.sessions.get("p1")!.permissions = parentRules;
 
       for (const description of ["Continue reading", "Check the docs"]) {
         const result = await callSubagentTool(harness, "run", { description, prompt: description, sessionID: childID });
         expect(result).toMatchObject({ ok: true });
-        expect(harness.sessions.get(childID)?.permissions).toEqual([saved, denial]);
+        expect(harness.sessions.get(childID)?.permissions).toEqual([saved, ...parentRules, childDeny]);
         await waitForCondition(() => !harness.broker.hasActiveRuns("p1"));
       }
       expect(harness.sessionUpdateCalls.filter((input) => input.permissions)).toHaveLength(1);
@@ -683,10 +687,12 @@ describe("SubagentBroker node tests", () => {
     }
   });
 
-  test("restoreInterruptedRuns resumes a persisted compatible child run", async () => {
+  test("restoreInterruptedRuns resumes a persisted compatible child run with current parent denials", async () => {
     await withBrokerHarness(async (harness) => {
       const childSessionID = "resume-positive";
       seedResumeChild(harness, childSessionID, "resume-positive-run");
+      const denial = { action: "edit", resource: "protected/**", effect: "deny" };
+      harness.sessions.get("p1")!.permissions = [denial];
       const storageKey = seedInterruptedRuns(harness, harness.broker, [{ runID: "resume-positive-run", childSessionID, description: "resumed task" }]);
       await harness.broker.restoreInterruptedRuns();
       await yieldTick();
@@ -697,6 +703,7 @@ describe("SubagentBroker node tests", () => {
       expect(harness.store.has(storageKey)).toBe(false);
       const child = harness.sessions.get(childSessionID) as ChildState | undefined;
       expect(child).toBeDefined();
+      expect(child!.permissions).toEqual([denial]);
       expect(Array.isArray(child!.messages)).toBe(true);
       expect(child!.messages.some((message: any) => message?.type === "assistant")).toBe(true);
     });

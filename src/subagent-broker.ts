@@ -2107,7 +2107,12 @@ export class SubagentBroker {
           const resumeText = awaitingBackground && isShutdown
             ? "[OpenCode server restarted; previous background jobs were terminated. Check current state, re-run any unfinished background work, and complete your subagent task.]"
             : "[OpenCode plugin reloaded; continue your subagent task from where you left off.]";
-          try { if (typeof this.ctx.session.synthetic === "function") await this.ctx.session.synthetic({ sessionID: childSessionID, text: resumeText, description: "opencode-agy-client subagent reload resume", delivery: "queue", resume: true }); else await this.ctx.session.prompt({ sessionID: childSessionID, text: resumeText, delivery: "steer" }); }
+          try {
+            await this.syncParentDenials(parent, latestChild ?? child);
+            if (itemInvalidated({ afterClaim: true }) || run.controller.signal.aborted || run.childSettled) { this.finishRun(run); if (this.disposed) return; dropItem(item); continue; }
+            if (typeof this.ctx.session.synthetic === "function") await this.ctx.session.synthetic({ sessionID: childSessionID, text: resumeText, description: "opencode-agy-client subagent reload resume", delivery: "queue", resume: true });
+            else await this.ctx.session.prompt({ sessionID: childSessionID, text: resumeText, delivery: "steer" });
+          }
           catch { this.reloadCancelledChildren.delete(childSessionID); this.finishRun(run); await this.persistReloadCancelledChildren(); dropItem(item); continue; }
           if (itemInvalidated({ afterClaim: true }) || run.controller.signal.aborted || run.childSettled) { this.finishRun(run); if (this.disposed) return; dropItem(item); continue; }
           dropItem(item, { preserveReloadCancellation: true });
@@ -2270,17 +2275,8 @@ export class SubagentBroker {
       let child: SessionInfo, priorAssistantCount = 0;
       if (run.continueSessionID) {
         child = await this.verifyOwnedChildSession(run.parentSessionID, run.continueSessionID, run);
-        const savedPermissions = Array.isArray(child.permissions) ? child.permissions : [];
-        // OpenCode evaluates the last matching rule. Keep child rules, but let current parent denials take precedence.
-        if (parentPermissions.some((rule) => rule.effect === "deny") &&
-            !isDeepStrictEqual(savedPermissions.slice(-parentPermissions.length), parentPermissions)) {
-          const childRules = savedPermissions.filter((saved) => !parentPermissions.some((rule) => isDeepStrictEqual(saved, rule)));
-          const updated = await this.withTimeout(this.ctx.session.update({
-            sessionID: child.id, permissions: [...childRules, ...parentPermissions],
-          }).then(() => true), CHILD_SETTLE_MS);
-          if (!updated) throw new SubagentFailure("CHILD_FAILED", "Could not synchronize parent permissions before continuing the subagent");
-          this.throwIfAborted(run);
-        }
+        await this.syncParentDenials(parent, child);
+        this.throwIfAborted(run);
         priorAssistantCount = scanLatestAssistant((await this.ctx.session.context({ sessionID: child.id }).catch(() => [])) as any[], 0).assistantCount;
       } else {
         child = await this.ctx.session.create({
@@ -2308,6 +2304,25 @@ export class SubagentBroker {
       if (run.childSessionID && !run.childSettled) await this.settleChild(run).catch(() => {});
       throw error;
     }
+  }
+
+  private async syncParentDenials(parent: SessionInfo, child: SessionInfo): Promise<void> {
+    const rules = Array.isArray(parent.permissions) ? parent.permissions : [];
+    if (!rules.some((rule) => rule.effect === "deny")) return;
+    const saved = Array.isArray(child.permissions) ? child.permissions : [];
+    const childRules = saved.filter((rule) => !rules.some((parentRule) => isDeepStrictEqual(rule, parentRule)));
+    // The last match wins. Parent rules take precedence over child allows, and child-only denials stay in force.
+    const permissions = [
+      ...childRules.filter((rule) => rule.effect !== "deny"),
+      ...rules,
+      ...childRules.filter((rule) => rule.effect === "deny"),
+    ];
+    if (isDeepStrictEqual(saved, permissions)) return;
+    const updated = await this.withTimeout(
+      Promise.resolve(this.ctx.session.update({ sessionID: child.id, permissions })).then(() => true),
+      CHILD_SETTLE_MS,
+    );
+    if (!updated) throw new SubagentFailure("CHILD_FAILED", "Could not synchronize parent permissions before continuing the subagent");
   }
 
   private lookupAllowedTarget(agentName: string, subagents: ReadonlyMap<string, SubagentTarget>): SubagentTarget {
