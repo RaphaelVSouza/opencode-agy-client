@@ -742,14 +742,30 @@ function isMcpServerEnabled(allow: readonly string[], deny: readonly string[], s
   return scope === "codeMode" ? !allow.some((x) => x.trim().length > 0) : false;
 }
 
-export function toggleMcpServerAccess(allow: readonly string[], deny: readonly string[], serverName: string, enabled: boolean, scope: "codeMode" | "mcpForward"): { readonly allow: string[]; readonly deny: string[] } {
+const CODE_MODE_PLUGIN_TOOL_SENTINEL = "opencode-plugin-tools";
+
+function appendOtherKnownServersToDeny(nextDeny: string[], knownServers: readonly string[] | undefined, excluded?: string): void {
+  if (!knownServers?.length) return;
+  const seen = new Set(nextDeny);
+  for (const raw of [...knownServers, CODE_MODE_PLUGIN_TOOL_SENTINEL]) {
+    const name = raw.trim();
+    if (!name || name === excluded || seen.has(name)) continue;
+    seen.add(name);
+    nextDeny.push(name);
+  }
+}
+
+export function toggleMcpServerAccess(allow: readonly string[], deny: readonly string[], serverName: string, enabled: boolean, scope: "codeMode" | "mcpForward", knownServers?: readonly string[]): { readonly allow: string[]; readonly deny: string[] } {
   const target = serverName.trim();
   const { allow: nextAllow, deny: nextDeny } = removeMcpServerFromLists(allow, deny, target);
   const hadExplicitAllow = allow.some((x) => x.trim().length > 0);
   if (target) {
     if (scope === "codeMode") {
       if (enabled) { if (hadExplicitAllow) nextAllow.push(target); }
-      else nextDeny.push(target);
+      else {
+        nextDeny.push(target);
+        if (hadExplicitAllow && nextAllow.length === 0) appendOtherKnownServersToDeny(nextDeny, knownServers, target);
+      }
     } else if (enabled) {
       nextAllow.push(target);
     }
@@ -757,10 +773,16 @@ export function toggleMcpServerAccess(allow: readonly string[], deny: readonly s
   return { allow: nextAllow, deny: nextDeny };
 }
 
-export function removeMcpServerFromLists(allow: readonly string[], deny: readonly string[], serverName: string): { readonly allow: string[]; readonly deny: string[] } {
+export function removeMcpServerFromLists(allow: readonly string[], deny: readonly string[], serverName: string, options?: { readonly scope?: "codeMode" | "mcpForward"; readonly knownServers?: readonly string[] }): { readonly allow: string[]; readonly deny: string[] } {
   const target = serverName.trim();
   const clean = (arr: readonly string[]) => [...new Set(arr.map((x) => x.trim()).filter(Boolean))].filter((x) => x !== target);
-  return { allow: clean(allow), deny: clean(deny) };
+  const nextAllow = clean(allow);
+  const nextDeny = clean(deny);
+  const hadExplicitAllow = allow.some((x) => x.trim().length > 0);
+  if (options?.scope === "codeMode" && hadExplicitAllow && nextAllow.length === 0) {
+    appendOtherKnownServersToDeny(nextDeny, options.knownServers, target);
+  }
+  return { allow: nextAllow, deny: nextDeny };
 }
 
 export function formatMcpServerDetail(server: AgyAvailableMcpServer, scope: "codeMode" | "mcpForward", hasExplicitAllow: boolean, entryAllow: boolean, entryDeny: boolean): string {

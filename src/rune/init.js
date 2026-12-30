@@ -771,8 +771,9 @@ module.exports = plugin.defineWindow((ctx) => {
         } else {
             const scopeLabel = opts.scope === "codeMode" ? "Code Mode" : "MCP forwarding";
             const liveLists = () => opts.lists(state.snapshot.effective);
-            const removeRow = (/** @type {any} */ row) => { const live = liveLists(); void mutateSettings(opts.patch(helpers.removeMcpServerFromLists(live.allow, live.deny, row.name))); };
-            const toggleRow = (/** @type {any} */ row, /** @type {boolean} */ next) => { const live = liveLists(); void mutateSettings(opts.patch(helpers.toggleMcpServerAccess(live.allow, live.deny, row.name, next, opts.scope))); };
+            const liveKnownServers = () => (state.snapshot.availableMcpServers || []).map((/** @type {any} */ s) => s.name);
+            const removeRow = (/** @type {any} */ row) => { const live = liveLists(); void mutateSettings(opts.patch(helpers.removeMcpServerFromLists(live.allow, live.deny, row.name, { scope: opts.scope, knownServers: liveKnownServers() }))); };
+            const toggleRow = (/** @type {any} */ row, /** @type {boolean} */ next) => { const live = liveLists(); void mutateSettings(opts.patch(helpers.toggleMcpServerAccess(live.allow, live.deny, row.name, next, opts.scope, liveKnownServers()))); };
             rows.push(...ui.each(
                 serverRows,
                 keyFor,

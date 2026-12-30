@@ -597,8 +597,9 @@ export default Plugin.define({
         const item = latestItems.find((x) => x.name === picked);
         currentName = picked;
         if (!item) continue;
+        const knownServers = latestSnap.availableMcpServers.map((s) => s.name);
         if (item.stale) {
-          const next = removeMcpServerFromLists(latestLists.allow, latestLists.deny, picked);
+          const next = removeMcpServerFromLists(latestLists.allow, latestLists.deny, picked, { scope, knownServers });
           await commitSettingsPatch(scope === "codeMode" ? { codeMode: { mcpAllow: next.allow, mcpDeny: next.deny } } : { mcpForward: { allow: next.allow, deny: next.deny } });
           continue;
         }
@@ -606,7 +607,7 @@ export default Plugin.define({
           toast(meta.title, scope === "codeMode" ? `${item.name} cannot run in Code Mode.` : `${item.name} cannot be forwarded.`, "info");
           continue;
         }
-        const next = toggleMcpServerAccess(latestLists.allow, latestLists.deny, picked, !item.enabled, scope);
+        const next = toggleMcpServerAccess(latestLists.allow, latestLists.deny, picked, !item.enabled, scope, knownServers);
         await commitSettingsPatch(scope === "codeMode" ? { codeMode: { mcpAllow: next.allow, mcpDeny: next.deny } } : { mcpForward: { allow: next.allow, deny: next.deny } });
       }
     }

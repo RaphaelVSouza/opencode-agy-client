@@ -385,8 +385,8 @@ describe("src/tui.tsx", () => {
         return value;
       };
       await globalCommand(h, "agy-client.settings").run();
-      // Latest snapshot allows only docs; toggling it off clears the allow and writes a deny.
-      expect(patches).toEqual([{ codeMode: { mcpAllow: [], mcpDeny: ["docs"] } }]);
+      // Latest snapshot allows only docs; toggling it off empties the explicit allowlist and denies other known servers.
+      expect(patches).toEqual([{ codeMode: { mcpAllow: [], mcpDeny: ["docs", "alpha", "opencode-plugin-tools"] } }]);
     }, { flush: 1, setup: (h) => { h.rpc.getSettings = async () => initialSettings; },
     });
   }
@@ -401,7 +401,7 @@ describe("src/tui.tsx", () => {
       ["allows explicit Code Mode server", { codeMode: { mcpAllow: ["other"] } }, ["codeMode.mcpServers", "docs", undefined, undefined], [{ codeMode: { mcpAllow: ["other", "docs"], mcpDeny: [] } }]],
       ["enables forwarding opt-in", {}, ["mcpForward.servers", "docs", undefined, undefined], [{ mcpForward: { allow: ["docs"], deny: [] } }]],
       ["disables forwarding opt-in", { mcpForward: { allow: ["docs"] } }, ["mcpForward.servers", "docs", undefined, undefined], [{ mcpForward: { allow: [], deny: [] } }]],
-      ["removes stale Code Mode entries", { codeMode: { mcpAllow: ["ghost"], mcpDeny: ["ghost"] } }, ["codeMode.mcpServers", "ghost", undefined, undefined], [{ codeMode: { mcpAllow: [], mcpDeny: [] } }]],
+      ["removes stale Code Mode entries", { codeMode: { mcpAllow: ["ghost"], mcpDeny: ["ghost"] } }, ["codeMode.mcpServers", "ghost", undefined, undefined], [{ codeMode: { mcpAllow: [], mcpDeny: ["docs", "remote-api", "local-only", "opencode-plugin-tools"] } }]],
       ["removes stale forwarding entries", { mcpForward: { allow: ["ghost"], deny: ["ghost"] } }, ["mcpForward.servers", "ghost", undefined, undefined], [{ mcpForward: { allow: [], deny: [] } }]],
       ["toasts ineligible Code Mode server", {}, ["codeMode.mcpServers", "remote-api", undefined, undefined], [], { title: "Code Mode MCP servers", message: "remote-api cannot run in Code Mode.", variant: "info" }],
       ["toasts ineligible forwarding server", {}, ["mcpForward.servers", "local-only", undefined, undefined], [], { title: "MCP forwarding servers", message: "local-only cannot be forwarded.", variant: "info" }],
