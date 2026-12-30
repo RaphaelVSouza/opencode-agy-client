@@ -5,7 +5,7 @@ import type { Plugin } from "@opencode/plugin";
 import type { AcpHttpMcpServer } from "./code-mode-config.js";
 import {
   LoopbackMcpHttpServer, RpcError, assertCapabilityActive, canonicalizePath, canonicalizePathAsync, dispatchMcpRpc,
-  isPlainRecord as isRecord, mcpErrorResult, mcpObjectSchema, mcpTextResult, nonEmpty, normalizePathKey, readToolArguments, setBoundedMapEntry,
+  isPlainRecord, mcpObjectSchema, mcpTextResult, nonEmpty, normalizePathKey, readToolArguments, setBoundedMapEntry,
   type McpSessionCapability,
 } from "./mcp-http.js";
 import { ACP_PROVIDER_ID, isOrchestratorModel, parseBackgroundResultTags } from "./prompt-guard.js";
@@ -73,6 +73,7 @@ const BACKGROUND_RECONCILE_INTERVAL_MS = 5_000;
 const RECENT_UNDELIVERED_RESULT_WINDOW_MS = 60_000;
 const AGENT_ID_PATTERN = /^[A-Za-z0-9._-]+$/, SESSION_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
 const ACP_BRAIN_ID_PATTERN = /^[A-Za-z0-9_-]{8,128}$/;
+const SUBAGENT_INPUT_ALLOWED_KEYS = new Set(["action", "description", "prompt", "agent", "model", "sessionID"]);
 
 const READ_SEARCH_ACTIONS = new Set(["read", "glob", "grep", "list", "search", "find"]);
 const EDIT_ACTIONS = new Set([
@@ -272,9 +273,11 @@ function parseShell(command: string): ShellSegment[] {
   const length = command.length;
   let i = 0;
   while (i < length) {
-    const continuation = shellLineContinuationLength(command, i);
-    if (continuation > 0) { i += continuation; continue; }
     const ch = command[i]!;
+    if (ch === "\\" || ch === "`") {
+      const continuation = shellLineContinuationLength(command, i);
+      if (continuation > 0) { i += continuation; continue; }
+    }
     if (ch === "$" && command[i + 1] === '"') { ensureCurrent().raw += "$"; i += 1; continue; }
     if (ch === "'" || (ch === "$" && command[i + 1] === "'")) {
       const ansiC = ch === "$", word = ensureCurrent();
@@ -313,9 +316,11 @@ function parseShell(command: string): ShellSegment[] {
       const word = ensureCurrent();
       word.quoted = true; word.quoteChar ??= '"'; word.raw += ch; i += 1;
       while (i < length && command[i] !== '"') {
-        const continuation = shellLineContinuationLength(command, i);
-        if (continuation > 0) { i += continuation; continue; }
         const c = command[i]!;
+        if (c === "\\" || c === "`") {
+          const continuation = shellLineContinuationLength(command, i);
+          if (continuation > 0) { i += continuation; continue; }
+        }
         if (c === "\\") {
           const nextCh = command[i + 1];
           if (nextCh === '"' || nextCh === "\\") { word.raw += c + nextCh; word.value += nextCh; i += 2; continue; }
@@ -346,8 +351,9 @@ function parseShell(command: string): ShellSegment[] {
 }
 
 function executableBasename(value: string): string {
-  const parts = value.trim().split(/[\\/]/);
-  return (parts[parts.length - 1] ?? "").toLowerCase();
+  const trimmed = value.trim();
+  const sep = Math.max(trimmed.lastIndexOf("\\"), trimmed.lastIndexOf("/"));
+  return trimmed.slice(sep + 1).toLowerCase();
 }
 
 function isAgyExecutableToken(value: string): boolean {
@@ -559,14 +565,14 @@ function attachedShortSearchOption(value: string): { readonly flag: string; read
   return undefined;
 }
 
-function isSensitiveSearchOptionValue(rawValue: string, isAllowedPath?: (candidate: string) => boolean): boolean {
+function isSensitiveSearchOptionValue(rawValue: string, isAllowedPath?: (candidate: string) => boolean, alreadyRedacted = false): boolean {
   const value = rawValue.replace(/^["'`]+|["'`]+$/g, "");
   if (!value || isAllowedPath?.(value)) return false;
-  const checked = isAllowedPath ? redactAllowedStepOutputPaths(value, isAllowedPath) : value;
+  const checked = isAllowedPath && !alreadyRedacted ? redactAllowedStepOutputPaths(value, isAllowedPath) : value;
   return Boolean(checked && (isSensitiveResource(checked) || isSensitiveGlobToken(checked)));
 }
 
-function isSensitiveShellToken(token: string, isAllowedPath?: (candidate: string) => boolean): boolean {
+function isSensitiveShellToken(token: string, isAllowedPath?: (candidate: string) => boolean, alreadyRedacted = false): boolean {
   const cleaned = token.replace(/^["'`]+|["'`,;]+$/g, "");
   if (!cleaned) return false;
   const cands = cleaned.includes("\\") ? [cleaned, cleaned.replace(/\\(.)/g, "$1")] : [cleaned];
@@ -577,15 +583,15 @@ function isSensitiveShellToken(token: string, isAllowedPath?: (candidate: string
     if (eq > 0 && eq < cand.length - 1) {
       const key = cand.slice(0, eq), val = cand.slice(eq + 1).replace(/^["'`]+|["'`]+$/g, "");
       if (val && isAllowedPath?.(val) && !isSensitiveResource(key) && !isSensitiveGlobToken(key)) return false;
-      const checkedVal = val && isAllowedPath ? redactAllowedStepOutputPaths(val, isAllowedPath) : val;
+      const checkedVal = val && isAllowedPath && !alreadyRedacted ? redactAllowedStepOutputPaths(val, isAllowedPath) : val;
       if (checkedVal && (isSensitiveResource(checkedVal) || isSensitiveGlobToken(checkedVal))) return true;
     }
-    const checkedCand = isAllowedPath ? redactAllowedStepOutputPaths(cand, isAllowedPath) : cand;
+    const checkedCand = isAllowedPath && !alreadyRedacted ? redactAllowedStepOutputPaths(cand, isAllowedPath) : cand;
     if (isSensitiveResource(checkedCand) || isSensitiveGlobToken(checkedCand)) return true;
     const attached = attachedShortSearchOption(cand);
-    if (attached && (attached.flag === "f" || attached.flag === "g") && isSensitiveSearchOptionValue(attached.value, isAllowedPath)) return true;
+    if (attached && (attached.flag === "f" || attached.flag === "g") && isSensitiveSearchOptionValue(attached.value, isAllowedPath, alreadyRedacted)) return true;
     const colonOption = splitOptionAt(cand, ":");
-    if (colonOption && isSearchValueFlag(colonOption.name) && isSensitiveSearchOptionValue(colonOption.value, isAllowedPath)) return true;
+    if (colonOption && isSearchValueFlag(colonOption.name) && isSensitiveSearchOptionValue(colonOption.value, isAllowedPath, alreadyRedacted)) return true;
   }
   return false;
 }
@@ -727,14 +733,14 @@ function scanShellSegments(
         const value = words[i]!.value;
         if (!value || isAllowedPath?.(value)) continue;
         const effectiveValue = isAllowedPath ? redactAllowedStepOutputPaths(value, isAllowedPath) : value;
-        if (isSensitiveShellToken(effectiveValue, isAllowedPath)) return { kind: "sensitive" };
+        if (isSensitiveShellToken(effectiveValue, isAllowedPath, true)) return { kind: "sensitive" };
         const eq = isAllowedPath ? effectiveValue.indexOf("=") : -1;
         if (eq > 0 && eq < effectiveValue.length - 1) {
           const key = effectiveValue.slice(0, eq), val = effectiveValue.slice(eq + 1).replace(/^["'`]+|["'`]+$/g, "");
           if (val && isAllowedPath!(val) && !isSensitiveResource(key) && !isSensitiveGlobToken(key)) continue;
         }
         for (const fragment of effectiveValue.split(/[\s"'`()[\]{},;]+/)) {
-          if (fragment && isSensitiveShellToken(fragment, isAllowedPath)) return { kind: "sensitive" };
+          if (fragment && fragment !== effectiveValue && isSensitiveShellToken(fragment, isAllowedPath, true)) return { kind: "sensitive" };
         }
       }
     }
@@ -789,7 +795,7 @@ const hasVisibleText = (text: string, maxChars = 1_000_000): boolean => stripTer
 function errorText(error: unknown): string {
   if (typeof error === "string") return error;
   if (error instanceof Error) return error.message;
-  if (isRecord(error) && typeof error.message === "string") return error.message;
+  if (isPlainRecord(error) && typeof error.message === "string") return error.message;
   try { return JSON.stringify(error); } catch { return String(error); }
 }
 
@@ -821,7 +827,7 @@ const tryParseSubagentModel = (raw: unknown): SubagentModel | undefined => {
 };
 
 function parseModelObject(raw: unknown): SubagentModel | undefined {
-  if (!isRecord(raw)) return undefined;
+  if (!isPlainRecord(raw)) return undefined;
   const providerID = nonEmpty(raw.providerID), id = nonEmpty(raw.id) || nonEmpty(raw.modelID);
   if (!providerID || !id) return undefined;
   const rawVar = nonEmpty(raw.variant), variant = rawVar && rawVar.toLowerCase() !== "default" ? rawVar : undefined;
@@ -829,8 +835,8 @@ function parseModelObject(raw: unknown): SubagentModel | undefined {
 }
 
 function extractModelVariants(raw: unknown): string[] {
-  if (Array.isArray(raw)) return raw.map((v) => (typeof v === "string" ? v.trim() : isRecord(v) ? nonEmpty(v.id) || nonEmpty(v.name) : "")).filter(Boolean);
-  if (isRecord(raw)) return Object.keys(raw).filter(Boolean);
+  if (Array.isArray(raw)) return raw.map((v) => (typeof v === "string" ? v.trim() : isPlainRecord(v) ? nonEmpty(v.id) || nonEmpty(v.name) : "")).filter(Boolean);
+  if (isPlainRecord(raw)) return Object.keys(raw).filter(Boolean);
   return [];
 }
 
@@ -1256,7 +1262,7 @@ export class SubagentBroker {
   }
 
   private runMatchesWorkspace = (item: unknown) => {
-    const dir = isRecord(item) ? nonEmpty(item.parentCwd) : "";
+    const dir = isPlainRecord(item) ? nonEmpty(item.parentCwd) : "";
     return Boolean(dir && normalizePathKey(canonicalizePath(dir)) === normalizePathKey(this.workspaceRoot));
   };
 
@@ -1265,7 +1271,7 @@ export class SubagentBroker {
     let raw: unknown;
     try { raw = await this.ctx.storage.get(storageKey); } catch { return { status: "error" }; }
     if (raw === undefined || raw === null) return { status: "missing" };
-    if (!isRecord(raw) || typeof raw.savedAt !== "number" || !Number.isFinite(raw.savedAt) || !Array.isArray(raw.runs) || raw.runs.length === 0) return { status: "invalid" };
+    if (!isPlainRecord(raw) || typeof raw.savedAt !== "number" || !Number.isFinite(raw.savedAt) || !Array.isArray(raw.runs) || raw.runs.length === 0) return { status: "invalid" };
     const reason = raw.reason === "shutdown" ? "shutdown" : raw.reason === "reload" ? "reload" : undefined;
     const updatedAt = typeof raw.updatedAt === "number" && Number.isFinite(raw.updatedAt) ? raw.updatedAt : undefined;
     const ttlMs = reason === "shutdown" ? SHUTDOWN_RESUME_TTL_MS : RELOAD_RESUME_TTL_MS;
@@ -1304,7 +1310,7 @@ export class SubagentBroker {
         ]);
       } catch {}
     }
-    if (canRead && isRecord(reloadCancelledRaw) && Array.isArray(reloadCancelledRaw.entries)) {
+    if (canRead && isPlainRecord(reloadCancelledRaw) && Array.isArray(reloadCancelledRaw.entries)) {
       const now = Date.now();
       for (const entry of reloadCancelledRaw.entries) {
         if (!Array.isArray(entry) || entry.length < 2 || typeof entry[0] !== "string" || !entry[0] || typeof entry[1] !== "number" || !Number.isFinite(entry[1])) continue;
@@ -1319,7 +1325,7 @@ export class SubagentBroker {
       this.pruneMapByAge(this.pendingReloadRuns, SHUTDOWN_RESUME_TTL_MS, (r) => r.savedAt);
       const now = Date.now();
       for (const item of rec.runs) {
-        if (!isRecord(item) || (wsOnly && !this.runMatchesWorkspace(item))) continue;
+        if (!isPlainRecord(item) || (wsOnly && !this.runMatchesWorkspace(item))) continue;
         const childID = nonEmpty(item.childSessionID);
         if (childID) {
           if (item.awaitingBackground !== true) this.reloadCancelledChildren.set(childID, now);
@@ -1355,7 +1361,15 @@ export class SubagentBroker {
   }
 
   countOtherActiveRuns(parentSessionID: string, completedChildIds: readonly string[]): number {
-    return this.listOtherActiveRuns(parentSessionID, completedChildIds).length;
+    const ids = this.parentRuns.get(parentSessionID);
+    if (!ids?.size) return 0;
+    const completed = new Set(completedChildIds);
+    let count = 0;
+    for (const id of ids) {
+      const r = this.runs.get(id);
+      if (r && !r.childSettled && !r.awaitingBackground && (!r.childSessionID || !completed.has(r.childSessionID))) count += 1;
+    }
+    return count;
   }
 
   listOtherActiveRuns(parentSessionID: string, completedChildIds: readonly string[]): ReadonlyArray<{ readonly sessionID?: string; readonly agent: string; readonly description: string }> {
@@ -1373,7 +1387,14 @@ export class SubagentBroker {
   }
 
   hasOtherActiveRuns(parentSessionID: string, completedChildIds: readonly string[]): boolean {
-    return this.countOtherActiveRuns(parentSessionID, completedChildIds) > 0;
+    const ids = this.parentRuns.get(parentSessionID);
+    if (!ids?.size) return false;
+    const completed = new Set(completedChildIds);
+    for (const id of ids) {
+      const r = this.runs.get(id);
+      if (r && !r.childSettled && !r.awaitingBackground && (!r.childSessionID || !completed.has(r.childSessionID))) return true;
+    }
+    return false;
   }
 
   listActiveRuns(parentSessionID: string): ReadonlyArray<{ readonly sessionID: string; readonly agent: string; readonly description: string }> {
@@ -1398,12 +1419,12 @@ export class SubagentBroker {
     sessions: readonly any[],
     parentSessionID: string,
     include: (child: any) => boolean,
-  ): Promise<Array<{ readonly child: any; readonly subMeta: Record<string, unknown> }>> {
-    const candidates: Array<{ readonly child: any; readonly subMeta: Record<string, unknown> }> = [];
+  ): Promise<Array<{ readonly child: any; readonly subMeta: Record<string, unknown>; readonly canonicalDir?: string }>> {
+    const candidates: Array<{ readonly child: any; readonly subMeta: Record<string, unknown>; readonly canonicalDir?: string }> = [];
     const uniqueDirs = new Map<string, string>();
     for (const child of sessions) {
       if (typeof child?.id !== "string" || !child.id || child.parentID !== parentSessionID || child.time?.archived || !include(child)) continue;
-      const subMeta = isRecord(child.metadata?.opencodeAgyClientSubagent) ? child.metadata.opencodeAgyClientSubagent : undefined;
+      const subMeta = isPlainRecord(child.metadata?.opencodeAgyClientSubagent) ? child.metadata.opencodeAgyClientSubagent : undefined;
       if (!subMeta || (subMeta.parentSessionID && subMeta.parentSessionID !== parentSessionID)) continue;
       candidates.push({ child, subMeta });
       const dir = child.location?.directory;
@@ -1412,7 +1433,14 @@ export class SubagentBroker {
     if (candidates.length === 0) return [];
     const canonicalDirs = new Map<string, string>();
     await Promise.all([...uniqueDirs.entries()].map(async ([key, dir]) => { canonicalDirs.set(key, await canonicalizePathAsync(dir)); }));
-    return candidates.filter(({ child }) => typeof child.location?.directory !== "string" || isPathInsideRoot(this.workspaceRoot, canonicalDirs.get(normalizePathKey(child.location.directory))!));
+    const out: Array<{ readonly child: any; readonly subMeta: Record<string, unknown>; readonly canonicalDir?: string }> = [];
+    for (const candidate of candidates) {
+      const dir = candidate.child.location?.directory;
+      if (typeof dir !== "string") { out.push(candidate); continue; }
+      const canonicalDir = canonicalDirs.get(normalizePathKey(dir))!;
+      if (isPathInsideRoot(this.workspaceRoot, canonicalDir)) out.push({ ...candidate, canonicalDir });
+    }
+    return out;
   }
 
   private async reconcileActiveRunsWithListed(parentSessionID: string): Promise<{ readonly listed: any[]; readonly listAttempted: boolean }> {
@@ -1434,7 +1462,7 @@ export class SubagentBroker {
       const candidates = await this.filterWorkspaceChildCandidates(sessions, parentSessionID, (child) => isChildSessionBusy(child) && !this.childRuns.has(child.id));
       if (parentAborted()) return { listed: sessions, listAttempted: true };
       let parentResultPromise: Promise<{ readonly info: SessionInfo; readonly canonicalDir: string } | undefined> | undefined;
-      for (const { child, subMeta } of candidates) {
+      for (const { child, subMeta, canonicalDir } of candidates) {
         const agent = nonEmpty(subMeta.agent) || nonEmpty(child.agent);
         const model = tryParseSubagentModel(subMeta.model) ?? parseModelObject(child.model);
         const description = nonEmpty(subMeta.description) || nonEmpty(child.title) || "Resumed subagent task";
@@ -1455,7 +1483,7 @@ export class SubagentBroker {
         if (!parentResult) return { listed: sessions, listAttempted: true };
         const childDir = child.location?.directory;
         if (typeof childDir === "string" && childDir.trim()) {
-          const canonicalChildDir = await canonicalizePathAsync(childDir);
+          const canonicalChildDir = canonicalDir ?? await canonicalizePathAsync(childDir);
           if (parentAborted()) return { listed: sessions, listAttempted: true };
           if (!isPathInsideRoot(this.workspaceRoot, canonicalChildDir) || !isPathInsideRoot(parentResult.canonicalDir, canonicalChildDir)) continue;
         }
@@ -1608,7 +1636,7 @@ export class SubagentBroker {
     const rawList = Array.isArray(listRes?.data) ? (listRes.data as readonly any[]) : undefined;
     const chatModels: readonly ChatModelInfo[] | undefined = rawList && rawList.length > 0
       ? rawList.flatMap((e: any) => {
-          if (!isRecord(e) || e.enabled === false || (typeof e.type === "string" && e.type !== "chat")) return [];
+          if (!isPlainRecord(e) || e.enabled === false || (typeof e.type === "string" && e.type !== "chat")) return [];
           const parsed = parseModelObject(e);
           return parsed && isAllowedSubagentModel(parsed) ? [{ providerID: parsed.providerID, id: parsed.id, variants: extractModelVariants(e.variants) }] : [];
         })
@@ -1690,7 +1718,7 @@ export class SubagentBroker {
     if (!run || run.controller.signal.aborted || run.childSettled) return;
     run.backgroundJobs.clear();
     for (const item of Array.isArray(event?.background) ? event.background : []) {
-      if (!isRecord(item)) continue;
+      if (!isPlainRecord(item)) continue;
       const kind = nonEmpty(item.kind), key = backgroundJobKey(kind, item);
       if (!key) continue;
       if (kind === "shell") {
@@ -1713,7 +1741,7 @@ export class SubagentBroker {
   }
 
   private handleJobUpdated(data: Record<string, unknown> | undefined): void {
-    const info = isRecord(data?.info) ? data.info : undefined;
+    const info = isPlainRecord(data?.info) ? data.info : undefined;
     const sid = nonEmpty(info?.sessionID);
     const jobId = nonEmpty(info?.id);
     const kind = nonEmpty(info?.kind);
@@ -1755,7 +1783,7 @@ export class SubagentBroker {
   async handleEvent(event: { readonly type: string; readonly data?: unknown }): Promise<void> {
     if (this.disposed || typeof event?.type !== "string") return;
     const { type } = event;
-    const data = isRecord(event?.data) ? event.data : undefined;
+    const data = isPlainRecord(event?.data) ? event.data : undefined;
     if (["agent.updated", "model.updated", "provider.updated", "config.updated"].includes(type)) { this.agentCatalogCache.clear(); return; }
     if (type === "experimental.job.updated") { this.handleJobUpdated(data); return; }
     if (!data || typeof data.sessionID !== "string" || !data.sessionID) return;
@@ -1806,10 +1834,10 @@ export class SubagentBroker {
       const inter = type === "session.execution.interrupted";
       await Promise.allSettled(this.activeParentRuns(sessionID).map((r) => this.cancelRun(r, inter ? "PARENT_INTERRUPTED" : "PARENT_FAILED", inter ? "Parent session was interrupted" : "Parent session failed")));
     } else {
-      const selectedModelId = isRecord(data.model)
+      const selectedModelId = isPlainRecord(data.model)
         ? (typeof data.model.id === "string" ? data.model.id : typeof data.model.modelID === "string" ? data.model.modelID : undefined)
         : undefined;
-      if (type === "session.deleted" || type === "session.archived" || type === "session.moved" || (type === "session.model.selected" && (!isRecord(data.model) || data.model.providerID !== ACP_PROVIDER_ID || isOrchestratorModel(selectedModelId)))) {
+      if (type === "session.deleted" || type === "session.archived" || type === "session.moved" || (type === "session.model.selected" && (!isPlainRecord(data.model) || data.model.providerID !== ACP_PROVIDER_ID || isOrchestratorModel(selectedModelId)))) {
         await this.revokeSession(sessionID);
       }
     }
@@ -1843,7 +1871,7 @@ export class SubagentBroker {
         if (rec.status !== "ok") continue;
         const remaining: unknown[] = [];
         for (const item of rec.runs) {
-          if (!isRecord(item) || !matches(item)) { remaining.push(item); continue; }
+          if (!isPlainRecord(item) || !matches(item)) { remaining.push(item); continue; }
           this.bumpInterruptedEpoch(nonEmpty(item.childSessionID));
         }
         if (remaining.length === rec.runs.length) continue;
@@ -1886,12 +1914,13 @@ export class SubagentBroker {
     const existingRec = await this.readStoredInterruptedRuns(storageKey);
     const existing = existingRec.status === "ok" ? existingRec : undefined;
     const activeRuns = candidateRuns.filter(isPersistableRun);
-    const droppedChildIDs = new Set(candidateRuns.filter((r) => !activeRuns.includes(r)).map((r) => r.childSessionID!));
+    const activeRunSet = new Set(activeRuns);
+    const droppedChildIDs = new Set(candidateRuns.filter((r) => !activeRunSet.has(r)).map((r) => r.childSessionID!));
     const mergedReason: "reload" | "shutdown" = reason === "shutdown" || existing?.reason === "shutdown" ? "shutdown" : "reload";
     const mergedByChild = new Map<string, Record<string, unknown>>();
     if (existing) {
       for (const item of existing.runs) {
-        if (!isRecord(item)) continue;
+        if (!isPlainRecord(item)) continue;
         const cid = nonEmpty(item.childSessionID);
         if (cid && !droppedChildIDs.has(cid)) mergedByChild.set(cid, item);
       }
@@ -1986,10 +2015,10 @@ export class SubagentBroker {
       const droppedTokens = new Set<string>();
       let reloadSuppressionChanged = false;
       const itemToken = (item: unknown): string =>
-        isRecord(item) && nonEmpty(item.childSessionID) ? `id:${nonEmpty(item.childSessionID)}` : `raw:${JSON.stringify(item)}`;
+        isPlainRecord(item) && nonEmpty(item.childSessionID) ? `id:${nonEmpty(item.childSessionID)}` : `raw:${JSON.stringify(item)}`;
       const dropItem = (item: unknown, options?: { readonly preserveReloadCancellation?: boolean }): void => {
         droppedTokens.add(itemToken(item));
-        const droppedChildID = isRecord(item) ? nonEmpty(item.childSessionID) : "";
+        const droppedChildID = isPlainRecord(item) ? nonEmpty(item.childSessionID) : "";
         if (!droppedChildID) return;
         this.pendingReloadRuns.delete(droppedChildID);
         if (options?.preserveReloadCancellation !== true && this.reloadCancelledChildren.delete(droppedChildID)) reloadSuppressionChanged = true;
@@ -2020,7 +2049,7 @@ export class SubagentBroker {
         const seen = new Set<string>();
         for (const item of candidates) {
           if (this.disposed) return;
-          if (!isRecord(item)) { dropItem(item); continue; }
+          if (!isPlainRecord(item)) { dropItem(item); continue; }
           const itemSavedAt = typeof item.savedAt === "number" && Number.isFinite(item.savedAt) ? item.savedAt : rec.savedAt;
           if (Date.now() - itemSavedAt > ttlMs) { dropItem(item); continue; }
           const parentSessionID = nonEmpty(item.parentSessionID), childSessionID = nonEmpty(item.childSessionID), parentCwd = nonEmpty(item.parentCwd), agent = nonEmpty(item.agent), model = parseModelObject(item.model);
@@ -2049,7 +2078,7 @@ export class SubagentBroker {
           const childDir = child?.location?.directory;
           const canonicalChildDir = typeof childDir === "string" && childDir.trim() ? await canonicalizePathAsync(childDir) : "";
           const childInWorkspace = parentResult !== undefined && canonicalChildDir !== "" && isPathInsideRoot(this.workspaceRoot, canonicalChildDir) && isPathInsideRoot(parentResult.canonicalDir, canonicalChildDir);
-          const recordedAgent = nonEmpty(isRecord(child?.metadata?.opencodeAgyClientSubagent) ? child.metadata.opencodeAgyClientSubagent.agent : undefined);
+          const recordedAgent = nonEmpty(isPlainRecord(child?.metadata?.opencodeAgyClientSubagent) ? child.metadata.opencodeAgyClientSubagent.agent : undefined);
           if (itemInvalidated()) { if (this.disposed) return; dropItem(item); continue; }
           if (!parent || !child || !childInWorkspace || child.time?.archived || child.parentID !== parentSessionID || this.detectChildDrift({ agent, model }, child) || (recordedAgent !== "" && recordedAgent !== agent)) { dropItem(item); continue; }
           if (model.providerID.toLowerCase() === ACP_PROVIDER_ID && this.checkAgyModelBlocked?.(model.id)) { dropItem(item); continue; }
@@ -2071,7 +2100,7 @@ export class SubagentBroker {
             for (const pair of Array.isArray(item.backgroundJobs) ? item.backgroundJobs : []) {
               if (!Array.isArray(pair) || pair.length < 2) continue;
               const [k, rawEntry] = pair;
-              if (typeof k !== "string" || !k.trim() || !isRecord(rawEntry)) continue;
+              if (typeof k !== "string" || !k.trim() || !isPlainRecord(rawEntry)) continue;
               const kind = nonEmpty(rawEntry.kind), label = nonEmpty(rawEntry.label), shellID = nonEmpty(rawEntry.shellID);
               if (kind && label) restoredJobs.push([k.trim(), { kind, label, ...(shellID ? { shellID } : {}) }]);
             }
@@ -2119,7 +2148,7 @@ export class SubagentBroker {
   }
 
   private formatMcpErrorResult = (code: string, message: string, secret?: string) =>
-    mcpErrorResult(JSON.stringify({ error: { code, message: sanitizeText(message, secret ? [secret] : []) || "SubagentRun failed" } }, null, 2), secret ? [secret] : undefined);
+    mcpTextResult(JSON.stringify({ error: { code, message: sanitizeText(message, secret ? [secret] : []) || "SubagentRun failed" } }, null, 2), true);
 
   private formatMcpSuccessResult = (text: string, summary?: { readonly childSessionID: string; readonly agent: string; readonly status: string }) =>
     mcpTextResult(summary?.childSessionID ? `${text}\n\n[subagent session: ${summary.childSessionID} | agent: ${summary.agent || "unknown"} | status: ${summary.status || "completed"}]` : text, false);
@@ -2170,11 +2199,10 @@ export class SubagentBroker {
   }
 
   private validateInput(raw: unknown): ValidatedSubagentInput {
-    if (!isRecord(raw)) throw new TypeError("subagent input must be an object");
-    const allowed = new Set(["action", "description", "prompt", "agent", "model", "sessionID"]);
+    if (!isPlainRecord(raw)) throw new TypeError("subagent input must be an object");
     for (const key of Object.keys(raw)) {
       if (/^(?:modelID|modelId|provider|providerID|providerId|session|cwd|workspace|antigravity|agy)$/i.test(key)) throw new TypeError("Subagent input may not select a provider, session, or workspace");
-      if (!allowed.has(key)) throw new TypeError(`unknown subagent field: ${key}`);
+      if (!SUBAGENT_INPUT_ALLOWED_KEYS.has(key)) throw new TypeError(`unknown subagent field: ${key}`);
     }
     const action = raw.action ?? "run";
     if (action !== "run" && action !== "cancel") throw new TypeError("action must be run or cancel");
@@ -2241,7 +2269,7 @@ export class SubagentBroker {
         throw new SubagentFailure("INVALID_INPUT", `OpenCode subagent child session "${childSessionID}" is outside the workspace`);
       }
     }
-    const meta = isRecord(child.metadata?.opencodeAgyClientSubagent) ? child.metadata.opencodeAgyClientSubagent : undefined;
+    const meta = isPlainRecord(child.metadata?.opencodeAgyClientSubagent) ? child.metadata.opencodeAgyClientSubagent : undefined;
     if (child.parentID !== parentSessionID || meta?.parentSessionID !== parentSessionID) throw new SubagentFailure("DEPTH_LIMIT", `Session "${childSessionID}" is not an OpenCode subagent child of this parent session`);
     const active = this.childRuns.get(child.id);
     if (active && active !== expectedRun) {
@@ -2274,7 +2302,7 @@ export class SubagentBroker {
         const childPermissions = run.readOnly ? rawPerms : rawPerms.filter((p: any) => !(nonEmpty(p?.effect).toLowerCase() === "deny" && ["edit", "subagent"].includes(nonEmpty(p?.action).toLowerCase())));
         child = await this.ctx.session.create({
           parentID: run.parentSessionID, title: nextTitle, agent: run.agent, model: run.model, permissions: childPermissions,
-          metadata: { ...(isRecord(parent.metadata) ? parent.metadata : {}), opencodeAgyClientSubagent: nextSubagentMeta },
+          metadata: { ...(isPlainRecord(parent.metadata) ? parent.metadata : {}), opencodeAgyClientSubagent: nextSubagentMeta },
         });
         if (this.disposed || run.abortCode === "DISPOSED") {
           if (child?.id) await this.withTimeout(Promise.resolve(this.ctx.session.remove({ sessionID: child.id })), CHILD_SETTLE_MS).catch(() => {});
@@ -2287,7 +2315,7 @@ export class SubagentBroker {
       this.checkChildModel(run, child);
       this.throwIfAborted(run);
       if (run.continueSessionID && typeof this.ctx.session.update === "function") {
-        await this.withTimeout(Promise.resolve(this.ctx.session.update({ sessionID: child.id, title: nextTitle, metadata: { ...(isRecord(child.metadata) ? child.metadata : {}), opencodeAgyClientSubagent: nextSubagentMeta } })), CHILD_SETTLE_MS).catch(() => {});
+        await this.withTimeout(Promise.resolve(this.ctx.session.update({ sessionID: child.id, title: nextTitle, metadata: { ...(isPlainRecord(child.metadata) ? child.metadata : {}), opencodeAgyClientSubagent: nextSubagentMeta } })), CHILD_SETTLE_MS).catch(() => {});
         this.throwIfAborted(run);
       }
       await this.waitWithAbort(Promise.resolve(this.ctx.session.prompt({ sessionID: child.id, text: prompt, delivery: "steer" })), run);
@@ -2326,7 +2354,7 @@ export class SubagentBroker {
       return { ...base, model };
     }
     const child = await this.verifyOwnedChildSession(capability.parentSessionID, validated.sessionID);
-    const subMeta = isRecord(child.metadata?.opencodeAgyClientSubagent) ? child.metadata.opencodeAgyClientSubagent : undefined;
+    const subMeta = isPlainRecord(child.metadata?.opencodeAgyClientSubagent) ? child.metadata.opencodeAgyClientSubagent : undefined;
     const recordedAgent = nonEmpty(subMeta?.agent), liveAgent = nonEmpty(child.agent);
     if (recordedAgent && liveAgent && recordedAgent !== liveAgent) throw new SubagentFailure("AGENT_DRIFT", agentDriftMessage(recordedAgent, liveAgent));
     const childAgent = liveAgent || recordedAgent;
@@ -2410,7 +2438,7 @@ export class SubagentBroker {
     try {
       const info = options?.prefetchedInfo !== undefined ? options.prefetchedInfo : await this.ctx.session.get({ sessionID: ref.parentSessionID }).catch(() => undefined);
       if (!info || info.id !== ref.parentSessionID) throw new SubagentFailure("INVALID_PARENT", "Parent session was not found");
-      if (info.parentID || (isRecord(info.metadata) && Object.prototype.hasOwnProperty.call(info.metadata, "opencodeAgyClientSubagent"))) {
+      if (info.parentID || (isPlainRecord(info.metadata) && Object.prototype.hasOwnProperty.call(info.metadata, "opencodeAgyClientSubagent"))) {
         throw new SubagentFailure("DEPTH_LIMIT", info.parentID ? "SubagentRun is allowed only from a root session" : "SubagentRun is not allowed from a derived subagent session");
       }
       if (info.time?.archived) throw new SubagentFailure("INVALID_PARENT", "Parent session is archived");
@@ -2709,11 +2737,12 @@ export class SubagentBroker {
         ?? (metaTool ? this.isDeniedAction(`antigravity.${metaTool}`, "", run) : undefined);
       if (denied) { event.effect = "deny"; event.message = denied === "blocked" ? `Action ${event.action} is disabled for OpenCode subagent sessions.` : `Action ${event.action} is disabled for read-only OpenCode subagent sessions.`; return; }
       const resources = Array.isArray(event.resources) ? event.resources : [];
-      const metaPath = typeof event.metadata?.path === "string" && event.metadata.path.trim() ? event.metadata.path : undefined;
+      const rawMetaPath = event.metadata?.path;
+      const metaPath = typeof rawMetaPath === "string" && rawMetaPath.trim() ? rawMetaPath : undefined;
       const resourceIsTitle = event.metadata?.resourceIsTitle === true;
       const rawIncludes = event.metadata?.include;
       const metaIncludes = typeof rawIncludes === "string" ? (rawIncludes.trim() ? [rawIncludes] : []) : Array.isArray(rawIncludes) ? rawIncludes.filter((v: unknown): v is string => typeof v === "string" && Boolean(v.trim())) : [];
-      const checked = [...new Set([...resources, ...(typeof event.metadata?.path === "string" ? [event.metadata.path] : [])].filter((r): r is string => typeof r === "string"))];
+      const checked = [...new Set([...resources, ...(typeof rawMetaPath === "string" ? [rawMetaPath] : [])].filter((r): r is string => typeof r === "string"))];
       if (action === "shell" || action === "bash") {
         const isAllowedStepOutput = await this.buildShellStepOutputMatcher(run, checked);
         let sensitiveHit = false;
@@ -2726,8 +2755,9 @@ export class SubagentBroker {
         return;
       }
       const isReadOnlyAction = READ_SEARCH_ACTIONS.has(action);
-      const baseTargets = action === "grep" || action === "websearch" || resourceIsTitle ? (metaPath ? [metaPath] : []) : [...resources, ...(metaPath ? [metaPath] : [])];
-      const pathTargets = [...new Set(baseTargets)];
+      const pathTargets = action === "grep" || action === "websearch" || resourceIsTitle
+        ? (metaPath ? [metaPath] : [])
+        : typeof rawMetaPath === "string" && metaPath !== undefined ? checked : [...new Set([...resources, ...(metaPath ? [metaPath] : [])])];
       if (action === "grep" && metaIncludes.some((inc) => isSensitiveResource(inc) || isSensitiveGlobToken(inc))) { event.effect = "deny"; event.message = "OpenCode subagent sessions cannot access credential or secret paths."; return; }
       const resolvedTargets = new Map<string, string | undefined>();
       for (const r of pathTargets) {
@@ -2752,7 +2782,7 @@ export class SubagentBroker {
   private prepareChildContext(event: any): void {
     try {
       const run = this.resolveGuardedChildRun(event.sessionID);
-      if (run && isRecord(event.tools)) for (const n of Object.keys(event.tools)) if (this.isDeniedAction(n.toLowerCase(), "", run)) delete event.tools[n];
+      if (run && isPlainRecord(event.tools)) for (const n of Object.keys(event.tools)) if (this.isDeniedAction(n.toLowerCase(), "", run)) delete event.tools[n];
     } catch {}
   }
 
@@ -2762,7 +2792,7 @@ export class SubagentBroker {
     const rawTool = String(event.tool ?? "unknown"), lower = rawTool.toLowerCase(), toolName = sanitizeText(rawTool, [], 120) || "unknown";
     const denied = this.isDeniedAction(lower, nonEmpty(event.info?.options?.namespace), run) ?? (run.readOnly ? this.isDeniedAction(nonEmpty(event.info?.options?.permission).toLowerCase(), "", run) : undefined);
     if (denied) throw new Error(denied === "blocked" ? `Tool ${toolName} is disabled for OpenCode subagent sessions` : `Tool ${toolName} is disabled for read-only OpenCode subagent sessions`);
-    const args = isRecord(event?.args) ? event.args : isRecord(event?.input) ? event.input : {};
+    const args = isPlainRecord(event?.args) ? event.args : isPlainRecord(event?.input) ? event.input : {};
     const isReadOnlyTool = READ_SEARCH_ACTIONS.has(lower) || lower === "read_file" || lower === "view_file";
     if (lower === "shell" || lower === "bash") {
       const cmd = typeof args.command === "string" ? args.command : typeof args.CommandLine === "string" ? args.CommandLine : "";

@@ -264,7 +264,7 @@ const worktreeHost = host<App, Action, Reply, Snap>({
         },
       },
       permission: {
-        assert: async (request: { action?: string; resources?: readonly string[]; save?: readonly string[] }) => {
+        assert: async (request: { action?: string; resources?: readonly string[]; save?: readonly string[]; metadata?: { tool?: string; directory?: string } }) => {
           app.permissionCalls += 1;
           const resource = request.resources?.[0] ?? "";
           const key = normalizePathKey(resource);
@@ -272,17 +272,25 @@ const worktreeHost = host<App, Action, Reply, Snap>({
             app.badPermissionCalls += 1;
           }
           if (request.action === "edit") {
-            const allowedDirs = new Set([
-              normalizePathKey(recordedAllowDir),
-              normalizePathKey(recordedFaultDir),
-              normalizePathKey(recordedDenyDir),
-            ]);
-            if (!allowedDirs.has(key)) {
+            if (request.metadata?.tool === "worktree_create") {
+              if (key !== normalizePathKey(workspaceDir)) {
+                app.badPermissionCalls += 1;
+              }
+            } else if (request.metadata?.tool === "worktree_remove") {
+              const allowedDirs = new Set([
+                normalizePathKey(recordedAllowDir),
+                normalizePathKey(recordedFaultDir),
+                normalizePathKey(recordedDenyDir),
+              ]);
+              if (!allowedDirs.has(key)) {
+                app.badPermissionCalls += 1;
+              }
+              if (key === normalizePathKey(recordedDenyDir)) {
+                app.deniedRemoveCalls += 1;
+                throw new Error("permission denied by test");
+              }
+            } else {
               app.badPermissionCalls += 1;
-            }
-            if (key === normalizePathKey(recordedDenyDir)) {
-              app.deniedRemoveCalls += 1;
-              throw new Error("permission denied by test");
             }
           } else if (request.action === "external_directory") {
             if (key !== normalizePathKey(moveValidDir)) {
@@ -784,6 +792,7 @@ export default test<Action, Record<string, never>, { worktree: typeof worktreeHo
           `unexpected created directory: ${toolReply.text}`,
         );
         assert(toolReply.createDelta >= 1, "worktree-create-recorded", `create recorded createDelta=${toolReply.createDelta}`);
+        assert(toolReply.permissionDelta >= 1, "worktree-create-requested-permission", `create recorded permissionDelta=${toolReply.permissionDelta}`);
       }
       if (action.op === "sessionMove") {
         if (action.target === "valid") {

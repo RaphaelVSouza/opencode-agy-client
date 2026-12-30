@@ -16,7 +16,7 @@ import {
 } from "./code-mode-config.js";
 import {
   LoopbackMcpHttpServer, MCP_SERVER_VERSION, RpcError, assertCapabilityActive, canonicalizePathAsync, createNdjsonLineParser,
-  dispatchMcpRpc, mcpObjectSchema, mcpTextResult, normalizePathKey, revokeSessionCapability, setBoundedMapEntry, type McpSessionCapability,
+  dispatchMcpRpc, isPlainRecord, mcpObjectSchema, mcpTextResult, normalizePathKey, revokeSessionCapability, setBoundedMapEntry, type McpSessionCapability,
 } from "./mcp-http.js";
 import { ACP_PROVIDER_ID } from "./prompt-guard.js";
 import { SECRET_ENV_KEY_RE, buildSanitizedEnv, formatError, hasNonDriveColon, isPathInsideRoot, isSensitiveExternalPath, scrubDeepValue, scrubSecrets, suggestNames, toPosixPath, truncateUtf8 } from "./security.mjs";
@@ -104,7 +104,7 @@ function extractRegisteredNamespaces(tools: readonly RegisteredOpenCodeTool[]): 
     if (rootNs) { seen.add(rootNs); continue; }
     const toolNs = typeof tool?.options?.namespace === "string" ? tool.options.namespace.trim() : "";
     if (toolNs) continue;
-    if (tool?.options?.codemode === true || isPlainObject(tool?.options?.codemode)) hasEligibleBarePluginTool = true;
+    if (tool?.options?.codemode === true || isPlainRecord(tool?.options?.codemode)) hasEligibleBarePluginTool = true;
   }
   if (hasEligibleBarePluginTool) seen.add(CODE_MODE_PLUGIN_TOOL_TARGET);
   return [...seen].sort((a, b) => a.localeCompare(b));
@@ -188,14 +188,13 @@ class CodeModeDiagnosticError extends Error {
   constructor(readonly diagnostic: CodeModeDiagnostic, readonly logs?: readonly string[], readonly logsTruncated?: boolean, readonly toolCalls?: readonly CodeModeToolCallRecord[]) { super(diagnostic.message); this.name = "CodeModeDiagnosticError"; }
 }
 
-const isPlainObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const isFiniteNum = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
 function copyCompactSearchItem(item: Record<string, unknown>): Record<string, unknown> {
   const params = item.params;
-  return isPlainObject(params) ? { ...item, params: { ...params } } : { ...item };
+  return isPlainRecord(params) ? { ...item, params: { ...params } } : { ...item };
 }
 const nonEmptyStr = (v: unknown): string | undefined => (typeof v === "string" && v.trim() ? v.trim() : undefined);
-const unwrapOpenCodeApiData = (raw: unknown): unknown => (isPlainObject(raw) && "data" in raw ? raw.data : raw);
+const unwrapOpenCodeApiData = (raw: unknown): unknown => (isPlainRecord(raw) && "data" in raw ? raw.data : raw);
 
 function optIntArg(raw: unknown, label: string, def: number, min: number, max: number, requireInteger = false): number {
   if (raw === undefined) return def;
@@ -206,14 +205,14 @@ function optIntArg(raw: unknown, label: string, def: number, min: number, max: n
 const collectEnvSecrets = (env?: Readonly<Record<string, string>>) => env ? Object.entries(env).filter(([k, v]) => typeof v === "string" && v.length >= 6 && SECRET_ENV_KEY_RE.test(k)).map(([, v]) => v) : [];
 
 function assertObjectWithKeys(raw: unknown, label: string, allowed: readonly string[]): Record<string, unknown> {
-  if (raw !== undefined && !isPlainObject(raw)) throw new TypeError(`${label} input must be an object`);
+  if (raw !== undefined && !isPlainRecord(raw)) throw new TypeError(`${label} input must be an object`);
   const args = (raw ?? {}) as Record<string, unknown>;
   for (const key of Object.keys(args)) if (!allowed.includes(key)) throw new TypeError(`Unknown ${label} argument: ${key}`);
   return args;
 }
 
 const normalizeToolInputSchema = (raw: unknown): Record<string, unknown> => {
-  const schema: Record<string, unknown> = isPlainObject(raw) && typeof raw.type === "string" ? { ...raw } : { type: "object", properties: {} };
+  const schema: Record<string, unknown> = isPlainRecord(raw) && typeof raw.type === "string" ? { ...raw } : { type: "object", properties: {} };
   delete schema.$schema; return schema;
 };
 
@@ -223,7 +222,7 @@ function buildProxiedToolRecord(name: string, rawDesc: unknown, rawSchema: unkno
 }
 
 function validateAndCheckProxiedArgs(toolName: string, inputSchema: Record<string, unknown>, rawArgs: unknown): Record<string, unknown> {
-  if (rawArgs !== undefined && !isPlainObject(rawArgs)) throw new TypeError("Proxied MCP tool arguments must be an object");
+  if (rawArgs !== undefined && !isPlainRecord(rawArgs)) throw new TypeError("Proxied MCP tool arguments must be an object");
   const callArgs = (rawArgs ?? {}) as Record<string, unknown>;
   validateMcpToolArguments(inputSchema, callArgs, () => { const s = summarizeInputSchema(inputSchema); return Object.keys(s).length > 0 ? JSON.stringify(s) : ""; });
   if (isBlockedFirecrawlCall(toolName, callArgs)) throw new Error("firecrawl_scrape actions and profile options are disabled in read-only Code Mode");
@@ -262,8 +261,6 @@ function touchMapEntry<K, V>(map: Map<K, V>, key: K, value: V): V {
   map.delete(key); map.set(key, value);
   return value;
 }
-
-const firstScore = (...matches: Array<readonly [boolean, number]>): number => matches.find(([ok]) => ok)?.[1] ?? 0;
 
 function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal | undefined, message: string | (() => string), onAbort?: () => void): Promise<T> {
   if (!signal) return promise;
@@ -344,9 +341,9 @@ function walkSchemaType(d: any, depth: number, opts: SchemaWalkOptions): string 
     const inner = walkSchemaType(d.items, depth + 1, opts);
     return opts.signatureStyle ? (/[|&]/.test(inner) && !inner.startsWith("{") ? `(${inner})[]` : `${inner}[]`) : `array<${inner}>`;
   }
-  if (d.type === "object" || isPlainObject(d.properties)) {
-    if (withinDepth && isPlainObject(d.properties) && Object.keys(d.properties).length > 0) return formatSchemaObjectProps(d, depth, opts);
-    if (withinDepth && isPlainObject(d.additionalProperties)) return `Record<string, ${walkSchemaType(d.additionalProperties, depth + 1, opts)}>`;
+  if (d.type === "object" || isPlainRecord(d.properties)) {
+    if (withinDepth && isPlainRecord(d.properties) && Object.keys(d.properties).length > 0) return formatSchemaObjectProps(d, depth, opts);
+    if (withinDepth && isPlainRecord(d.additionalProperties)) return `Record<string, ${walkSchemaType(d.additionalProperties, depth + 1, opts)}>`;
     if (opts.signatureStyle && d.additionalProperties === true) return "Record<string, unknown>";
     return "object";
   }
@@ -354,11 +351,11 @@ function walkSchemaType(d: any, depth: number, opts: SchemaWalkOptions): string 
 }
 
 function summarizeInputSchema(schema: Record<string, unknown>): Record<string, string> {
-  if (!isPlainObject(schema)) return {};
+  if (!isPlainRecord(schema)) return {};
   const cached = inputSchemaSummaryCache.get(schema);
   if (cached) return { ...cached };
   const props = schema.properties;
-  if (!isPlainObject(props)) {
+  if (!isPlainRecord(props)) {
     inputSchemaSummaryCache.set(schema, {});
     return {};
   }
@@ -373,15 +370,22 @@ function summarizeInputSchema(schema: Record<string, unknown>): Record<string, s
   let out = buildOut(true);
   if (JSON.stringify(out).length > MAX_SUMMARY_CHARS) {
     out = buildOut(false);
-    let json = JSON.stringify(out);
-    while (json.length > MAX_TYPE_ONLY_CHARS) {
-      const keys = Object.keys(out);
-      if (keys.length === 0) break;
-      const last = keys[keys.length - 1]!;
-      const excess = json.length - MAX_TYPE_ONLY_CHARS;
-      if (out[last]!.length <= excess) delete out[last];
-      else out[last] = out[last]!.slice(0, out[last]!.length - excess);
-      json = JSON.stringify(out);
+    const keys = Object.keys(out), keyLengths = new Map<string, number>(), valueLengths = new Map<string, number>();
+    let jsonLen = 2;
+    for (let i = 0; i < keys.length; i += 1) {
+      const k = keys[i]!, kLen = JSON.stringify(k).length, vLen = JSON.stringify(out[k]!).length;
+      keyLengths.set(k, kLen); valueLengths.set(k, vLen);
+      jsonLen += (i > 0 ? 1 : 0) + kLen + 1 + vLen;
+    }
+    while (jsonLen > MAX_TYPE_ONLY_CHARS && keys.length > 0) {
+      const last = keys[keys.length - 1]!, lastVal = out[last]!, excess = jsonLen - MAX_TYPE_ONLY_CHARS;
+      if (lastVal.length <= excess) {
+        delete out[last]; keys.pop();
+        jsonLen -= keyLengths.get(last)! + 1 + valueLengths.get(last)! + (keys.length > 0 ? 1 : 0);
+      } else {
+        const trimmed = lastVal.slice(0, lastVal.length - excess), vLen = JSON.stringify(trimmed).length;
+        out[last] = trimmed; jsonLen += vLen - valueLengths.get(last)!; valueLengths.set(last, vLen);
+      }
     }
   }
   inputSchemaSummaryCache.set(schema, { ...out });
@@ -389,12 +393,12 @@ function summarizeInputSchema(schema: Record<string, unknown>): Record<string, s
 }
 
 function renderInputSignature(schema: unknown): string {
-  if (!isPlainObject(schema)) return "{}";
+  if (!isPlainRecord(schema)) return "{}";
   const cached = inputSchemaSignatureCache.get(schema);
   if (cached !== undefined) return cached;
   const MAX_SIGNATURE_CHARS = 800;
   const opts: SchemaWalkOptions = { maxDepth: 3, inclusiveDepth: false, maxProps: 12, includeDescriptions: false, signatureStyle: true };
-  let signature = isPlainObject(schema.properties) && Object.keys(schema.properties).length > 0 ? formatSchemaObjectProps(schema, 0, opts) : "{}";
+  let signature = isPlainRecord(schema.properties) && Object.keys(schema.properties).length > 0 ? formatSchemaObjectProps(schema, 0, opts) : "{}";
   if (signature.length > MAX_SIGNATURE_CHARS) signature = signature.slice(0, MAX_SIGNATURE_CHARS);
   inputSchemaSignatureCache.set(schema, signature);
   return signature;
@@ -414,7 +418,7 @@ function validateMcpToolArguments(inputSchema: Record<string, unknown>, callArgs
       if (typeof key === "string" && (!(key in callArgs) || callArgs[key] === undefined)) throw new TypeError(`Missing required argument: ${key}${suffix()}`);
     }
   }
-  if (!isPlainObject(inputSchema.properties)) return;
+  if (!isPlainRecord(inputSchema.properties)) return;
   const matchesType = (val: unknown, type: string): boolean => {
     switch (type) {
       case "string": return typeof val === "string";
@@ -422,7 +426,7 @@ function validateMcpToolArguments(inputSchema: Record<string, unknown>, callArgs
       case "integer": return typeof val === "number" && Number.isInteger(val);
       case "boolean": return typeof val === "boolean";
       case "array": return Array.isArray(val);
-      case "object": return isPlainObject(val);
+      case "object": return isPlainRecord(val);
       case "null": return val === null;
       default: return true;
     }
@@ -431,7 +435,7 @@ function validateMcpToolArguments(inputSchema: Record<string, unknown>, callArgs
   for (const [key, val] of Object.entries(callArgs)) {
     if (val === undefined) continue;
     const propRaw = properties[key];
-    if (!isPlainObject(propRaw)) continue;
+    if (!isPlainRecord(propRaw)) continue;
     const prop = propRaw as Record<string, unknown>;
     if (Array.isArray(prop.enum)) {
       if (prop.enum.length === 0) throw new TypeError(`Invalid argument ${key}: expected never (empty enum)${suffix()}`);
@@ -446,7 +450,7 @@ function validateMcpToolArguments(inputSchema: Record<string, unknown>, callArgs
 
 const MCP_ANNOTATION_KEYS: readonly (keyof McpToolAnnotations)[] = ["readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"];
 function sanitizeMcpAnnotations(raw: unknown): McpToolAnnotations | undefined {
-  if (!isPlainObject(raw)) return undefined;
+  if (!isPlainRecord(raw)) return undefined;
   const out: { -readonly [key in keyof McpToolAnnotations]?: boolean } = {};
   for (const key of MCP_ANNOTATION_KEYS) { const value = raw[key]; if (typeof value === "boolean") out[key] = value; }
   return Object.keys(out).length > 0 ? out : undefined;
@@ -467,15 +471,16 @@ const MAX_TOOL_WORD_CACHE_ENTRIES = 2_048;
 const splitToolWordsCache = new Map<string, readonly string[]>();
 const stemToolWordCache = new Map<string, string>();
 
-function splitToolWords(text: string): readonly string[] {
+export function splitToolWords(text: string): readonly string[] {
   const cached = splitToolWordsCache.get(text);
   if (cached !== undefined) return touchMapEntry(splitToolWordsCache, text, cached);
   const normalized = text.normalize("NFC"), chunks: string[] = [];
   if (ASCII_ONLY_RE.test(normalized)) chunks.push(normalized);
   else {
     const segmenter = getWordSegmenter();
-    if (segmenter) for (const part of segmenter.segment(normalized)) if (part.isWordLike) chunks.push(part.segment);
-    else chunks.push(...normalized.split(/[^\p{L}\p{N}]+/u));
+    if (segmenter) {
+      for (const part of segmenter.segment(normalized)) if (part.isWordLike) chunks.push(part.segment);
+    } else chunks.push(...normalized.split(/[^\p{L}\p{N}]+/u));
   }
   const words = chunks.flatMap((chunk) => chunk.replace(/([\p{Lu}]+)([\p{Lu}][\p{Ll}])/gu, "$1 $2").replace(/([\p{Ll}\p{N}])([\p{Lu}])/gu, "$1 $2").toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean));
   const frozen = Object.freeze(words);
@@ -530,7 +535,7 @@ function extractMcpCallResultValue(rawResult: any, secrets?: Iterable<string>): 
 }
 
 function extractRegisteredMcpToolResult(rawResult: any, secrets?: Iterable<string>): unknown {
-  if (isPlainObject(rawResult) && "output" in rawResult && rawResult.output !== undefined) return scrubDeepValue(rawResult.output, secrets);
+  if (isPlainRecord(rawResult) && "output" in rawResult && rawResult.output !== undefined) return scrubDeepValue(rawResult.output, secrets);
   const content = rawResult?.content;
   if (typeof content === "string") return parseOrScrubText(content, secrets);
   if (Array.isArray(content)) {
@@ -541,7 +546,7 @@ function extractRegisteredMcpToolResult(rawResult: any, secrets?: Iterable<strin
 }
 
 const isBlockedFirecrawlCall = (name: string, args: unknown): boolean =>
-  name === "firecrawl_scrape" && isPlainObject(args) && (args.actions !== undefined || args.profile !== undefined);
+  name === "firecrawl_scrape" && isPlainRecord(args) && (args.actions !== undefined || args.profile !== undefined);
 
 async function resolveStdioSpawn(command: string, args: readonly string[], preResolvedNodeBinary?: string): Promise<{ readonly command: string; readonly args: readonly string[] }> {
   if (process.platform === "win32" && ["npx", "npx.cmd"].includes(path.basename(command).toLowerCase())) {
@@ -575,8 +580,8 @@ export function isTransientMcpError(error: unknown): boolean {
 function collectSchemaPropertyNames(schema: unknown, depth = 0, out: string[] = []): string[] {
   if (!schema || typeof schema !== "object" || depth > 2) return out;
   const record = schema as Record<string, unknown>;
-  if (isPlainObject(record.properties)) for (const [name, sub] of Object.entries(record.properties)) { out.push(name); collectSchemaPropertyNames(sub, depth + 1, out); }
-  if (isPlainObject(record.items)) collectSchemaPropertyNames(record.items, depth + 1, out);
+  if (isPlainRecord(record.properties)) for (const [name, sub] of Object.entries(record.properties)) { out.push(name); collectSchemaPropertyNames(sub, depth + 1, out); }
+  if (isPlainRecord(record.items)) collectSchemaPropertyNames(record.items, depth + 1, out);
   for (const key of ["anyOf", "oneOf", "allOf"] as const) { const subs = record[key]; if (Array.isArray(subs)) for (const sub of subs) collectSchemaPropertyNames(sub, depth + 1, out); }
   return out;
 }
@@ -603,7 +608,7 @@ function registeredToolListSignature(tools: readonly RegisteredOpenCodeTool[]): 
       let cached = toolSignatureCache.get(tool as unknown as object);
       if (cached === undefined) {
         const record = tool as unknown as Record<string, unknown>;
-        const options = isPlainObject(record.options) ? record.options : {};
+        const options = isPlainRecord(record.options) ? record.options : {};
         cached = JSON.stringify([record.id ?? null, record.name ?? null, record.description ?? null, record.title ?? null, options.namespace ?? null, options.codemode ?? null, options.permission ?? null, options.annotations ?? null, record.input ?? null, record.annotations ?? null, toolExecuteIdentityId(record.execute)]);
         toolSignatureCache.set(tool as unknown as object, cached);
       }
@@ -872,7 +877,7 @@ class StdioMcpProxyClient {
 
 function sanitizeSummaryObject(raw: unknown, secrets: readonly string[], maxEntries: number, depth: number): Record<string, unknown> {
   const out: Record<string, unknown> = {};
-  if (!isPlainObject(raw)) return out;
+  if (!isPlainRecord(raw)) return out;
   let count = 0;
   for (const [key, value] of Object.entries(raw)) {
     if (count++ >= maxEntries) break;
@@ -885,7 +890,7 @@ function sanitizeSummaryValue(value: unknown, secrets: readonly string[], depth 
   if (typeof value === "string") return scrubSecrets(value, secrets).slice(0, 4_000);
   if (typeof value === "number" || typeof value === "boolean" || value === null || value === undefined) return value;
   if (Array.isArray(value)) return depth >= 2 ? "[array]" : value.slice(0, 20).map((item) => sanitizeSummaryValue(item, secrets, depth + 1));
-  if (isPlainObject(value)) return depth >= 2 ? "[object]" : sanitizeSummaryObject(value, secrets, 30, depth + 1);
+  if (isPlainRecord(value)) return depth >= 2 ? "[object]" : sanitizeSummaryObject(value, secrets, 30, depth + 1);
   return scrubSecrets(String(value), secrets).slice(0, 400);
 }
 
@@ -1187,7 +1192,8 @@ export class CodeModeHost {
     if (!isPathInsideRoot(resolvedRoot, resolvedCwd)) {
       throw new Error(`Code Mode working directory is outside the workspace root: ${cwd}`);
     }
-    const [canonicalRoot, canonicalCwd] = await Promise.all([canonicalizePathAsync(resolvedRoot), canonicalizePathAsync(resolvedCwd)]);
+    const canonicalRootPromise = canonicalizePathAsync(resolvedRoot);
+    const [canonicalRoot, canonicalCwd] = await Promise.all([canonicalRootPromise, resolvedRoot === resolvedCwd ? canonicalRootPromise : canonicalizePathAsync(resolvedCwd)]);
     if (!isPathInsideRoot(canonicalRoot, canonicalCwd)) {
       throw new Error(`Code Mode working directory is outside the workspace root: ${cwd}`);
     }
@@ -1507,14 +1513,14 @@ export class CodeModeHost {
       if (isPluginToolTarget) {
         if (toolNs) return false;
         const codemodeOpt = tool?.options?.codemode;
-        return codemodeOpt === true || isPlainObject(codemodeOpt);
+        return codemodeOpt === true || isPlainRecord(codemodeOpt);
       }
       if (!toolNs) return false;
       return toolNs === namespace || (matchSubNamespaces && toolNs.startsWith(`${namespace}.`));
     });
     const seen = new Set<string>(), readOnlyNames = new Set<string>(), unannotatedNonReadOnlyNames = new Set<string>(), tools: McpToolRecord[] = [], handlers = new Map<string, RegisteredOpenCodeTool>();
     for (const tool of rawMatched) {
-      const cmOpts = isPlainObject(tool.options?.codemode) ? tool.options.codemode : undefined;
+      const cmOpts = isPlainRecord(tool.options?.codemode) ? tool.options.codemode : undefined;
       const cmRecord = cmOpts as Record<string, unknown> | undefined;
       const titleRaw = typeof cmRecord?.title === "string" ? cmRecord.title : typeof (tool as any).title === "string" ? (tool as any).title : undefined;
       const toolAnnotations = sanitizeMcpAnnotations(cmRecord?.annotations ?? (tool as any).annotations ?? (tool.options as any)?.annotations);
@@ -1538,7 +1544,7 @@ export class CodeModeHost {
       seen.add(name); handlers.set(name, tool);
       if (readOnly) readOnlyNames.add(name);
       else if (toolAnnotations === undefined && !isReadOnlyMcpTool({ name: tool.name, annotations: undefined })) unannotatedNonReadOnlyNames.add(name);
-      const rawInput = cmOpts && isPlainObject(cmOpts.input) ? cmOpts.input : tool.input;
+      const rawInput = cmOpts && isPlainRecord(cmOpts.input) ? cmOpts.input : tool.input;
       const description = cmOpts && typeof cmOpts.description === "string" ? cmOpts.description : tool.description;
       tools.push(buildProxiedToolRecord(name, description, rawInput, titleRaw, annotations, resolvedSecrets));
     }
@@ -1610,10 +1616,10 @@ export class CodeModeHost {
     if (!Array.isArray(rawCost)) return [];
     const tiers: Array<Record<string, unknown>> = [];
     for (const rec of rawCost) {
-      if (!isPlainObject(rec) || !isFiniteNum(rec.input) || !isFiniteNum(rec.output)) continue;
+      if (!isPlainRecord(rec) || !isFiniteNum(rec.input) || !isFiniteNum(rec.output)) continue;
       tiers.push({ input: rec.input, output: rec.output,
-        ...(isPlainObject(rec.tier) && rec.tier.type === "context" && isFiniteNum(rec.tier.size) ? { tier: { type: "context", size: Math.trunc(rec.tier.size) } } : {}),
-        ...(isPlainObject(rec.cache) ? { cache: { read: isFiniteNum(rec.cache.read) ? rec.cache.read : 0, write: isFiniteNum(rec.cache.write) ? rec.cache.write : 0 } } : {}) });
+        ...(isPlainRecord(rec.tier) && rec.tier.type === "context" && isFiniteNum(rec.tier.size) ? { tier: { type: "context", size: Math.trunc(rec.tier.size) } } : {}),
+        ...(isPlainRecord(rec.cache) ? { cache: { read: isFiniteNum(rec.cache.read) ? rec.cache.read : 0, write: isFiniteNum(rec.cache.write) ? rec.cache.write : 0 } } : {}) });
     }
     return tiers;
   }
@@ -1648,8 +1654,12 @@ export class CodeModeHost {
       const status: Item["status"] = MODEL_STATUSES.includes(e.status) ? e.status : "active";
       if (!includeAll && queryTokens.length === 0 && status === "deprecated") continue;
       const providerName = providerNames.get(providerID) ?? providerID, fullId = `${providerID}/${modelID}`, name = nonEmptyStr(e.name) ?? modelID;
-      if (providerFilter && !providerID.toLowerCase().includes(providerFilter) && !providerName.toLowerCase().includes(providerFilter)) continue;
-      if (queryTokens.length > 0 && !queryTokens.every((t) => `${fullId} ${name} ${providerID} ${providerName}`.toLowerCase().includes(t))) continue;
+      const providerIdLc = providerID.toLowerCase(), providerNameLc = providerName.toLowerCase();
+      if (providerFilter && !providerIdLc.includes(providerFilter) && !providerNameLc.includes(providerFilter)) continue;
+      if (queryTokens.length > 0) {
+        const searchText = `${fullId.toLowerCase()} ${name.toLowerCase()} ${providerIdLc} ${providerNameLc}`;
+        if (!queryTokens.every((t) => searchText.includes(t))) continue;
+      }
       normalized.push({ providerID, providerName, ...(nonEmptyStr(e.family) ? { family: nonEmptyStr(e.family) } : {}), id: fullId, modelID, name, released: isFiniteNum(e.time?.released) ? e.time.released : 0,
         variants: Array.isArray(e.variants) ? e.variants.map((v: any) => (typeof v === "string" ? v.trim() : nonEmptyStr(v?.id) ?? "")).filter(Boolean) : [], cost: this.sanitizePublicModelCost(e.cost), status });
     }
@@ -1688,7 +1698,7 @@ export class CodeModeHost {
     if (typeof this.openCodeCtx?.model?.default !== "function") throw new Error("tools.opencode.model_default is unavailable in this OpenCode host");
     assertObjectWithKeys(rawArgs, "model_default", []);
     const raw = unwrapOpenCodeApiData(await this.openCodeCtx.model.default({ location: { directory: cwd } }));
-    if (!isPlainObject(raw)) return { model: null };
+    if (!isPlainRecord(raw)) return { model: null };
     const providerID = nonEmptyStr(raw.providerID), modelID = nonEmptyStr(raw.modelID) ?? nonEmptyStr(raw.id);
     if (!providerID || !modelID) return { model: null };
     const family = nonEmptyStr(raw.family), status = typeof raw.status === "string" && MODEL_STATUSES.includes(raw.status) ? raw.status : "active";
@@ -1697,7 +1707,7 @@ export class CodeModeHost {
   }
 
   private async executeOpenCodeVcs(cwd: string, rawArgs: unknown): Promise<Record<string, unknown>> {
-    if (!isPlainObject(rawArgs)) throw new TypeError("vcs input must be an object");
+    if (!isPlainRecord(rawArgs)) throw new TypeError("vcs input must be an object");
     const action = rawArgs.action, available = this.getVcsActions(), vcs = this.openCodeCtx?.vcs;
     if (typeof action !== "string" || !available.includes(action as VcsAction)) throw new TypeError(available.length > 0 ? `action must be one of ${available.map((a) => `"${a}"`).join(", ")}` : "tools.opencode.vcs is unavailable in this OpenCode host");
     if (!vcs) throw new Error("tools.opencode.vcs is unavailable in this OpenCode host");
@@ -1706,20 +1716,20 @@ export class CodeModeHost {
     const unavailable = (): never => { throw new Error(`tools.opencode.vcs action "${action}" is unavailable in this OpenCode host`); };
     if (action === "get") {
       if (typeof vcs.get !== "function") unavailable();
-      const data = unwrapOpenCodeApiData(await vcs.get({ location: { directory: cwd } })), info = isPlainObject(data) ? data : {};
-      const provider = nonEmptyStr(info.provider), branch = isPlainObject(info.branch) ? info.branch : {};
+      const data = unwrapOpenCodeApiData(await vcs.get({ location: { directory: cwd } })), info = isPlainRecord(data) ? data : {};
+      const provider = nonEmptyStr(info.provider), branch = isPlainRecord(info.branch) ? info.branch : {};
       const current = nonEmptyStr(branch.current), defaultBranch = nonEmptyStr(branch.default);
       return { ...(provider ? { provider: scrubSecrets(provider, secrets) } : {}), branch: { ...(current ? { current: scrubSecrets(current, secrets) } : {}), ...(defaultBranch ? { default: scrubSecrets(defaultBranch, secrets) } : {}) } };
     }
     if (action === "base") {
       if (typeof vcs.base !== "function") unavailable();
       const data = unwrapOpenCodeApiData(await vcs.base({ location: { directory: cwd } }));
-      return isPlainObject(data) ? { base: { name: text(data.name), ref: text(data.ref), source: text(data.source) } } : { base: null };
+      return isPlainRecord(data) ? { base: { name: text(data.name), ref: text(data.ref), source: text(data.source) } } : { base: null };
     }
     if (action === "status") {
       if (typeof vcs.status !== "function") unavailable();
       const data = unwrapOpenCodeApiData(await vcs.status({ location: { directory: cwd } })), files: Array<Record<string, unknown>> = [];
-      for (const item of Array.isArray(data) ? data : []) if (isPlainObject(item)) files.push({ file: text(item.file), additions: isFiniteNum(item.additions) ? item.additions : 0, deletions: isFiniteNum(item.deletions) ? item.deletions : 0, status: text(item.status) });
+      for (const item of Array.isArray(data) ? data : []) if (isPlainRecord(item)) files.push({ file: text(item.file), additions: isFiniteNum(item.additions) ? item.additions : 0, deletions: isFiniteNum(item.deletions) ? item.deletions : 0, status: text(item.status) });
       return { files };
     }
     if (action === "branches") {
@@ -1753,7 +1763,7 @@ export class CodeModeHost {
     const data = await this.getCachedOpenCodeList(this.openCodeReferencesListCache, `${cwd}\0${includeHidden}`, async () => unwrapOpenCodeApiData(await referenceApi.list!({ location: { directory: cwd } })));
     const references: Array<Record<string, unknown>> = [];
     for (const item of Array.isArray(data) ? data : []) {
-      if (!isPlainObject(item) || (item.hidden === true && !includeHidden)) continue;
+      if (!isPlainRecord(item) || (item.hidden === true && !includeHidden)) continue;
       const description = nonEmptyStr(item.description), source = item.source !== undefined ? scrubDeepValue(item.source, secrets) : undefined;
       references.push({ name: scrubSecrets(typeof item.name === "string" ? item.name : "", secrets), path: scrubSecrets(typeof item.path === "string" ? item.path : "", secrets),
         ...(description ? { description: scrubSecrets(description, secrets) } : {}), ...(source !== undefined ? { source } : {}) });
@@ -1769,7 +1779,7 @@ export class CodeModeHost {
     const data = await this.getCachedOpenCodeList(this.openCodeSkillsListCache, cwd, async () => unwrapOpenCodeApiData(await skillApi.list!({ location: { directory: cwd } })));
     const skills: Array<Record<string, unknown>> = [];
     for (const item of Array.isArray(data) ? data : []) {
-      if (!isPlainObject(item) || item.autoinvoke === false) continue;
+      if (!isPlainRecord(item) || item.autoinvoke === false) continue;
       if (isVirtualSkillPath(item.path) && !(typeof item.content === "string" && item.content.trim())) continue;
       const id = nonEmptyStr(item.id), name = nonEmptyStr(item.name);
       if (!id || !name) continue;
@@ -1788,12 +1798,12 @@ export class CodeModeHost {
     const data = await this.getCachedOpenCodeList(this.openCodeAgentsListCache, `${cwd}\0${includeHidden}`, async () => unwrapOpenCodeApiData(await agentApi.list!({ location: { directory: cwd } })));
     const agents: Array<Record<string, unknown>> = [];
     for (const item of Array.isArray(data) ? data : []) {
-      if (!isPlainObject(item) || (item.hidden === true && !includeHidden)) continue;
+      if (!isPlainRecord(item) || (item.hidden === true && !includeHidden)) continue;
       const id = nonEmptyStr(item.id);
       if (!id) continue;
       const name = nonEmptyStr(item.name) ?? id, description = nonEmptyStr(item.description);
       let model: Record<string, unknown> | undefined;
-      if (isPlainObject(item.model)) {
+      if (isPlainRecord(item.model)) {
         const providerID = nonEmptyStr(item.model.providerID), modelId = nonEmptyStr(item.model.id), variant = nonEmptyStr(item.model.variant);
         if (providerID && modelId) model = { providerID: scrubSecrets(providerID, secrets), id: scrubSecrets(modelId, secrets), ...(variant ? { variant: scrubSecrets(variant, secrets) } : {}) };
       }
@@ -1847,7 +1857,7 @@ export class CodeModeHost {
 
   private async executeOpenCodeWebsearch(cap: SessionCapability, rawArgs: unknown, deadlineMs: number, abortSignal?: AbortSignal): Promise<Record<string, unknown>> {
     if (!this.isWebsearchEnabledNow()) throw new Error("tools.opencode.websearch is unavailable in this OpenCode host");
-    if (!isPlainObject(rawArgs)) throw new TypeError("websearch input must be an object");
+    if (!isPlainRecord(rawArgs)) throw new TypeError("websearch input must be an object");
     const args = assertObjectWithKeys(rawArgs, "websearch", ["query", "providerID", "limit", "maxContentChars"]);
     const query = nonEmptyStr(args.query) ?? "";
     if (!query) throw new TypeError("websearch requires a non-empty string query");
@@ -1863,7 +1873,7 @@ export class CodeModeHost {
     finally { requestAbort.dispose(); }
     const payload = unwrapOpenCodeApiData(raw) as any, results: Array<Record<string, unknown>> = [];
     for (const rec of (Array.isArray(payload?.results) ? payload.results : []).slice(0, limit)) {
-      if (!isPlainObject(rec)) continue;
+      if (!isPlainRecord(rec)) continue;
       const url = typeof rec.url === "string" ? scrubSecrets(rec.url.trim()) : "";
       if (!url) continue;
       const entry: Record<string, unknown> = { url };
@@ -1873,7 +1883,7 @@ export class CodeModeHost {
         if (content.length > maxContentChars) { content = content.slice(0, maxContentChars); entry.truncated = true; }
         entry.content = content;
       }
-      if (isPlainObject(rec.time) && isFiniteNum(rec.time.published)) entry.published = rec.time.published;
+      if (isPlainRecord(rec.time) && isFiniteNum(rec.time.published)) entry.published = rec.time.published;
       results.push(entry);
     }
     return { providerID: nonEmptyStr(payload?.providerID) ?? providerID ?? "", results };
@@ -2010,10 +2020,20 @@ export class CodeModeHost {
         if (entry.nameLc === queryFilter) score += 100;
         if (entry.nameLc.startsWith(queryFilter)) score += 40;
         for (const { subword, stem } of querySubwords) {
-          score += firstScore([entry.nameSegmentSet.has(subword), 25], [entry.nameStems.has(stem), 20], [subword.length >= 4 && entry.nameSegments.some((segment) => segment.startsWith(subword)), 12], [entry.nameLc.includes(subword), 8]);
-          score += firstScore([entry.serverSegments.has(subword), 12], [entry.serverStems.has(stem), 9], [entry.serverLc === subword, 12], [entry.serverLc.includes(subword), 8]);
-          score += firstScore([entry.descSegmentSet.has(subword), 3], [entry.descStems.has(stem), 2], [entry.descLc.includes(subword), 1]);
-          score += firstScore([entry.paramSegmentSet.has(subword), 2], [entry.paramStems.has(stem), 1], [subword.length >= 3 && entry.paramLc.includes(subword), 1]);
+          if (entry.nameSegmentSet.has(subword)) score += 25;
+          else if (entry.nameStems.has(stem)) score += 20;
+          else if (subword.length >= 4 && entry.nameSegments.some((segment) => segment.startsWith(subword))) score += 12;
+          else if (entry.nameLc.includes(subword)) score += 8;
+          if (entry.serverSegments.has(subword)) score += 12;
+          else if (entry.serverStems.has(stem)) score += 9;
+          else if (entry.serverLc === subword) score += 12;
+          else if (entry.serverLc.includes(subword)) score += 8;
+          if (entry.descSegmentSet.has(subword)) score += 3;
+          else if (entry.descStems.has(stem)) score += 2;
+          else if (entry.descLc.includes(subword)) score += 1;
+          if (entry.paramSegmentSet.has(subword)) score += 2;
+          else if (entry.paramStems.has(stem)) score += 1;
+          else if (subword.length >= 3 && entry.paramLc.includes(subword)) score += 1;
         }
         if (entry.descLc.includes(queryFilter)) score += 10;
         score *= 1 + 0.5 / Math.max(1, entry.tool.name.length);
@@ -2032,7 +2052,7 @@ export class CodeModeHost {
 
   private buildWorkerDiagnostic(msg: any, cachedSecrets?: readonly string[]): CodeModeDiagnosticError {
     const secrets = cachedSecrets ?? this.collectProxiedEnvSecrets(), d = msg.diagnostic;
-    const loc = isPlainObject(d.location) && isFiniteNum(d.location.line) && isFiniteNum(d.location.column) ? { line: Math.trunc(d.location.line), column: Math.trunc(d.location.column) } : undefined;
+    const loc = isPlainRecord(d.location) && isFiniteNum(d.location.line) && isFiniteNum(d.location.column) ? { line: Math.trunc(d.location.line), column: Math.trunc(d.location.column) } : undefined;
     const suggestions = Array.isArray(d.suggestions) ? d.suggestions.filter((s: unknown): s is string => typeof s === "string").map((s: string) => formatError(s, secrets)).filter(Boolean) : undefined;
     const logs = Array.isArray(msg.logs) ? msg.logs.filter((e: unknown): e is string => typeof e === "string").map((e: string) => formatError(e, secrets)) : undefined;
     const diagnostic = { kind: d.kind, message: formatError(typeof d.message === "string" ? d.message : String(d.message ?? msg.error ?? "Code Mode execution failed"), secrets), ...(loc ? { location: loc } : {}), ...(suggestions?.length ? { suggestions } : {}) };
@@ -2043,8 +2063,8 @@ export class CodeModeHost {
     if (abortSignal?.aborted) throw new Error("Code Mode execution was cancelled");
     const readOnlySession = Boolean(this.isReadOnlySession?.(cap.sessionID));
     if (!isReadOnlyTool && readOnlySession) throw new Error(`Tool "${tool.name}" on "${target.name}" is blocked in read-only subagent sessions`);
-    const cmOpts = isPlainObject(tool.options?.codemode) ? tool.options.codemode : undefined;
-    const rawInput = cmOpts && isPlainObject(cmOpts.input) ? cmOpts.input : tool.input;
+    const cmOpts = isPlainRecord(tool.options?.codemode) ? tool.options.codemode : undefined;
+    const rawInput = cmOpts && isPlainRecord(cmOpts.input) ? cmOpts.input : tool.input;
     const callArgs = validateAndCheckProxiedArgs(tool.name, normalizeToolInputSchema(rawInput), rawArgs);
     this.assertSessionCapabilityActive(cap);
     if (!isReadOnlyTool) {
@@ -2248,7 +2268,7 @@ export class CodeModeHost {
     if (!Array.isArray(raw)) return [];
     const out: CodeModeToolCallRecord[] = [];
     for (const item of raw.slice(0, 64)) {
-      if (!isPlainObject(item)) continue;
+      if (!isPlainRecord(item)) continue;
       const toolName = nonEmptyStr(item.tool);
       if (!toolName) continue;
       const status: CodeModeToolCallRecord["status"] = item.status === "running" || item.status === "completed" || item.status === "error" || item.status === "aborted" ? item.status : "completed";
@@ -2263,7 +2283,7 @@ export class CodeModeHost {
     if (!callId) return undefined;
     const secrets = cachedSecrets ?? this.collectProxiedEnvSecrets(), previous = executionCalls.get(callId);
     const rawTool = typeof msg.tool === "string" && msg.tool.trim() ? msg.tool : previous?.tool ?? "unknown", toolName = scrubSecrets(rawTool, secrets).slice(0, 200);
-    const input = isPlainObject(msg.input) ? sanitizeSummaryObject(msg.input, secrets, 50, 0) : previous?.input ?? {};
+    const input = isPlainRecord(msg.input) ? sanitizeSummaryObject(msg.input, secrets, 50, 0) : previous?.input ?? {};
     if (msg.event === "start") {
       const record: CodeModeLiveToolCallRecord = { tool: toolName, status: "running", input };
       executionCalls.set(callId, record);
@@ -2676,7 +2696,7 @@ export class CodeModeHost {
           }
           if (msg.type === "done") {
             if (msg.ok) return finish(undefined, msg.output, msg.toolCalls, true, msg.reusable === true);
-            const failure = isPlainObject(msg.diagnostic) && typeof msg.diagnostic.kind === "string" ? this.buildWorkerDiagnostic(msg, getRunTargetsAndSecrets().secrets) : new Error(typeof msg.error === "string" ? msg.error : "Code Mode execution failed");
+            const failure = isPlainRecord(msg.diagnostic) && typeof msg.diagnostic.kind === "string" ? this.buildWorkerDiagnostic(msg, getRunTargetsAndSecrets().secrets) : new Error(typeof msg.error === "string" ? msg.error : "Code Mode execution failed");
             return finish(failure, undefined, msg.toolCalls, true, msg.reusable === true);
           }
           const runEnv = msg.type === "mcp_search" || msg.type === "mcp_call" ? getRunTargetsAndSecrets() : undefined;
@@ -2726,7 +2746,7 @@ export class CodeModeHost {
         let cachedSecrets: readonly string[] | undefined;
         const getSecrets = () => (cachedSecrets ??= this.collectProxiedEnvSecrets());
         if (toolName === CODE_MODE_CANCEL_TOOL_NAME) {
-          if (!isPlainObject(args)) throw new RpcError(-32602, "tool arguments must be an object");
+          if (!isPlainRecord(args)) throw new RpcError(-32602, "tool arguments must be an object");
           const jobId = nonEmptyStr(args.jobId);
           if (!jobId) throw new RpcError(-32602, "jobId must be a non-empty string");
           const job = this.activeJobs.get(jobId);
@@ -2736,7 +2756,7 @@ export class CodeModeHost {
           return this.formatToolResult({ jobId, cancelled: true }, false, getSecrets());
         }
         if (toolName === CODE_MODE_WAIT_TOOL_NAME) {
-          if (!isPlainObject(args)) throw new RpcError(-32602, "tool arguments must be an object");
+          if (!isPlainRecord(args)) throw new RpcError(-32602, "tool arguments must be an object");
           let jobId: string | undefined;
           if (args.jobId !== undefined) {
             jobId = nonEmptyStr(args.jobId);
@@ -2770,7 +2790,7 @@ export class CodeModeHost {
           return this.formatCompletedJobResult(completed, getSecrets());
         }
         if (toolName !== CODE_MODE_TOOL_NAME) throw new RpcError(-32602, `Unknown tool: ${toolName}`);
-        if (!isPlainObject(args)) throw new RpcError(-32602, "tool arguments must be an object");
+        if (!isPlainRecord(args)) throw new RpcError(-32602, "tool arguments must be an object");
         if (typeof args.code !== "string") throw new RpcError(-32602, "code must be a string");
         let foregroundTimeoutMs = CODE_MODE_TIMEOUT_MS;
         if (args.timeout !== undefined) {

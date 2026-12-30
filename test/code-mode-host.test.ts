@@ -6,7 +6,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { CodeModeHost, isTransientMcpError, summarizeProcessStderr, type CodeModeLiveToolEvent } from "../src/code-mode-host.js";
+import { CodeModeHost, isTransientMcpError, splitToolWords, summarizeProcessStderr, type CodeModeLiveToolEvent } from "../src/code-mode-host.js";
 import {
   CODE_MODE_BACKGROUND_TIMEOUT_MS,
   CODE_MODE_MAX_OUTPUT_BYTES,
@@ -7493,5 +7493,32 @@ describe("Bugs B34-B35 regressions", () => {
       expect((error as Error).message).toContain("unavailable");
       expect(queryCalls).toBe(0);
     }, { ctx });
+  });
+
+  test("non-ASCII tool descriptions split into linear unique word tokens and search ranking preserves weight order", () => {
+    const words = ["café", "naïve", "résumé", "über", "élan", "façade"];
+    const punctuation = [",", ";", "!", "?", ".", ":"];
+    const tokens = splitToolWords(words.map((word, index) => `${word}${punctuation[index]}`).join(" "));
+    expect(tokens).toEqual(words);
+    expect(new Set(tokens).size).toBe(tokens.length);
+    const manyWords = Array.from({ length: 400 }, (_, index) => `wörd${index}`);
+    const manyTokens = splitToolWords(manyWords.join(", "));
+    expect(manyTokens.length).toBe(manyWords.length);
+    expect(new Set(manyTokens).size).toBe(manyWords.length);
+
+    const handlers: any[] = [
+      makeRegisteredTool("alpha_tool", { description: "Helper for 日本語、テスト。 説明" }),
+      makeRegisteredTool("beta_tool", { description: "alpha helper 日本語、テスト。 説明" }),
+      makeRegisteredTool("gamma_tool", { description: "Other helper", input: { type: "object", properties: { alpha_param: { type: "string" } } } }),
+    ];
+    return withBridgedHost(async (host) => {
+      // SAFETY: test inspects private search ranking.
+      const hostAny = host as any;
+      const search = async (input: Record<string, unknown>) => hostAny.handleProxiedSearch(input, Date.now() + 10_000) as Promise<Array<Record<string, any>>>;
+      const ranked = await search({ query: "alpha", server: "reg" });
+      expect(ranked.map((item) => item.tool).slice(0, 3)).toEqual(["alpha_tool", "beta_tool", "gamma_tool"]);
+      const unicode = await search({ query: "日本語", server: "reg" });
+      expect(unicode.map((item) => item.tool)).toEqual(expect.arrayContaining(["alpha_tool", "beta_tool"]));
+    }, () => handlers);
   });
 });

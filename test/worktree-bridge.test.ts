@@ -291,7 +291,7 @@ describe("WorktreeBridgeHost loopback HTTP MCP server", () => {
   test.each(CREATE_INVALID_ARG_CASES)("worktree_create rejects invalid arguments: $name", async ({ args, contains, absent }) => {
     await withTempDir("agy-worktree-create-invalid-", async (root) => {
       for (const dir of ["dest", "source", "src-wt", ".ssh"]) fs.mkdirSync(path.join(root, dir));
-      const host = new WorktreeBridgeHost({ projectID: "proj_1", worktree: { create: async () => ({ directory: root }) } }, () => "build");
+      const host = new WorktreeBridgeHost({ projectID: "proj_1", worktree: { create: async () => ({ directory: root }) }, permission: { assert: async () => {} } }, () => "build");
       try {
         const server = await host.buildMcpServer("ses_create", root);
         const text = expectToolError(await callTool(server!, "worktree_create", args(root)), ...(contains ?? []));
@@ -306,7 +306,7 @@ describe("WorktreeBridgeHost loopback HTTP MCP server", () => {
     await withTempDir("agy-worktree-create-", async (root) => {
       const inputs: any[] = [];
       const host = new WorktreeBridgeHost(
-        { projectID: "proj_1", worktree: { list: async () => [], create: async (input: any) => { inputs.push(input); return { directory: `${input.directory ?? root} token=ghp_1234567890abcdef` }; } } },
+        { projectID: "proj_1", worktree: { list: async () => [], create: async (input: any) => { inputs.push(input); return { directory: `${input.directory ?? root} token=ghp_1234567890abcdef` }; } }, permission: { assert: async () => {} } },
         () => "build",
       );
       try {
@@ -697,7 +697,7 @@ describe("WorktreeBridgeHost loopback HTTP MCP server", () => {
       fs.symlinkSync(sensitiveDir, link, process.platform === "win32" ? "junction" : "dir");
       const created: any[] = [];
       const host = new WorktreeBridgeHost(
-        { projectID: "proj_canon", worktree: { create: async (input) => { created.push(input); return { directory: path.join(root, "created-wt") }; } } },
+        { projectID: "proj_canon", worktree: { create: async (input) => { created.push(input); return { directory: path.join(root, "created-wt") }; } }, permission: { assert: async () => {} } },
         () => "build",
       );
       try {
@@ -755,6 +755,144 @@ describe("WorktreeBridgeHost loopback HTTP MCP server", () => {
         const res = await callMcpRpc(server!.url, tokenOf(server!), "tools/call", { name: "worktree_list", arguments: {} });
         expect(res.body.result).toBeUndefined();
         expect(String(res.body.error?.message ?? "")).toContain("revoked");
+      } finally {
+        await host.dispose();
+      }
+    });
+  });
+});
+
+describe("worktree_create permission gating", () => {
+  test("worktree_create stays hidden without a permission API", () => {
+    const create = async () => ({ directory: "unused" });
+    expect(new WorktreeBridgeHost({ projectID: "p", worktree: { create } }, () => undefined).getAvailableToolNames()).toEqual([]);
+    expect(new WorktreeBridgeHost({ projectID: "p", worktree: { create }, permission: {} } as unknown as OpenCodeWorktreeHostContext, () => undefined).getAvailableToolNames()).toEqual([]);
+    expect(new WorktreeBridgeHost({ projectID: "p", worktree: { create }, permission: { assert: noop } }, () => undefined).getAvailableToolNames()).toEqual(["worktree_create"]);
+  });
+
+  test("worktree_create asserts edit permission with metadata and no save", async () => {
+    await withTempDir("agy-worktree-create-perm-", async (root) => {
+      const destination = path.join(root, "dest");
+      fs.mkdirSync(destination);
+      const requests: Array<Record<string, unknown>> = [];
+      const created: unknown[] = [];
+      const host = new WorktreeBridgeHost(
+        {
+          projectID: "proj_create_perm",
+          worktree: { create: async (input: unknown) => { created.push(input); return { directory: path.join(root, "created-wt") }; } },
+          permission: { assert: async (request: unknown) => { requests.push(request as Record<string, unknown>); } },
+        },
+        () => "build",
+      );
+      try {
+        const server = await host.buildMcpServer("ses_create_perm", root);
+        expectToolOk(await callTool(server!, "worktree_create", { name: "feat", directory: destination }));
+        expect(requests).toHaveLength(1);
+        expect(requests[0]).toMatchObject({
+          sessionID: "ses_create_perm",
+          agent: "build",
+          action: "edit",
+          resources: [fs.realpathSync.native(destination)],
+          metadata: { tool: "worktree_create" },
+        });
+        expect("save" in requests[0]!).toBe(false);
+        expectToolOk(await callTool(server!, "worktree_create", { name: "feat-default" }));
+        expect(requests).toHaveLength(2);
+        expect(requests[1]!.resources).toEqual([fs.realpathSync.native(root)]);
+        expect(created).toHaveLength(2);
+      } finally {
+        await host.dispose();
+      }
+    });
+  });
+
+  test("worktree_create omits undefined agent in permission requests", async () => {
+    await withTempDir("agy-worktree-create-no-agent-", async (root) => {
+      const requests: Array<Record<string, unknown>> = [];
+      const host = new WorktreeBridgeHost(
+        {
+          projectID: "proj_create_no_agent",
+          worktree: { create: async () => ({ directory: root }) },
+          permission: { assert: async (request: unknown) => { requests.push(request as Record<string, unknown>); } },
+        },
+        () => undefined,
+      );
+      try {
+        const server = await host.buildMcpServer("ses_create_no_agent", root);
+        expectToolOk(await callTool(server!, "worktree_create", { name: "feat" }));
+        expect(requests).toHaveLength(1);
+        expect("agent" in requests[0]!).toBe(false);
+        expect(requests[0]).toMatchObject({ sessionID: "ses_create_no_agent", action: "edit", resources: [fs.realpathSync.native(root)], metadata: { tool: "worktree_create" } });
+      } finally {
+        await host.dispose();
+      }
+    });
+  });
+
+  test("worktree_create fails closed on permission denial without calling worktree.create", async () => {
+    await withTempDir("agy-worktree-create-deny-", async (root) => {
+      let createCalls = 0;
+      const host = new WorktreeBridgeHost(
+        {
+          projectID: "proj_create_deny",
+          worktree: { create: async () => { createCalls += 1; return { directory: root }; } },
+          permission: { assert: async () => { throw new Error("permission denied by test"); } },
+        },
+        () => "build",
+      );
+      try {
+        const server = await host.buildMcpServer("ses_create_deny", root);
+        expectToolError(await callTool(server!, "worktree_create", { name: "feat" }), "worktree_create was not approved", "permission denied by test");
+        expect(createCalls).toBe(0);
+      } finally {
+        await host.dispose();
+      }
+    });
+  });
+
+  test("worktree_create rejects sensitive paths before calling permission.assert", async () => {
+    await withTempDir("agy-worktree-create-sensitive-", async (root) => {
+      fs.mkdirSync(path.join(root, ".ssh"));
+      const permissionCalls: unknown[] = [];
+      let createCalls = 0;
+      const host = new WorktreeBridgeHost(
+        {
+          projectID: "proj_create_sensitive",
+          worktree: { create: async () => { createCalls += 1; return { directory: root }; } },
+          permission: { assert: async (request: unknown) => { permissionCalls.push(request); } },
+        },
+        () => "build",
+      );
+      try {
+        const server = await host.buildMcpServer("ses_create_sensitive", root);
+        expectToolError(await callTool(server!, "worktree_create", { directory: ".ssh" }), 'Refused sensitive path "directory"');
+        expectToolError(await callTool(server!, "worktree_create", { from: ".ssh" }), 'Refused sensitive path "from"');
+        expect(permissionCalls).toHaveLength(0);
+        expect(createCalls).toBe(0);
+      } finally {
+        await host.dispose();
+      }
+    });
+  });
+
+  test("revoking the session during worktree_create permission await prevents worktree.create", async () => {
+    await withTempDir("agy-worktree-create-perm-race-", async (root) => {
+      const createCalls: unknown[] = [];
+      let host!: WorktreeBridgeHost;
+      host = new WorktreeBridgeHost(
+        {
+          projectID: "proj_create_perm_race",
+          worktree: { create: async (input: unknown) => { createCalls.push(input); return { directory: path.join(root, "created-wt") }; } },
+          permission: { assert: async () => { await host.revokeSession("ses_create_perm_race"); } },
+        },
+        () => "build",
+      );
+      try {
+        const server = await host.buildMcpServer("ses_create_perm_race", root);
+        const res = await callMcpRpc(server!.url, tokenOf(server!), "tools/call", { name: "worktree_create", arguments: { name: "feat" } });
+        expect(res.body.result).toBeUndefined();
+        expect(String(res.body.error?.message ?? "")).toContain("revoked");
+        expect(createCalls).toHaveLength(0);
       } finally {
         await host.dispose();
       }
@@ -1385,6 +1523,7 @@ describe("worktree bridge parallel canonicalization", () => {
             list: async () => [{ name: `wt-${secretToken}`, directory: path.join(root, `dir-${secretToken}`) }],
             create: async () => ({ directory: path.join(root, `dir-${secretToken}`) }),
           },
+          permission: { assert: async () => {} },
         } as OpenCodeWorktreeHostContext,
         () => "build",
       );
@@ -1516,7 +1655,7 @@ describe("worktree bridge parallel canonicalization", () => {
       let createCalls = 0;
       let host!: WorktreeBridgeHost;
       host = new WorktreeBridgeHost(
-        { projectID: "proj_create_validate_revoke", worktree: { create: async () => { createCalls += 1; return { directory: path.join(root, "created-wt") }; } } },
+        { projectID: "proj_create_validate_revoke", worktree: { create: async () => { createCalls += 1; return { directory: path.join(root, "created-wt") }; } }, permission: { assert: async () => {} } },
         () => "build",
       );
       const originalNative = fs.realpath.native;
@@ -1547,7 +1686,7 @@ describe("worktree bridge parallel canonicalization", () => {
       let createCalls = 0;
       let host!: WorktreeBridgeHost;
       host = new WorktreeBridgeHost(
-        { projectID: "proj_create_stat_revoke", worktree: { create: async () => { createCalls += 1; return { directory: path.join(root, "created-wt") }; } } },
+        { projectID: "proj_create_stat_revoke", worktree: { create: async () => { createCalls += 1; return { directory: path.join(root, "created-wt") }; } }, permission: { assert: async () => {} } },
         () => "build",
       );
       const realStat = fs.promises.stat.bind(fs.promises);

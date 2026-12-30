@@ -7,6 +7,7 @@ import { editDistance, formatError, hasNonDriveColon, isPathInsideRoot, isSensit
 import { deriveSafeShellSavePattern, isUnsafeWorkspacePath } from "../src/session-permissions.js";
 import { requestPinnedTarget } from "../src/code-mode-mcp.mjs";
 import { resolveCodeModeMcpTargets } from "../src/code-mode-config.js";
+import { mcpErrorResult, mcpJsonResult } from "../src/mcp-http.js";
 
 const REF_SENSITIVE_QUERY_WORDS = new Set(["token", "secret", "password", "passwd", "pwd", "key", "signature", "sig", "credential", "credentials", "auth", "authorization", "apikey", "jwt", "bearer"]);
 const refIsSensitiveQueryName = (name: string) =>
@@ -1743,4 +1744,31 @@ describe("B27, B28, and B29 shell save pattern regression fixes", () => {
   test.each(b29Cases)("B29: deriveSafeShellSavePattern handles %s", (command, expected) => {
     expect(deriveSafeShellSavePattern(command, cwd)).toBe(expected);
   });
+});
+
+test("matchesSensitiveGlobToken caches segments and lowercased targets without stale matches", () => {
+  const targets = [".env", "secret", "token"];
+  const options = { targets, skipDoubleStar: true, checkRelativePath: true };
+  expect(matchesSensitiveGlobToken("foo*/secret/config.json", options)).toBe(true);
+  expect(matchesSensitiveGlobToken("FOO*/SeCrEt/config.json", options)).toBe(true);
+  expect(matchesSensitiveGlobToken("[z-a]*", options)).toBe(false);
+  expect(matchesSensitiveGlobToken("[z-a]*", options)).toBe(false);
+  expect(matchesSensitiveGlobToken("src/*.ts", options)).toBe(false);
+  targets.push("private-key");
+  expect(matchesSensitiveGlobToken("src/*/PRIVATE-KEY", options)).toBe(true);
+  expect(matchesSensitiveGlobToken("src/*.ts", options)).toBe(false);
+});
+
+test("mcp result helpers redact secrets without mutating the caller's secrets array", () => {
+  const secrets = ["beta-secret", "alpha-secret-long"];
+  const err = mcpErrorResult("failed with alpha-secret-long and beta-secret", secrets);
+  expect(err.isError).toBe(true);
+  expect(err.content[0]!.text).toBe("failed with [REDACTED] and [REDACTED]");
+  const json = mcpJsonResult({ token: "alpha-secret-long", nested: ["beta-secret", "ok"] }, secrets);
+  expect(json.isError).toBeUndefined();
+  expect(JSON.parse(json.content[0]!.text)).toEqual({ token: "[REDACTED]", nested: ["[REDACTED]", "ok"] });
+  expect(secrets).toEqual(["beta-secret", "alpha-secret-long"]);
+  secrets.push("gamma-secret");
+  expect(mcpErrorResult("failed with gamma-secret", secrets).content[0]!.text).not.toContain("gamma-secret");
+  expect(secrets).toEqual(["beta-secret", "alpha-secret-long", "gamma-secret"]);
 });

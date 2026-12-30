@@ -66,9 +66,13 @@ function sortedSecretsFor(secrets) {
 
 export const PEM_TRIGGER_RE = /-----BEGIN/i;
 export const SECRET_ENV_KEY_RE = /(?:key|token|secret|pass|pwd|auth|credential|cookie|private|bearer|session)/i;
+const AUTH_HEADER_NAMES = "authorization|proxy-authorization|x-api-key|cookie|set-cookie";
+const SECRET_KEY_NAMES = "password|passwd|pwd|token|secret|api[-_]key|apikey|access[-_]key|private[-_]key|client[-_]secret|accessToken|clientSecret|privateKey|refreshToken|authToken|secretKey|accessKey|[A-Z0-9_-]+[-_](?:KEY|TOKEN|SECRET|PASSWORD)";
 const BEARER_TRIGGER_RE = /\bBearer\s/i;
-const AUTH_HEADER_TRIGGER_RE = /\b(?:authorization|proxy-authorization|x-api-key|cookie|set-cookie)\s*:/i;
-const KEY_VALUE_TRIGGER_RE = /\b(?:password|passwd|pwd|token|secret|api[-_]key|apikey|access[-_]key|private[-_]key|client[-_]secret|accessToken|clientSecret|privateKey|refreshToken|authToken|secretKey|accessKey|[A-Z0-9_-]+[-_](?:KEY|TOKEN|SECRET|PASSWORD))["']?\s*[:=]/i;
+const AUTH_HEADER_TRIGGER_RE = new RegExp(String.raw`\b(?:${AUTH_HEADER_NAMES})\s*:`, "i");
+const KEY_VALUE_TRIGGER_RE = new RegExp(String.raw`\b(?:${SECRET_KEY_NAMES})["']?\s*[:=]`, "i");
+const AUTH_HEADER_VALUE_RE = new RegExp(String.raw`\b(${AUTH_HEADER_NAMES})\s*:\s*([^\r\n]+)`, "gi");
+const KEY_VALUE_RE = new RegExp(String.raw`\b(${SECRET_KEY_NAMES})["']?\s*[:=]\s*("(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'|\x60(?:[^\x60\\\r\n]|\\.)*\x60|["'\x60][^\s]*|[^\s"'\x60{}()[\],;][^\s"'\x60]*)`, "gi");
 const SECRET_PREFIX_RULES = [
   [["eyJ"], /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g],
   [["ya29."], /\bya29\.[A-Za-z0-9._-]{10,}\b/g],
@@ -158,13 +162,16 @@ export function truncateUtf8(text, maxBytes, marker = "\n...[truncated middle]..
   return truncateAroundMarker(text, limit, marker, text, true);
 }
 
+const QUERY_SEP_RE = /[?&]/g;
+const QUERY_NAME_RE = /(?:%[0-9A-Fa-f]{2}|[\w.\-\[\]+~])+/y;
+
 function redactSensitiveQueryParams(text) {
   let out = null, last = 0, i = 0, sep;
-  const length = text.length, sepRe = /[?&]/g, nameRe = /(?:%[0-9A-Fa-f]{2}|[\w.\-\[\]+~])+/y;
-  while ((sepRe.lastIndex = i, sep = sepRe.exec(text))) {
+  const length = text.length;
+  while ((QUERY_SEP_RE.lastIndex = i, sep = QUERY_SEP_RE.exec(text))) {
     i = sep.index;
-    nameRe.lastIndex = i + 1;
-    const nameMatch = nameRe.exec(text);
+    QUERY_NAME_RE.lastIndex = i + 1;
+    const nameMatch = QUERY_NAME_RE.exec(text);
     const j = i + 1 + (nameMatch ? nameMatch[0].length : 0);
     if (j === i + 1 || text.charCodeAt(j) !== 61) {
       i = j;
@@ -251,7 +258,7 @@ function scrubSecretsWithSorted(text, sorted) {
     scrubbed = scrubbed.replace(/\bBearer\s+[A-Za-z0-9\-._~+/]+=*/gi, "Bearer [REDACTED]");
   }
   if (hasColon && (scrubbed.length <= 256 || AUTH_HEADER_HINT_RE.test(scrubbed))) {
-    scrubbed = scrubbed.replace(/\b(authorization|proxy-authorization|x-api-key|cookie|set-cookie)\s*:\s*([^\r\n]+)/gi, (_m, h) => `${h}: [REDACTED]`);
+    scrubbed = scrubbed.replace(AUTH_HEADER_VALUE_RE, (_m, h) => `${h}: [REDACTED]`);
   }
   if (hasNonPunctTrigger) {
     for (const [tokens, re] of SECRET_PREFIX_RULES) {
@@ -260,7 +267,7 @@ function scrubSecretsWithSorted(text, sorted) {
   }
   if (hasColonOrEq && (scrubbed.length <= 256 || KEY_VALUE_HINT_RE.test(scrubbed))) {
     scrubbed = scrubbed.replace(
-      /\b(password|passwd|pwd|token|secret|api[-_]key|apikey|access[-_]key|private[-_]key|client[-_]secret|accessToken|clientSecret|privateKey|refreshToken|authToken|secretKey|accessKey|[A-Z0-9_-]+[-_](?:KEY|TOKEN|SECRET|PASSWORD))["']?\s*[:=]\s*("(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'|`(?:[^`\\\r\n]|\\.)*`|["'`][^\s]*|[^\s"'`{}()[\],;][^\s"'`]*)/gi,
+      KEY_VALUE_RE,
       (_m, name) => `${name}=[REDACTED]`,
     );
   }
@@ -409,6 +416,10 @@ export function isSensitiveRelativePath(relativePath, options = {}) {
   return false;
 }
 
+const GLOB_SEGMENT_REGEXP_CACHE_LIMIT = 512;
+const globSegmentRegExpCache = new Map();
+const lowerGlobTargetsCache = new WeakMap();
+
 function globSegmentRegExp(segment, checkRelativePath) {
   const star = checkRelativePath ? "[^/]*" : ".*", single = checkRelativePath ? "[^/]" : ".";
   const buildPattern = (allowCharacterClasses) => {
@@ -434,6 +445,24 @@ function globSegmentRegExp(segment, checkRelativePath) {
   }
 }
 
+function cachedGlobSegmentRegExp(segment, checkRelativePath) {
+  const key = `${checkRelativePath ? 1 : 0}\0${segment}`;
+  const cached = globSegmentRegExpCache.get(key);
+  if (cached) return cached;
+  const compiled = globSegmentRegExp(segment, checkRelativePath);
+  if (globSegmentRegExpCache.size >= GLOB_SEGMENT_REGEXP_CACHE_LIMIT) globSegmentRegExpCache.delete(globSegmentRegExpCache.keys().next().value);
+  globSegmentRegExpCache.set(key, compiled);
+  return compiled;
+}
+
+function lowerGlobTargets(targets) {
+  const cached = lowerGlobTargetsCache.get(targets);
+  if (cached && cached.raw.length === targets.length && cached.raw.every((target, i) => target === targets[i])) return cached.lower;
+  const raw = [...targets], lower = raw.map((target) => target.toLowerCase());
+  lowerGlobTargetsCache.set(targets, { raw, lower });
+  return lower;
+}
+
 /**
  * Returns true when a glob token has a segment matching any sensitive target.
  * @param {string} raw
@@ -441,11 +470,11 @@ function globSegmentRegExp(segment, checkRelativePath) {
  */
 export function matchesSensitiveGlobToken(raw, { targets, skipDoubleStar = false, checkRelativePath = false }) {
   if (!/[*?[\]]/.test(raw)) return false;
-  const lowerTargets = targets.map((target) => target.toLowerCase());
+  const lowerTargets = lowerGlobTargets(targets);
   for (const segment of raw.replaceAll("\\", "/").split("/")) {
     if (!segment || (skipDoubleStar && segment === "**")) continue;
     if (/[*?[\]]/.test(segment)) {
-      const re = globSegmentRegExp(segment, checkRelativePath);
+      const re = cachedGlobSegmentRegExp(segment, checkRelativePath);
       if (targets.some((target) => re.test(target))) return true;
     } else if (lowerTargets.includes(segment.toLowerCase()) || (checkRelativePath && isSensitiveRelativePath(segment, { blockGitDir: true }))) return true;
   }

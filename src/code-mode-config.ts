@@ -15,7 +15,7 @@ export const CODE_MODE_MAX_OUTPUT_BYTES = 512 * 1024;
 export const CODE_MODE_MAX_FILE_BYTES = 2 * 1024 * 1024;
 export const CODE_MODE_PLUGIN_TOOL_TARGET = "opencode-plugin-tools";
 export const RESERVED_MCP_NAMES: ReadonlySet<string> = new Set([CODE_MODE_SERVER_NAME, "opencode", "opencode-code-mode", "opencode-skill", "opencode-subagent", "opencode-delegate", "opencode-worktree", CODE_MODE_PLUGIN_TOOL_TARGET]);
-export const CODE_MODE_BUILTIN_NAMES: ReadonlySet<string> = new Set(["search", "read", "glob", "grep", "webfetch", "fetch", "builtin"]);
+const CODE_MODE_BUILTIN_NAMES: ReadonlySet<string> = new Set(["search", "read", "glob", "grep", "webfetch", "fetch", "builtin"]);
 
 export function getRootMcpNamespace(name: string): string {
   const trimmed = name.trim();

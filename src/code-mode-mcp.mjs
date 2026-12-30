@@ -485,10 +485,10 @@ function countNewlines(str) {
   return count;
 }
 
-function redactMultilineSecrets(rawText) {
+function redactMultilineSecrets(rawText, hasPem = PEM_TRIGGER_RE.test(rawText), initialInPem = false) {
   let replaced = rawText;
-  if (PEM_TRIGGER_RE.test(rawText)) {
-    const redactPemLine = createPemLineRedactor();
+  if (hasPem) {
+    const redactPemLine = createPemLineRedactor(initialInPem);
     replaced = rawText.split(/\r?\n/).map(redactPemLine).join("\n");
   }
   if (!mightContainSecret(replaced)) {
@@ -504,8 +504,8 @@ function redactMultilineSecrets(rawText) {
 const PEM_LINE_BEGIN_RE = /-----BEGIN [A-Z0-9 ]+-----/i;
 const PEM_LINE_END_RE = /-----END [A-Z0-9 ]+-----/i;
 
-function createPemLineRedactor() {
-  let inPem = false;
+function createPemLineRedactor(initialInPem = false) {
+  let inPem = initialInPem;
   return (line) => {
     if (inPem) {
       if (PEM_LINE_END_RE.test(line)) inPem = false;
@@ -515,6 +515,20 @@ function createPemLineRedactor() {
     inPem = !PEM_LINE_END_RE.test(line);
     return "[REDACTED]";
   };
+}
+
+function pemStateBeforeLine(text, lineCount) {
+  let inPem = false, start = 0;
+  for (let i = 0; i < lineCount; i += 1) {
+    const nl = text.indexOf("\n", start);
+    if (nl === -1) break;
+    const end = nl > start && text.charCodeAt(nl - 1) === 13 ? nl - 1 : nl;
+    const line = text.slice(start, end);
+    if (inPem) { if (PEM_LINE_END_RE.test(line)) inPem = false; }
+    else if (PEM_LINE_BEGIN_RE.test(line)) inPem = !PEM_LINE_END_RE.test(line);
+    start = nl + 1;
+  }
+  return inPem;
 }
 
 function redactPemLinesInText(text) {
@@ -680,8 +694,9 @@ async function readTool(input, root, limits, checkExternalPath) {
   const scanned = scanReadLineWindow(text, offset, limit);
   const { totalLines, startOffset, tail, startIdx, endIdx, winStart } = scanned;
   const hasPem = PEM_TRIGGER_RE.test(text);
-  const redactedText = hasPem ? redactMultilineSecrets(text) : redactMultilineSecrets(scanned.rawText);
-  const sliceBase = hasPem ? 0 : winStart;
+  const initialInPem = hasPem && winStart > 0 ? pemStateBeforeLine(text, winStart) : false;
+  const redactedText = redactMultilineSecrets(scanned.rawText, hasPem, initialInPem);
+  const sliceBase = winStart;
   const selectedRaw = redactedText.split("\n").slice(startIdx - sliceBase, endIdx - sliceBase);
   const oversized = [];
   const selected = selectedRaw.map((line, idx) => {
@@ -783,13 +798,20 @@ async function grepTool(input, root, limits, checkExternalPath) {
 
   const GREP_IN_MEMORY_LIMIT = 64 * 1024;
 
-  const createLineScanner = (rel) => {
+  const createLineScanner = (rel, hasPem) => {
     const localMatches = [], beforeBuffer = [], pendingAfter = [];
     let perFile = 0, count = 0, lineNumber = 0;
-    const redactPemLine = createPemLineRedactor();
+    let redactPemLine = hasPem === true ? createPemLineRedactor() : null;
+    const redactLine = (rawLine) => {
+      if (hasPem === false) return rawLine;
+      if (redactPemLine) return redactPemLine(rawLine);
+      if (!rawLine.includes("-----") || !PEM_LINE_BEGIN_RE.test(rawLine)) return rawLine;
+      redactPemLine = createPemLineRedactor();
+      return redactPemLine(rawLine);
+    };
     const feed = (rawLine) => {
       lineNumber += 1;
-      const line = redactPemLine(rawLine);
+      const line = redactLine(rawLine);
       let contextEntry;
       const contextScrubbed = () => {
         if (!contextEntry) contextEntry = { raw: line, scrubbed: scrubbedGrepLine(line) };
@@ -838,7 +860,7 @@ async function grepTool(input, root, limits, checkExternalPath) {
         if (buffer.subarray(0, 8_192).includes(0)) return { ok: false };
         const rawText = buffer.toString("utf8");
         const text = rawText.startsWith("\uFEFF") ? rawText.slice(1) : rawText;
-        const scanner = createLineScanner(rel);
+        const scanner = createLineScanner(rel, PEM_TRIGGER_RE.test(text));
         if (text.length > 0) {
           const lines = text.split(/\r?\n/);
           if (lines.length > 0 && lines[lines.length - 1] === "" && (text.endsWith("\n") || text.endsWith("\r"))) lines.pop();
@@ -1546,7 +1568,8 @@ async function runCodeMode(options, hostBridge, onToolEvent) {
   const checkIntermediateLimit = (value) => {
     if (20 + estimateMaxJsonBytes(value, limits.maxFileBytes - 20) <= limits.maxFileBytes) return undefined;
     const serialized = JSON.stringify({ ok: true, value });
-    if (serialized.length <= limits.maxFileBytes && !(serialized.length * 3 > limits.maxFileBytes && Buffer.byteLength(serialized, "utf8") > limits.maxFileBytes)) return undefined;
+    const bytes = serialized.length * 3 > limits.maxFileBytes ? Buffer.byteLength(serialized, "utf8") : serialized.length;
+    if (serialized.length <= limits.maxFileBytes && bytes <= limits.maxFileBytes) return undefined;
     return { kind: "Truncated", error: "Tool result exceeds the " + limits.maxFileBytes + "-byte intermediate limit" };
   };
   const invoke = async (name, inputJson, signal) => {

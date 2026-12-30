@@ -55,11 +55,11 @@ export function mcpTextResult(text: string, isError?: boolean): McpTextToolResul
 }
 
 export function mcpErrorResult(text: string, secrets?: readonly string[]): McpTextToolResult {
-  return mcpTextResult(scrubSecrets(text, secrets ? [...secrets] : undefined), true);
+  return mcpTextResult(scrubSecrets(text, secrets), true);
 }
 
 export function mcpJsonResult(value: unknown, secrets?: readonly string[]): McpTextToolResult {
-  return mcpTextResult(JSON.stringify(scrubDeepValue(value, secrets ? [...secrets] : undefined), null, 2));
+  return mcpTextResult(JSON.stringify(scrubDeepValue(value, secrets), null, 2));
 }
 
 export function setBoundedMapEntry<K, V>(map: Map<K, V>, key: K, value: V, maxSize: number): void {
@@ -502,9 +502,7 @@ export class LoopbackMcpHttpServer<TCap extends McpSessionCapability> {
       }
 
       const active = this.capabilities.get(sessionID);
-      if (!active || active.token !== cap.token || !verifyBearerAuthorization(req.headers.authorization, active.tokenHash)) {
-        return jsonErr(401, "Unauthorized");
-      }
+      if (!active || active.token !== cap.token) return jsonErr(401, "Unauthorized");
 
       const bodyBuf = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, totalBytes);
       let message: any;
