@@ -85,6 +85,7 @@ async function setupMockPlugin(params?: {
   readonly integrationCredential?: any;
   readonly integrationGet?: (input: any) => any;
   readonly connectExternal?: (input: any) => Promise<any>;
+  readonly onStorageRead?: (key: string) => void;
   readonly onStorageWrite?: (operation: "set" | "remove", key: string) => void | Promise<void>;
 }) {
   const dir = params?.directory ?? createTempWorkspace();
@@ -157,6 +158,7 @@ async function setupMockPlugin(params?: {
     options: params?.options ?? {},
     storage: {
       get: async (key: string) => {
+        params?.onStorageRead?.(key);
         const val = storageMap.get(key);
         return val === undefined ? undefined : structuredClone(val);
       },
@@ -404,7 +406,7 @@ describe("server settings persistence and RPC handlers", () => {
     });
   });
 
-  test("legacy import is idempotent once the migration marker exists and keeps warning about stale options", async () => {
+  test("legacy import is idempotent but an explicit bridge disable still applies", async () => {
     const dir = createTempWorkspace();
     const sharedStorage: Record<string, any> = {};
     try {
@@ -414,19 +416,27 @@ describe("server settings persistence and RPC handlers", () => {
       });
       await withMockPlugin({
         directory: dir,
-        options: { worktrees: false, quotaBridge: { port: 43213 }, codeMode: { enabled: false } },
+        options: { worktrees: false, quotaBridge: { port: 43213 }, codeMode: { enabled: false }, mcpForward: false },
         initialStorage: sharedStorage,
       }, async (second) => {
         expect(second.storageMap.get(SETTINGS_STORAGE_KEY)).toEqual({ skills: false, quotaBridge: { port: 43212 } });
         const snap = await second.callRpc("getSettings");
         expect(snap.effective.skills).toBe(false);
         expect(snap.effective.worktrees).toBe(true);
-        expect(snap.effective.codeMode.enabled).toBe(true);
+        expect(snap.effective.codeMode.enabled).toBe(false);
+        expect(snap.effective.mcpForward.enabled).toBe(false);
         expect(snap.effective.quotaBridge.port).toBe(43212);
-        expect(snap.legacyOptionsNotice).toContain("no longer read");
+        expect(snap.legacyOptionsNotice).toContain("keeps Code Mode and MCP forwarding off");
         const status = await second.callRpc("status");
         expect(status.summary).toContain("Warning [config]");
-        expect(status.summary).toContain("no longer read");
+        expect(status.summary).toContain("keeps Code Mode and MCP forwarding off");
+        const codeModeError = expectRpcError(await second.callRpc("updateSettings", { codeMode: { enabled: true } }), "invalid_input", "settings_error");
+        const mcpError = expectRpcError(await second.callRpc("updateSettings", { mcpForward: { enabled: true } }), "invalid_input", "settings_error");
+        expect(codeModeError.data.message).toContain("Code Mode is disabled");
+        expect(mcpError.data.message).toContain("MCP forwarding is disabled");
+        const reset = await second.callRpc("resetSettings", {});
+        expect(reset.effective.codeMode.enabled).toBe(false);
+        expect(reset.effective.mcpForward.enabled).toBe(false);
         for (const [key, value] of second.storageMap.entries()) sharedStorage[key] = value;
       });
       await withMockPlugin({ directory: dir, options: {}, initialStorage: sharedStorage }, async (third) => {
@@ -443,6 +453,25 @@ describe("server settings persistence and RPC handlers", () => {
     expect(hasLegacyPluginOptions(undefined)).toBe(false);
     expect(hasLegacyPluginOptions({ skills: false })).toBe(true);
     expect(DEFAULT_EFFECTIVE_SETTINGS).toEqual(mergeEffectiveSettings({}));
+  });
+
+  test("does not start or overwrite saved settings when a startup storage read fails", async () => {
+    const dir = createTempWorkspace();
+    const writes: string[] = [];
+    try {
+      for (const unavailable of [SETTINGS_STORAGE_KEY, SETTINGS_MIGRATED_STORAGE_KEY]) {
+        await expect(setupMockPlugin({
+          directory: dir,
+          options: { codeMode: { enabled: false } },
+          initialStorage: { [SETTINGS_STORAGE_KEY]: { codeMode: { enabled: false } } },
+          onStorageRead: (key) => { if (key === unavailable) throw new Error("storage unavailable"); },
+          onStorageWrite: (_op, key) => { writes.push(key); },
+        })).rejects.toThrow("Could not load saved Antigravity settings.");
+      }
+      expect(writes).toEqual([]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test("gui.quotaPill validates tri-state modes and normalizes legacy booleans", () => {

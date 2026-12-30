@@ -106,10 +106,22 @@ export default Plugin.define({
   async setup(ctx: Plugin.Context) {
     const bridgeGeneration = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
     const rawOpts: Record<string, any> = (ctx.options ?? {}) as Record<string, any>;
-    const readStorage = async (key: string) => ctx.storage.get(key).catch(() => undefined);
     const envQuotaPort = () => parseEnvQuotaBridgePort(process.env[QUOTA_BRIDGE_PORT_ENV]);
-
-    const [rawStoredOverrides, migratedMarker] = await Promise.all([readStorage(SETTINGS_STORAGE_KEY), readStorage(SETTINGS_MIGRATED_STORAGE_KEY)]);
+    const [rawStoredOverrides, migratedMarker] = await Promise.all([
+      ctx.storage.get(SETTINGS_STORAGE_KEY),
+      ctx.storage.get(SETTINGS_MIGRATED_STORAGE_KEY),
+    ]).catch(() => { throw new Error("Could not load saved Antigravity settings."); });
+    const codeModeDisabledByConfig = rawOpts.codeMode === false || rawOpts.codeMode?.enabled === false;
+    const forwardingDisabledByConfig = rawOpts.mcpForward === false || rawOpts.mcpForward?.enabled === false;
+    const hasConfigRestrictions = codeModeDisabledByConfig || forwardingDisabledByConfig;
+    const resolveEffectiveSettings = (overrides: StoredSettingsOverrides, port?: number) => {
+      const settings = mergeEffectiveSettings(overrides, port);
+      return {
+        ...settings,
+        codeMode: { ...settings.codeMode, enabled: settings.codeMode.enabled && !codeModeDisabledByConfig },
+        mcpForward: { ...settings.mcpForward, enabled: settings.mcpForward.enabled && !forwardingDisabledByConfig },
+      };
+    };
     let storedOverrides: StoredSettingsOverrides = sanitizeStoredOverrides(rawStoredOverrides);
     const legacyPresent = hasLegacyPluginOptions(rawOpts);
     let legacyOptionsNotice: string | undefined;
@@ -119,12 +131,20 @@ export default Plugin.define({
       const merged = mergeImportedOverrides(storedOverrides, imported);
       if (Object.keys(merged).length > 0) { storedOverrides = merged; await ctx.storage.set(SETTINGS_STORAGE_KEY, merged as any); }
       await ctx.storage.set(SETTINGS_MIGRATED_STORAGE_KEY, { migratedAt: Date.now(), version: 1 } as any);
-      legacyOptionsNotice = "Options from opencode.json(c) were imported into Antigravity Settings. You can remove that options block.";
+      legacyOptionsNotice = hasConfigRestrictions
+        ? "Options from opencode.json(c) were imported into Antigravity Settings."
+        : "Options from opencode.json(c) were imported into Antigravity Settings. You can remove that options block.";
       legacyWarnings.push(...warnings);
     } else if (legacyPresent) {
-      legacyOptionsNotice = "OpenCode no longer reads Antigravity options from opencode.json(c). Use Antigravity Settings and remove that block.";
+      legacyOptionsNotice = hasConfigRestrictions
+        ? "Use Antigravity Settings for options already imported from opencode.json(c)."
+        : "OpenCode no longer reads Antigravity options from opencode.json(c). Use Antigravity Settings and remove that block.";
     }
-    let effectiveSettings = mergeEffectiveSettings(storedOverrides, envQuotaPort()), settingsUpdatedAt = Date.now();
+    if (hasConfigRestrictions) {
+      const disabled = [codeModeDisabledByConfig && "Code Mode", forwardingDisabledByConfig && "MCP forwarding"].filter(Boolean).join(" and ");
+      legacyOptionsNotice = `${legacyOptionsNotice} The configuration keeps ${disabled} off.`;
+    }
+    let effectiveSettings = resolveEffectiveSettings(storedOverrides, envQuotaPort()), settingsUpdatedAt = Date.now();
     const binaryDiagnosticPromise = resolveAgyBinaryDiagnosticAsync().catch(() => undefined);
     let stopped = false, bridgeReady = false, bridgeRef: AgySessionBridge | undefined, openCodeMcpServers: ReadonlyArray<readonly [string, any]> = [];
     let websearchDisabled = false, todoToolEnabled = false;
@@ -242,7 +262,7 @@ export default Plugin.define({
         .map((tool: any) => tool.options.namespace.trim()).filter((ns: string) => ns !== CODE_MODE_PLUGIN_TOOL_TARGET))];
       if (signal?.aborted) throw abortError(signal);
       return {
-        effective: mergeEffectiveSettings(storedOverrides, extPort),
+        effective: resolveEffectiveSettings(storedOverrides, extPort),
         overrides: toPublicOverrides(storedOverrides),
         quotaBridgeToken: resolveQuotaBridgeTokenState(storedOverrides, extTok).info,
         quotaBridgePort: resolveQuotaBridgePortState(storedOverrides, extPort).info,
@@ -337,7 +357,7 @@ export default Plugin.define({
         try {
           const extTok = externalEnvQuotaToken(), extPort = envQuotaPort();
           const prevTok = resolveQuotaBridgeTokenState(storedOverrides, extTok).effectiveToken;
-          const nextOv = applied.next, nextEff = mergeEffectiveSettings(nextOv, extPort);
+          const nextOv = applied.next, nextEff = resolveEffectiveSettings(nextOv, extPort);
           const nextTok = resolveQuotaBridgeTokenState(nextOv, extTok).effectiveToken;
           const changedKeys = diffEffectiveSettings(effectiveSettings, nextEff, prevTok, nextTok);
           const snapshotChanged = changedKeys.length > 0 || !areStoredOverridesEqual(storedOverrides, nextOv);
@@ -577,7 +597,15 @@ export default Plugin.define({
               return { reset: true, sessionID };
             },
             getSettings: (_input: any, rpcCtx) => buildCurrentSettingsSnapshot(rpcCtx.signal),
-            updateSettings: (input: any, rpcCtx) => runSettingsMutation(rpcCtx, (cur) => applyPatchToOverrides(cur, input as AgyUpdateSettingsInput, externalEnvQuotaToken, envQuotaPort)),
+            updateSettings: (input: AgyUpdateSettingsInput, rpcCtx) => runSettingsMutation(rpcCtx, (cur) => {
+              if (codeModeDisabledByConfig && input?.codeMode?.enabled === true) {
+                return { ok: false, code: "invalid_input", message: "Code Mode is disabled in opencode.json(c)." };
+              }
+              if (forwardingDisabledByConfig && input?.mcpForward?.enabled === true) {
+                return { ok: false, code: "invalid_input", message: "MCP forwarding is disabled in opencode.json(c)." };
+              }
+              return applyPatchToOverrides(cur, input, externalEnvQuotaToken, envQuotaPort);
+            }),
             resetSettings: (input: any, rpcCtx) => runSettingsMutation(rpcCtx, (cur) => applyResetToOverrides(cur, input as AgyResetSettingsInput | undefined)),
           });
         } catch (err) { bridge.addStartupWarning("rpc", errStr(err)); }
