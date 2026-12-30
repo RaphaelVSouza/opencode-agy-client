@@ -195,7 +195,9 @@ async function verifyPackedTarball(pkg) {
     const externals = ["@opencode/*", "@ai-sdk/*", "psychoscript", "@opentui/*", "solid-js"];
     const bundleArgs = ["build", ...entrypoints, "--target=bun", "--outdir", bundleOut, ...externals.flatMap((ext) => ["--external", ext])];
     const bundle = runTool("bun", bundleArgs, { cwd: pkgDir });
-    if (bundle.error) {
+    if (bundle.error?.code === "ENOENT") {
+      warn("packed entrypoints bundle with bun build skipped (bun is not installed)");
+    } else if (bundle.error) {
       fail(`packed entrypoints bundle with bun build (${bundle.error.message})`);
     } else if (bundle.status !== 0) {
       const details = `${bundle.stderr || ""}\n${bundle.stdout || ""}`.trim().split("\n").slice(0, 5).join(" ");

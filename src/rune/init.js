@@ -962,6 +962,18 @@ module.exports = plugin.defineWindow((ctx) => {
 
     /** @type {Map<string, { key: string, value: any }>} */
     const pillCache = new Map();
+
+    /** @param {any} session @param {string} mode @param {boolean} serverMatches @param {boolean} quotaMatches @param {number} nowMs */
+    const pillInputBase = (session, mode, serverMatches, quotaMatches, nowMs) => ({
+        providerID: session.providerId, modelID: session.modelId, quotaPillMode: mode,
+        entries: quotaMatches ? state.quotaEntries : [],
+        loading: state.quotaLoading && quotaMatches,
+        hasError: serverMatches && state.alert !== "",
+        idleIcon: "antigravity",
+        block: serverMatches ? state.block : { kind: "none" },
+        alert: serverMatches ? state.alert : "",
+        nowMs,
+    });
     /** @param {string} sessionId @param {any} pillCtx @returns {any} */
     function buildPillCapsuleForSession(sessionId, pillCtx) {
         if (!pillCtx) { pillCache.delete(sessionId); return undefined; }
@@ -971,10 +983,7 @@ module.exports = plugin.defineWindow((ctx) => {
         const key = `${sessionId}|${mode}|${quotaStateVersion}|${serverKey}|${state.quotaServerKey}|${state.quotaSessionId}|${quotaMatches}|${serverMatches}|${s.providerId || ""}|${s.modelId || ""}|${loading}|${alert}|${block?.kind || "none"}|${block?.untilMs ?? ""}|${block?.message ?? ""}|${cBucket}|${mBucket}`;
         const cached = pillCache.get(sessionId);
         if (cached && cached.key === key) { pillCache.delete(sessionId); pillCache.set(sessionId, cached); return cached.value; }
-        const value = helpers.buildComposerPillCapsule({
-            providerID: s.providerId, modelID: s.modelId, quotaPillMode: mode, entries: quotaMatches ? state.quotaEntries : [],
-            loading, hasError: serverMatches && alert !== "", idleIcon: "antigravity", block, alert, nowMs,
-        }) ?? null;
+        const value = helpers.buildComposerPillCapsule(pillInputBase(s, mode, serverMatches, quotaMatches, nowMs)) ?? null;
         pillCache.delete(sessionId); pillCache.set(sessionId, { key, value });
         if (pillCache.size > PILL_CACHE_MAX) pillCache.delete(/** @type {string} */ (pillCache.keys().next().value));
         return value;
@@ -998,9 +1007,8 @@ module.exports = plugin.defineWindow((ctx) => {
         if (!pillContext) return undefined;
         const { mode, session: s, serverMatches, quotaMatches } = pillContext;
         return helpers.buildComposerPillView({
-            providerID: s.providerId, modelID: s.modelId, quotaPillMode: mode, entries: quotaMatches ? state.quotaEntries : [],
-            loading: state.quotaLoading && quotaMatches, hasError: serverMatches && state.alert !== "", idleIcon: "antigravity",
-            block: serverMatches ? state.block : { kind: "none" }, alert: serverMatches ? state.alert : "", updateAvailable: state.updateAvailable, nowMs: System.Now(), utcOffset,
+            ...pillInputBase(s, mode, serverMatches, quotaMatches, System.Now()),
+            updateAvailable: state.updateAvailable, utcOffset,
             quotaUpdatedAt: quotaMatches ? state.quotaUpdatedAt : 0,
             quotaRefreshed: state.quotaRefreshed && quotaMatches,
             ...getPillFormatters(),
@@ -1424,6 +1432,7 @@ module.exports = plugin.defineWindow((ctx) => {
 
     ctx.Disposing.Connect(() => {
         disposed = true;
+        rearmQuotaPoll();
         quotaSeq.invalidate();
         quotaRefreshFlight = null;
         cancelRetry("settings");

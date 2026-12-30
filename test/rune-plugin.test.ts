@@ -2409,6 +2409,14 @@ describe("Rune host runtime", () => {
 
   });
 
+  test("ctx.Disposing wakes a sleeping quota poll so the poll task exits", async () => {
+    const harness = await bootWithSettings();
+    expect(harness.taskWaits).toEqual([300]);
+    expect(harness.taskSpawnsSettled()).toBe(0);
+    harness.dispose();
+    await flushMicrotasks();
+    expect(harness.taskSpawnsSettled()).toBe(1);
+  });
 
   test("commands read settingsChanged.Version() and quota pill reads settingsChanged and quotaChanged versions", async () => {
     const harness = await bootWithSettings();

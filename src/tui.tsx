@@ -265,6 +265,19 @@ export default Plugin.define({
       setQuotaAlert(tr.block, tr.alert, entries);
       return tr;
     };
+    const bumpBlockState = (): void => {
+      quotaSeq.invalidate();
+      blockStateVersion += 1;
+    };
+    const applyBlockStateUpdate = (
+      ev: { readonly kind: "state_changed"; readonly block: AgyBlockState } | { readonly kind: "session_reset" },
+      options?: { readonly schedule?: boolean },
+    ) => {
+      bumpBlockState();
+      const tr = applyBlockTransition(ev);
+      if (options?.schedule !== false) scheduleQuotaPoll();
+      return tr;
+    };
 
     function applyQuotaRpcError(err: unknown): void {
       const block = extractBlockStateFromRpcError(err);
@@ -374,9 +387,7 @@ export default Plugin.define({
         if (block && blockStateVersion !== startBlockStateVersion) return;
         lastRefreshedAt = 0;
         if (block) {
-          quotaSeq.invalidate();
-          blockStateVersion += 1;
-          applyBlockTransition({ kind: "state_changed", block });
+          applyBlockStateUpdate({ kind: "state_changed", block }, { schedule: false });
           if (isBlockActive(block, Date.now())) { scheduleQuotaPoll(); return; }
         }
         if (isQuotaSurfaceActive() && isAgyModelActive()) void fetchQuota({ force: true });
@@ -415,6 +426,11 @@ export default Plugin.define({
         if (result && typeof (result as { then?: unknown }).then === "function") void (result as Promise<unknown>).catch(() => {});
       } catch {}
     };
+    const announceBlockNotice = (tr: ReturnType<typeof applyBlockTransition>): void => {
+      if (!tr.notice) return;
+      toast(tr.notice.title, tr.notice.message, tr.notice.transition === "blocked" ? "warning" : "success", undefined, currentSessionID());
+      notifyAttention(tr.notice.title, tr.notice.message, tr.notice.transition === "blocked" ? "error" : "done");
+    };
 
     function currentBadge(): QuotaBadgeView | undefined {
       const model = context.ui.model.current();
@@ -424,7 +440,7 @@ export default Plugin.define({
     }
 
     function showTextDialog(title: string, message: string, size: "large" | "xlarge", options?: { readonly markdown?: boolean }): void {
-      if (options?.markdown) void ensureMarkdownSyntaxStyle();
+      if (options?.markdown && markdownSyntaxStyle() === undefined) void ensureMarkdownSyntaxStyle();
       const [copyFeedback, setCopyFeedback] = createSignal("");
       let copyTimer: ReturnType<typeof setTimeout> | undefined;
       const clearCopyTimer = () => { if (copyTimer !== undefined) { clearTimeout(copyTimer); copyTimer = undefined; } };
@@ -504,10 +520,7 @@ export default Plugin.define({
         const res = parseStatusResponse(await rpc.status({ ...(sessionID ? { sessionID } : {}), ...(verbose ? { verbose: true } : {}) }, currentRpcOptions(sessionID)));
         if (disposed) return;
         if (res.block && blockStateVersion === startBlockStateVersion) {
-          quotaSeq.invalidate();
-          blockStateVersion += 1;
-          applyBlockTransition({ kind: "state_changed", block: res.block });
-          scheduleQuotaPoll();
+          announceBlockNotice(applyBlockStateUpdate({ kind: "state_changed", block: res.block }));
         }
         await ensureMarkdownSyntaxStyle();
         if (disposed) return;
@@ -863,22 +876,15 @@ export default Plugin.define({
           scheduleQuotaPoll();
         },
         onStateChanged: (block) => {
-          quotaSeq.invalidate();
-          blockStateVersion += 1;
-          const tr = applyBlockTransition({ kind: "state_changed", block });
-          if (tr.notice) {
-            toast(tr.notice.title, tr.notice.message, tr.notice.transition === "blocked" ? "warning" : "success", undefined, currentSessionID());
-            notifyAttention(tr.notice.title, tr.notice.message, tr.notice.transition === "blocked" ? "error" : "done");
-          }
+          const tr = applyBlockStateUpdate({ kind: "state_changed", block }, { schedule: false });
+          announceBlockNotice(tr);
           if (tr.resumed) { lastRefreshedAt = 0; if (isQuotaSurfaceActive() && isAgyModelActive()) void fetchQuota({ force: true }); }
           scheduleQuotaPoll();
         },
         onSessionReset: (payload) => {
           const active = currentSessionID();
           if (payload.sessionID && active && payload.sessionID !== active) return;
-          quotaSeq.invalidate();
-          blockStateVersion += 1;
-          applyBlockTransition({ kind: "session_reset" });
+          applyBlockStateUpdate({ kind: "session_reset" }, { schedule: false });
           lastRefreshedAt = 0;
           scheduleQuotaPoll();
           toast("Antigravity", SESSION_RESET_TOAST_MESSAGE, "info", undefined, payload.sessionID ?? active);
@@ -912,12 +918,10 @@ export default Plugin.define({
         if (status !== undefined && blockStateVersion === startBlockStateVersion) {
           const block = parseStatusResponse(status).block;
           if (block && isBlockActive(block)) {
-            quotaSeq.invalidate();
-            blockStateVersion += 1;
+            bumpBlockState();
             updateQuotaState((d) => { d.block = block; d.alert = block.message; });
           } else if (quotaState.block !== undefined || quotaState.alert !== undefined) {
-            quotaSeq.invalidate();
-            blockStateVersion += 1;
+            bumpBlockState();
             updateQuotaState((d) => { d.block = undefined; d.alert = undefined; });
           }
           syncNowTimer();

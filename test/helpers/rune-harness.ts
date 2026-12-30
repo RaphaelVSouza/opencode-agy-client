@@ -130,6 +130,7 @@ export function createRuneHarness(options: RuneHarnessOptions = {}) {
   const taskHandles: RuneTaskHandle[] = [];
   const taskWaits: number[] = [];
   const taskErrors: unknown[] = [];
+  let settledTaskSpawns = 0;
   const memoCache = new Map<string, { version: unknown; value: unknown }>();
   const storeApis = new Map<string, { Get(): any; Set(next: any): void }>();
   const storeMemories = new Map<string, { Get(): any; Set(next: any): void }>();
@@ -248,6 +249,9 @@ export function createRuneHarness(options: RuneHarnessOptions = {}) {
         .then(run)
         .catch((error) => {
           taskErrors.push(error);
+        })
+        .then(() => {
+          settledTaskSpawns += 1;
         });
       return handle;
     },
@@ -633,6 +637,7 @@ export function createRuneHarness(options: RuneHarnessOptions = {}) {
     task,
     taskHandles,
     taskWaits,
+    taskSpawnsSettled: () => settledTaskSpawns,
     taskErrors,
     assertNoTaskErrors,
     sessions,

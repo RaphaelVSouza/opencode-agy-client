@@ -728,6 +728,13 @@ describe("src/tui.tsx", () => {
     await flushMicrotasks();
     expect(h.attentions.at(-1)?.sound).toEqual({ name: "error", when: "always" });
   }, { flush: 15 });
+  tuiTest("manual status refresh surfaces block transition toast and attention notice", sessionRouter, async (h) => {
+    await flushMicrotasks(25);
+    h.rpc.status = async () => ({ ...baseStatus, block: { kind: "cooldown", untilMs: Date.now() + 60_000, message: "Rate limited; retry later." } });
+    await globalCommand(h, "agy-client.status").run();
+    expect(h.toasts.at(-1)).toEqual({ title: "Antigravity paused", message: "Antigravity quota is paused during cooldown.", variant: "warning", sessionID: "sess-1" });
+    expect(h.attentions.at(-1)).toEqual({ title: "Antigravity paused", message: "Antigravity quota is paused during cooldown.", notification: { when: "blurred" }, sound: { name: "error", when: "always" } });
+  }, { flush: 15 });
   {
     let timeouts!: ReturnType<typeof captureTimeouts>;
     tuiTest("automatic update availability notifies attention blurred with a done sound", undefined, async (h) => {
