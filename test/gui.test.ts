@@ -14,8 +14,8 @@ import {
   buildMcpServerPickerItems,
   countSettingsOverrides,
   formatMcpServerDetail,
-  formatQuotaBridgePortStatus,
-  formatQuotaBridgeTokenStatus,
+  formatQuotaBridgePortFieldStatus,
+  formatQuotaBridgeTokenFieldStatus,
   normalizeGuiQuotaPillSetting,
   parseQuotaResponse,
   parseStatusResponse,
@@ -725,11 +725,11 @@ describe("GUI/TUI MCP detail parity", () => {
     }
 
     const tokenInfo = { configured: true, source: "storage" as const, readOnly: false, masked: "abcd…wxyz" };
-    expect(formatQuotaBridgeTokenDescription(tokenInfo)).not.toBe(formatQuotaBridgeTokenStatus(tokenInfo).description);
+    expect(formatQuotaBridgeTokenDescription(tokenInfo)).not.toBe(formatQuotaBridgeTokenFieldStatus(tokenInfo, "tui").description);
     expect(formatQuotaBridgeTokenDescription(tokenInfo)).toContain("abcd…wxyz");
     const portInfo = { port: 47921, source: "storage" as const, readOnly: false };
     expect(formatQuotaBridgePortDescription(portInfo)).toContain("47921");
-    expect(formatQuotaBridgePortStatus(portInfo).canEdit).toBe(true);
+    expect(formatQuotaBridgePortFieldStatus(portInfo, "tui").canEdit).toBe(true);
   });
 
   test("buildMcpServerRows delegates descriptions to formatMcpServerDetail", () => {

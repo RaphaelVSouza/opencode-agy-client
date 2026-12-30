@@ -75,13 +75,6 @@ export function unwrapRpcPayload(method: string, response: unknown): unknown {
 
 const quotaLevelToRuneColor = (level: QuotaBadgeLevel): "markdown-quote" | "markdown-code" | "markdown-heading" => (level === "low" ? "markdown-heading" : level === "warn" ? "markdown-code" : "markdown-quote");
 
-function formatPillPaceText(summary: string): string | undefined {
-  if (!summary) return undefined;
-  if (summary === "normal pace (enough until reset)") return "enough until reset";
-  if (summary.startsWith("normal pace (") && summary.endsWith(")")) return summary.slice("normal pace (".length, -1);
-  return summary;
-}
-
 const SHORT_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
 function pad2(n: number): string {
@@ -155,11 +148,11 @@ export function buildComposerPillView(input: Omit<GuiComposerPillInput, "actions
     ...(sidebarAlert ? [{ id: "alert", label: sidebarAlert.text, icon: sidebarAlert.level === "low" ? "circle-exclamation" : "warning", tone: sidebarAlert.level === "low" ? ("danger" as const) : ("warning" as const), ...(alertDetail ? { detail: alertDetail } : {}), kind: "info" as const }] : []),
     ...normalizedEntries.map((item) => {
       const percent = item.pct, row = assessQuotaRow(item.entry, percent, nowMs), pace = row.pace;
-      const paceText = formatPillPaceText(pace.summary);
+      const paceText = pace.paceText;
       const resetMs = row.resetMs, remaining = percent < 100 ? formatCompactDuration(resetMs, nowMs) : undefined;
       const resetBrief = percent < 100 && Number.isFinite(resetMs) ? formatResetBrief(resetMs, nowMs, getOffset(resetMs), nowOffset, input.formatDate) : undefined;
       const percentText = callFormatter(input.formatPercent, percent);
-      return { id: `bucket-${item.index}`, label: item.label, percent, ...(percentText !== undefined ? { percentText } : {}), color: quotaLevelToRuneColor(pace.level), kind: "info" as const, ...(pace ? { tooltip: pace.tooltip } : {}), ...(paceText && pace ? { paceText, paceLevel: pace.level } : {}), ...(remaining ? { remaining } : {}), ...(resetBrief ? { resetBrief } : {}) };
+      return { id: `bucket-${item.index}`, label: item.label, percent, ...(percentText !== undefined ? { percentText } : {}), color: quotaLevelToRuneColor(pace.level), kind: "info" as const, ...(pace ? { tooltip: pace.tooltip } : {}), ...(paceText ? { paceText, paceLevel: pace.level } : {}), ...(remaining ? { remaining } : {}), ...(resetBrief ? { resetBrief } : {}) };
     }),
   ];
   const actionRows = input.actions ? [

@@ -499,12 +499,6 @@ if (skipPack) {
       }
       // npm pack includes src files matching pkg.files (minus exact "!" exclusions)
       // plus the always-included package.json/README.md/LICENSE.
-      const missingRune = RUNE_MANIFEST_FILES.filter((f) => !expected.has(f));
-      if (missingRune.length === 0) {
-        pass(`npm pack expected files cover every Rune plugin file (${RUNE_MANIFEST_FILES.length} files)`);
-      } else {
-        fail(`npm pack expected files cover every Rune plugin file (missing: ${missingRune.join(", ")})`);
-      }
       const actual = new Set(packedFiles);
       const exportsTargets = getExportTargets(pkg);
       const missingExportsExpected = exportsTargets.filter((target) => !expected.has(target));

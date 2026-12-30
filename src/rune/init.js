@@ -115,7 +115,13 @@ module.exports = plugin.defineWindow((ctx) => {
     const retryHandles = /** @type {Record<string, any>} */ ({ settings: null, quota: null });
     const tasks = /** @type {any[]} */ ([]);
     let quotaPollWake = /** @type {(() => void) | null} */ (null);
+    let quotaPollTimer = /** @type {any} */ (null);
+    const cancelQuotaPollTimer = () => {
+        cancelHandle(quotaPollTimer);
+        quotaPollTimer = null;
+    };
     const rearmQuotaPoll = () => {
+        cancelQuotaPollTimer();
         const wake = quotaPollWake;
         if (!wake) return;
         quotaPollWake = null;
@@ -1399,12 +1405,22 @@ module.exports = plugin.defineWindow((ctx) => {
                 const remainingSeconds = Math.ceil(Math.max(1000, state.block.untilMs - now + 250) / 1000);
                 waitSeconds = Math.min(QUOTA_REFRESH_SECONDS, remainingSeconds);
             }
-            /** @type {() => void} */
-            let wake = () => {};
-            const rearmed = /** @type {Promise<"rearm">} */ (new Promise((resolve) => { wake = () => { resolve("rearm"); }; }));
-            quotaPollWake = wake;
-            const outcome = await Promise.race([task.wait(waitSeconds).then(() => "wait"), rearmed]);
-            if (quotaPollWake === wake) quotaPollWake = null;
+            /** @type {"wait" | "rearm"} */
+            let outcome = "wait";
+            /** @type {(kind: "wait" | "rearm") => void} */
+            let settle = () => {};
+            const outcomePromise = /** @type {Promise<"wait" | "rearm">} */ (new Promise((resolve) => { settle = (kind) => resolve(kind); }));
+            quotaPollWake = () => settle("rearm");
+            /** @type {any} */
+            let timer = null;
+            timer = task.delay(waitSeconds, () => {
+                if (quotaPollTimer === timer) quotaPollTimer = null;
+                settle("wait");
+            });
+            quotaPollTimer = timer;
+            outcome = await outcomePromise;
+            cancelQuotaPollTimer();
+            if (quotaPollWake) quotaPollWake = null;
             if (outcome === "rearm") continue;
             if (!disposed && windowVisible === true && state.connected === true && !helpers.isBlockActive(state.block, System.Now())) await refreshQuota(false);
         }

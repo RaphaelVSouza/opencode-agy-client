@@ -3,11 +3,12 @@
 // Invoked by scripts/lib/live-scenarios.mjs (`--run-json <config>`). Usage: node scripts/lib/tui-verify.mjs --help
 
 import { execFile } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { deleteEnvKeys, errorMessage, findNpmCli, sleep } from "./isolated-opencode.mjs";
+import { isMainEntry } from "./walk-src.mjs";
 
 const USAGE = `Usage: node scripts/lib/tui-verify.mjs [--help | --run-json <config>]
 
@@ -371,23 +372,7 @@ async function runTuiVerification(options) {
   };
 }
 
-function canonicalEntryPath(filePath) {
-  const resolved = path.resolve(filePath);
-  try {
-    return realpathSync(resolved);
-  } catch {
-    return resolved;
-  }
-}
-
-function isMainEntry() {
-  if (typeof process.argv[1] !== "string" || !process.argv[1]) return false;
-  const entryPath = canonicalEntryPath(process.argv[1]);
-  const modulePath = canonicalEntryPath(fileURLToPath(import.meta.url));
-  return process.platform === "win32" ? entryPath.toLowerCase() === modulePath.toLowerCase() : entryPath === modulePath;
-}
-
-if (isMainEntry()) {
+if (isMainEntry(import.meta.url)) {
   const args = process.argv.slice(2);
   if (args.length === 1 && (args[0] === "--help" || args[0] === "-h")) {
     console.log(USAGE);

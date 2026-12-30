@@ -687,6 +687,94 @@ describe("src/tui.tsx", () => {
     await globalCommand(h, "agy-client.settings").run();
     expect(patches).toEqual([{ tui: { sidebar: true } }]);
   }, { flush: 1 });
+  tuiTest("settings dialog opens immediately from the cached snapshot and refreshes settings in the background", undefined, async (h) => {
+    await flushMicrotasks(25);
+    const refresh = deferred<any>();
+    let settingsCalls = 0;
+    h.rpc.getSettings = () => {
+      settingsCalls += 1;
+      return refresh.promise;
+    };
+    const selectOpts: any[] = [];
+    const selectGates: Array<ReturnType<typeof deferred<any>>> = [];
+    h.context.ui.dialog.select = (opts: any) => {
+      selectOpts.push(opts);
+      const gate = deferred<any>();
+      selectGates.push(gate);
+      return gate.promise;
+    };
+    const patches: any[] = [];
+    h.rpc.updateSettings = async (patch: any) => { patches.push(patch); return baseSettings; };
+    const run = globalCommand(h, "agy-client.settings").run();
+    expect(selectOpts).toHaveLength(1);
+    expect(settingsCalls).toBe(1);
+    expect(selectOpts[0]!.options.find((option: any) => option.value === "tui.sidebar")?.footer).toBe("On");
+
+    const updated = {
+      ...baseSettings,
+      effective: { ...baseSettings.effective, tui: { ...baseSettings.effective.tui, sidebar: false } },
+      updatedAt: 2,
+    };
+    refresh.resolve(updated);
+    await flushMicrotasks(10);
+    selectGates[0]!.resolve("tui.sidebar");
+    await flushMicrotasks(10);
+    expect(selectOpts).toHaveLength(2);
+    expect(selectGates).toHaveLength(2);
+    selectGates[1]!.resolve(undefined);
+    await run;
+    expect(patches).toEqual([{ tui: { sidebar: true } }]);
+  }, { flush: 1 });
+  tuiTest("stale background settings refresh responses are ignored after the dialog closes", undefined, async (h) => {
+    await flushMicrotasks(25);
+    const stale = deferred<any>();
+    h.rpc.getSettings = () => stale.promise;
+    h.context.ui.dialog.select = async () => undefined;
+    await globalCommand(h, "agy-client.settings").run();
+
+    h.rpc.getSettings = () => new Promise(() => {});
+    const patches: any[] = [];
+    h.rpc.updateSettings = async (patch: any) => { patches.push(patch); return baseSettings; };
+    const selectOpts: any[] = [];
+    const selectGates: Array<ReturnType<typeof deferred<any>>> = [];
+    h.context.ui.dialog.select = (opts: any) => {
+      selectOpts.push(opts);
+      const gate = deferred<any>();
+      selectGates.push(gate);
+      return gate.promise;
+    };
+    const run = globalCommand(h, "agy-client.settings").run();
+    expect(selectOpts).toHaveLength(1);
+    stale.resolve({
+      ...baseSettings,
+      effective: { ...baseSettings.effective, tui: { ...baseSettings.effective.tui, sidebar: false } },
+      updatedAt: 2,
+    });
+    await flushMicrotasks(10);
+    selectGates[0]!.resolve("tui.sidebar");
+    await flushMicrotasks(10);
+    expect(selectOpts).toHaveLength(2);
+    selectGates[1]!.resolve(undefined);
+    await run;
+    expect(patches).toEqual([{ tui: { sidebar: false } }]);
+  }, { flush: 1 });
+  {
+    let settings!: ReturnType<typeof deferred<any>>;
+    tuiTest("settings dialog cold open awaits getSettings when no cached snapshot exists", undefined, async (h) => {
+      const selectOpts: any[] = [];
+      h.context.ui.dialog.select = async (opts: any) => { selectOpts.push(opts); return undefined; };
+      const run = globalCommand(h, "agy-client.settings").run();
+      await flushMicrotasks(10);
+      expect(selectOpts).toHaveLength(0);
+      settings.resolve(baseSettings);
+      await run;
+      expect(selectOpts).toHaveLength(1);
+    }, { flush: 1, setup: (h) => {
+        settings = deferred<any>();
+        h.rpc.status = () => new Promise(() => {});
+        h.rpc.getSettings = () => settings.promise;
+      } });
+  }
   tuiTest("quota bridge token rejects whitespace-only input and clears only empty input", undefined, async (h) => {
     const d = createSettingsDialogDriver(h, ["quotaBridge.token", "quotaBridge.token", undefined], ["   ", ""]);
     await globalCommand(h, "agy-client.settings").run();

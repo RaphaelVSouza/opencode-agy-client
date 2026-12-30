@@ -1,8 +1,8 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import ts from "typescript";
+import { isMainEntry, walkSrc } from "./lib/walk-src.mjs";
 
 const ELIGIBLE_FILE_RE = /^(src|test|scripts)\/.*\.(ts|tsx|mts|cts|js|mjs|cjs)$/;
 const EXCLUDED_FILES = new Set(["src/rune/helpers.js"]);
@@ -243,20 +243,6 @@ function parseUnifiedDiffLines(diffText) {
   return fileLines;
 }
 
-function walkDirEligible(dirPath, repoRoot, out) {
-  if (!fs.existsSync(dirPath)) return;
-  for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
-    if (entry.name.startsWith(".") || entry.name === "node_modules") continue;
-    const abs = path.join(dirPath, entry.name);
-    if (entry.isDirectory()) {
-      walkDirEligible(abs, repoRoot, out);
-    } else if (entry.isFile()) {
-      const rel = normalizeRepoPath(abs, repoRoot);
-      if (isEligibleRepoPath(rel)) out.push(rel);
-    }
-  }
-}
-
 function parseCliArgs(argv) {
   let base;
   const flags = new Map([["--committed", "committed"], ["--all", "all"], ["--whole-file", "wholeFile"]]);
@@ -291,7 +277,15 @@ function collectTargets(opts, repoRoot) {
 
   if (opts.all) {
     const relPaths = [];
-    for (const rootDir of ["src", "test", "scripts"]) walkDirEligible(path.join(repoRoot, rootDir), repoRoot, relPaths);
+    for (const rootDir of ["src", "test", "scripts"]) {
+      const dirPath = path.join(repoRoot, rootDir);
+      if (!fs.existsSync(dirPath)) continue;
+      for (const absPath of walkSrc(dirPath)) {
+        const relPath = normalizeRepoPath(absPath, repoRoot);
+        if (relPath.split("/").some((segment) => segment.startsWith(".") || segment === "node_modules")) continue;
+        if (isEligibleRepoPath(relPath)) relPaths.push(relPath);
+      }
+    }
     return relPaths.sort().map((relPath) => ({ relPath, absPath: path.join(repoRoot, relPath), changedLines: undefined }));
   }
 
@@ -376,18 +370,6 @@ function runCli(argv) {
   return 1;
 }
 
-function canonicalEntryPath(filePath) {
-  const resolved = path.resolve(filePath);
-  try { return fs.realpathSync(resolved); } catch { return resolved; }
-}
-
-function isMainEntry() {
-  if (!process.argv[1]) return false;
-  const entryPath = canonicalEntryPath(process.argv[1]);
-  const modulePath = canonicalEntryPath(fileURLToPath(import.meta.url));
-  return process.platform === "win32" ? entryPath.toLowerCase() === modulePath.toLowerCase() : entryPath === modulePath;
-}
-
-if (isMainEntry()) {
+if (isMainEntry(import.meta.url)) {
   process.exitCode = runCli(process.argv.slice(2));
 }

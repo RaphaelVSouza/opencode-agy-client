@@ -235,6 +235,8 @@ export default Plugin.define({
 
     let settingsVersion = 0;
     let lastSettingsSignature = "";
+    let settingsDialogSeq = 0;
+    let settingsRefreshSeq = 0;
 
     function applySettingsSnapshot(snapshot: AgySettingsSnapshot, opts?: { readonly requiresRefresh?: boolean; readonly changedKeys?: readonly string[] }): void {
       if (opts?.requiresRefresh) setRequiresRefresh(true);
@@ -667,63 +669,95 @@ export default Plugin.define({
 
     async function openSettingsDialog(): Promise<void> {
       if (disposed) return;
-      try {
-        const fresh = parseSettingsSnapshot(await rpc.getSettings({}, currentRpcOptions()));
-        if (disposed || !fresh) return;
-        applySettingsSnapshot(fresh);
-        if (fresh.legacyOptionsNotice) toast("Antigravity Settings", fresh.legacyOptionsNotice, "info", 8000);
-        if (fresh.duplicateConnectionsNotice) toast("Antigravity Settings", fresh.duplicateConnectionsNotice, "warning", 8000);
-      } catch (err) {
-        if (!disposed) toast("Antigravity Settings", formatSettingsError(err), "error");
-        return;
+      const dialogSeq = ++settingsDialogSeq;
+      const showNotices = (snapshot: AgySettingsSnapshot) => {
+        if (snapshot.legacyOptionsNotice) toast("Antigravity Settings", snapshot.legacyOptionsNotice, "info", 8000);
+        if (snapshot.duplicateConnectionsNotice) toast("Antigravity Settings", snapshot.duplicateConnectionsNotice, "warning", 8000);
+      };
+      if (settingsSnapshot()) {
+        const requestSeq = ++settingsRefreshSeq;
+        const applyFresh = (raw: unknown) => {
+          if (disposed || dialogSeq !== settingsDialogSeq || requestSeq !== settingsRefreshSeq) return;
+          const fresh = parseSettingsSnapshot(raw);
+          if (!fresh) return;
+          applySettingsSnapshot(fresh);
+          showNotices(fresh);
+        };
+        const reportError = (err: unknown) => {
+          if (disposed || dialogSeq !== settingsDialogSeq || requestSeq !== settingsRefreshSeq) return;
+          toast("Antigravity Settings", formatSettingsError(err), "error");
+        };
+        let pending: Promise<unknown>;
+        try {
+          pending = rpc.getSettings({}, currentRpcOptions());
+        } catch (err) {
+          reportError(err);
+          pending = Promise.resolve(undefined);
+        }
+        void pending.then(applyFresh, reportError);
+      } else {
+        const requestSeq = ++settingsRefreshSeq;
+        try {
+          const fresh = parseSettingsSnapshot(await rpc.getSettings({}, currentRpcOptions()));
+          if (disposed || dialogSeq !== settingsDialogSeq || requestSeq !== settingsRefreshSeq || !fresh) return;
+          applySettingsSnapshot(fresh);
+          showNotices(fresh);
+        } catch (err) {
+          if (!disposed && dialogSeq === settingsDialogSeq && requestSeq === settingsRefreshSeq) toast("Antigravity Settings", formatSettingsError(err), "error");
+          return;
+        }
       }
 
       type DialogChoice = SettingsRowId | "refresh.now";
       let currentRow: DialogChoice | undefined;
-      while (!disposed) {
-        const snap = settingsSnapshot();
-        if (!snap) return;
+      try {
+        while (!disposed && dialogSeq === settingsDialogSeq) {
+          const snap = settingsSnapshot();
+          if (!snap) return;
 
-        const options: Array<{ value: DialogChoice; title: string; footer?: string; description?: string }> = requiresRefresh() && currentSessionID()
-          ? [{ value: "refresh.now", title: "Apply changes to this session", footer: "Run /agy-refresh", description: "Refresh this session to apply the new settings now." }]
-          : [];
-        for (const item of buildSettingsMenuRows(snap)) if (item.kind !== "section") options.push({ value: item.id, title: item.label, footer: item.value, description: item.description });
+          const options: Array<{ value: DialogChoice; title: string; footer?: string; description?: string }> = requiresRefresh() && currentSessionID()
+            ? [{ value: "refresh.now", title: "Apply changes to this session", footer: "Run /agy-refresh", description: "Refresh this session to apply the new settings now." }]
+            : [];
+          for (const item of buildSettingsMenuRows(snap)) if (item.kind !== "section") options.push({ value: item.id, title: item.label, footer: item.value, description: item.description });
 
-        let triggerResetAll = false;
-        const selecting = context.ui.dialog.select<DialogChoice>({
-          title: "Antigravity Settings", placeholder: "Filter settings...", current: currentRow, options, search: filterSelectOptions,
-          actions: [{ bind: "ctrl+r", title: "Reset all", side: "right", selection: "none", onTrigger: () => { triggerResetAll = true; context.ui.dialog.clear(); } }],
-        });
-        context.ui.dialog.set({ size: "large" });
-        const selected = await selecting;
-        if (disposed) return;
-        if (triggerResetAll) { await confirmAndResetAll(); continue; }
-        if (!selected) return;
-        currentRow = selected;
-        const latestSnap = settingsSnapshot();
-        if (!latestSnap) return;
-
-        if (selected === "refresh.now") { await runRefresh(); currentRow = undefined; continue; }
-        if (selected === "updates.checkNow") { await runCheckForUpdates({ manual: true }); return; }
-        if (selected === "quotaBridge.token.clear") { await commitSettingsPatch({ quotaBridge: { token: null } }, "Quota bridge token cleared."); continue; }
-        if (selected === "quotaBridge.port" || selected === "quotaBridge.token") { await editQuotaBridgePrompt(latestSnap, selected === "quotaBridge.port" ? "port" : "token"); continue; }
-        const submenuKind = SUBMENU_KINDS[selected];
-        if (submenuKind) { await openMcpPicker(submenuKind); continue; }
-
-        const ctrl = getAgyControlByRowId(selected);
-        if (!ctrl) continue;
-        if (ctrl.kind === "switch") {
-          const next = !ctrl.read(latestSnap.effective);
-          await commitSettingsPatch(ctrl.patch(next), ctrl.toastMessage?.(next));
-        } else if (ctrl.options && ctrl.readSelect && ctrl.patchSelect) {
-          const pickingOption = context.ui.dialog.select<string>({
-            title: ctrl.tuiLabel, placeholder: "Choose option...", current: ctrl.readSelect(latestSnap.effective), search: filterSelectOptions,
-            options: ctrl.options.map((o) => ({ value: o.value, title: o.label, ...(o.description ? { description: o.description } : {}) })),
+          let triggerResetAll = false;
+          const selecting = context.ui.dialog.select<DialogChoice>({
+            title: "Antigravity Settings", placeholder: "Filter settings...", current: currentRow, options, search: filterSelectOptions,
+            actions: [{ bind: "ctrl+r", title: "Reset all", side: "right", selection: "none", onTrigger: () => { triggerResetAll = true; context.ui.dialog.clear(); } }],
           });
           context.ui.dialog.set({ size: "large" });
-          const picked = await pickingOption;
-          if (picked !== undefined && !disposed) await commitSettingsPatch(ctrl.patchSelect(picked));
+          const selected = await selecting;
+          if (disposed || dialogSeq !== settingsDialogSeq) return;
+          if (triggerResetAll) { await confirmAndResetAll(); continue; }
+          if (!selected) return;
+          currentRow = selected;
+          const latestSnap = settingsSnapshot();
+          if (!latestSnap) return;
+
+          if (selected === "refresh.now") { await runRefresh(); currentRow = undefined; continue; }
+          if (selected === "updates.checkNow") { await runCheckForUpdates({ manual: true }); return; }
+          if (selected === "quotaBridge.token.clear") { await commitSettingsPatch({ quotaBridge: { token: null } }, "Quota bridge token cleared."); continue; }
+          if (selected === "quotaBridge.port" || selected === "quotaBridge.token") { await editQuotaBridgePrompt(latestSnap, selected === "quotaBridge.port" ? "port" : "token"); continue; }
+          const submenuKind = SUBMENU_KINDS[selected];
+          if (submenuKind) { await openMcpPicker(submenuKind); continue; }
+
+          const ctrl = getAgyControlByRowId(selected);
+          if (!ctrl) continue;
+          if (ctrl.kind === "switch") {
+            const next = !ctrl.read(latestSnap.effective);
+            await commitSettingsPatch(ctrl.patch(next), ctrl.toastMessage?.(next));
+          } else if (ctrl.options && ctrl.readSelect && ctrl.patchSelect) {
+            const pickingOption = context.ui.dialog.select<string>({
+              title: ctrl.tuiLabel, placeholder: "Choose option...", current: ctrl.readSelect(latestSnap.effective), search: filterSelectOptions,
+              options: ctrl.options.map((o) => ({ value: o.value, title: o.label, ...(o.description ? { description: o.description } : {}) })),
+            });
+            context.ui.dialog.set({ size: "large" });
+            const picked = await pickingOption;
+            if (picked !== undefined && !disposed) await commitSettingsPatch(ctrl.patchSelect(picked));
+          }
         }
+      } finally {
+        if (settingsDialogSeq === dialogSeq) settingsDialogSeq += 1;
       }
     }
 

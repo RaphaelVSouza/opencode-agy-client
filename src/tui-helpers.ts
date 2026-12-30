@@ -188,7 +188,7 @@ export function hasOpencodeQuotaPlugin(plugins: unknown): boolean {
 }
 
 export const shouldShowQuotaIndicator = (mode: "auto" | boolean, quotaPluginActive: boolean): boolean => (mode === "auto" ? !quotaPluginActive : mode);
-interface QuotaPaceAssessment { readonly level: QuotaBadgeLevel; readonly mode: "pace" | "static"; readonly expectedPct?: number; readonly delta?: number; readonly summary: string; readonly tooltip: string; }
+interface QuotaPaceAssessment { readonly level: QuotaBadgeLevel; readonly mode: "pace" | "static"; readonly expectedPct?: number; readonly delta?: number; readonly summary: string; readonly paceText?: string; readonly tooltip: string; }
 interface QuotaRowTiming { readonly iso?: string; readonly resetMs: number; readonly diffMin: number; readonly level: QuotaBadgeLevel; readonly pace: QuotaPaceAssessment; readonly badgeReset: string; readonly resetCell: string; readonly sidebarResetCell: string; }
 const parseResetTiming = (entry: QuotaEntryLike | undefined, nowMs: number) => {
   const iso = optStr(entry?.resetTimeIso), resetMs = iso ? Date.parse(iso) : Number.NaN;
@@ -222,7 +222,7 @@ export function describeQuotaPace(pct: number, entry?: QuotaEntryLike, nowMs = D
   let level: QuotaBadgeLevel = pct <= 15 ? "low" : pct <= 35 ? "warn" : "ok";
   let mode: QuotaPaceAssessment["mode"] = "static";
   let expectedPct: number | undefined, delta: number | undefined;
-  let summary = "", tooltip = "";
+  let summary = "", paceText: string | undefined, tooltip = "";
   const win = entry ? resolveQuotaWindow(entry) : undefined;
   const resetMs = timing.resetMs;
   const head = `${label}: ${pct}% left`;
@@ -230,7 +230,7 @@ export function describeQuotaPace(pct: number, entry?: QuotaEntryLike, nowMs = D
     mode = "pace";
     const remainingMs = resetMs - nowMs;
     if (remainingMs <= 0) {
-      level = "ok"; expectedPct = 0; delta = pct; summary = "resetting"; tooltip = `${head}, resetting now.`;
+      level = "ok"; expectedPct = 0; delta = pct; summary = "resetting"; paceText = "resetting"; tooltip = `${head}, resetting now.`;
     } else {
       const clampedRemainingMs = Math.max(0, Math.min(win.windowMs, remainingMs));
       const elapsedMs = win.windowMs - clampedRemainingMs;
@@ -242,25 +242,25 @@ export function describeQuotaPace(pct: number, entry?: QuotaEntryLike, nowMs = D
       const runwayMs = usedPct > 0 && elapsedMs >= win.windowMs * 0.05 ? elapsedMs * (pct / usedPct) : undefined;
       const runwayText = runwayMs !== undefined ? formatDurationMinutes(Math.max(1, Math.round(runwayMs / 60_000)), " ") : undefined;
       if (pct >= 100) tooltip = `${head}.`;
-      else if (pct <= 0) { summary = "empty"; tooltip = `${head}, resets in ${resetText}.`; }
+      else if (pct <= 0) { summary = "empty"; paceText = "empty"; tooltip = `${head}, resets in ${resetText}.`; }
       else {
         const paceTag = level === "low" ? "very fast pace" : level === "warn" ? "fast pace" : "normal pace";
         const useRunway = runwayMs !== undefined && (level !== "ok" || runwayMs < clampedRemainingMs);
         summary = level === "ok" ? (useRunway ? `normal pace (~${runwayText} left)` : "normal pace (enough until reset)") : useRunway ? `${paceTag} (~${runwayText} left)` : `${paceTag} (${usedPct}% used early)`;
+        paceText = level === "ok" ? (useRunway ? `~${runwayText} left` : "enough until reset") : summary;
         const detail = useRunway ? `${paceTag}, ~${runwayText} left` : level === "ok" ? "normal pace, enough until reset" : `${paceTag}, ${usedPct}% used early`;
         tooltip = `${head}, resets in ${resetText} (${detail}).`;
       }
     }
   } else if (pct >= 100) tooltip = `${head}.`;
-  else if (pct <= 0) { summary = "empty"; tooltip = `${head}.`; }
+  else if (pct <= 0) { summary = "empty"; paceText = "empty"; tooltip = `${head}.`; }
   else {
     summary = level === "low" ? "very low" : level === "warn" ? "low" : "good";
+    paceText = summary;
     tooltip = `${head} (${summary}).`;
   }
-  return { level, mode, ...(expectedPct !== undefined ? { expectedPct } : {}), ...(delta !== undefined ? { delta } : {}), summary, tooltip };
+  return { level, mode, ...(expectedPct !== undefined ? { expectedPct } : {}), ...(delta !== undefined ? { delta } : {}), summary, ...(paceText !== undefined ? { paceText } : {}), tooltip };
 }
-
-export function quotaLevel(pct: number, entry?: QuotaEntryLike, nowMs = Date.now()): QuotaBadgeLevel { return describeQuotaPace(pct, entry, nowMs).level; }
 /** Parses reset timing and computes pace/levels once for a single quota entry. */
 export function assessQuotaRow(entry: QuotaEntryLike | undefined, roundedPct: number, nowMs: number): QuotaRowTiming {
   const timing = parseResetTiming(entry, nowMs), pace = describeQuotaPace(roundedPct, entry, nowMs, timing);
@@ -772,9 +772,6 @@ export function formatQuotaBridgePortFieldStatus(info: AgyQuotaBridgePortInfo, s
   return st === "stored" ? { valueText: `${info.port} (saved)`, description, canEdit: true } : { valueText: "Automatic", description, canEdit: true };
 }
 
-export const formatQuotaBridgeTokenStatus = (info: AgyQuotaBridgeTokenInfo) => formatQuotaBridgeTokenFieldStatus(info, "tui");
-export const formatQuotaBridgePortStatus = (info: AgyQuotaBridgePortInfo) => formatQuotaBridgePortFieldStatus(info, "tui");
-
 export function validateQuotaBridgePortInput(raw: string): { readonly ok: true; readonly port: number | null } | { readonly ok: false; readonly message: string } {
   const trimmed = raw.trim();
   if (trimmed === "" || trimmed === "0") return { ok: true, port: null };
@@ -929,7 +926,7 @@ function formatMcpSummary(snapshot: AgySettingsSnapshot, scope: "codeMode" | "mc
 
 export function buildSettingsMenuRows(snapshot: AgySettingsSnapshot): SettingsMenuItem[] {
   const { effective: eff, overrides } = snapshot;
-  const tokenView = formatQuotaBridgeTokenStatus(snapshot.quotaBridgeToken), portView = formatQuotaBridgePortStatus(snapshot.quotaBridgePort);
+  const tokenView = formatQuotaBridgeTokenFieldStatus(snapshot.quotaBridgeToken, "tui"), portView = formatQuotaBridgePortFieldStatus(snapshot.quotaBridgePort, "tui");
   const ctrl = (id: SettingsRowId): SettingsMenuItem => {
     const s = getAgyControlByRowId(id)!;
     return { kind: "row", id, label: s.tuiLabel, value: s.formatTuiValue ? s.formatTuiValue(eff) : formatBooleanLabel(Boolean(s.read(eff))), description: describeAgyControlValue(s, eff), overridden: s.overridden(overrides) };

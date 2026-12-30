@@ -2,15 +2,17 @@
 // Runs ToS-safe isolated OpenCode live verification against a worktree.
 // Usage: node scripts/live-verify.mjs [--suite <smoke|no-llm|full|all>] [--scenarios <csv>] [--worktree <path>] [--model <id[#variant]>] [--cross-model <ref[#variant]>] [--timeout-ms <ms>]
 
-import { existsSync, realpathSync, statSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   createIsolatedHarness,
   errorMessage,
   extractSubagentsState,
+  extractVariantIds,
   findOpenCodeExeOnWindows,
   resolveCrossModel,
+  splitVariantRef,
 } from "./lib/isolated-opencode.mjs";
 import {
   SCENARIO_DESCRIPTIONS,
@@ -19,6 +21,7 @@ import {
   resolveScenarioNames,
   runScenario,
 } from "./lib/live-scenarios.mjs";
+import { isMainEntry } from "./lib/walk-src.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PACE_MS = 2000;
@@ -56,12 +59,6 @@ function fail(message) {
 function parsePositiveInt(flag, value) {
   if (!/^[0-9]+$/.test(value) || !Number.isSafeInteger(Number(value)) || Number(value) <= 0) fail(`${flag} requires a positive integer value`);
   return Number(value);
-}
-
-function splitVariantRef(value) {
-  const hash = value.indexOf("#");
-  if (hash < 0) return { base: value, variant: undefined };
-  return { base: value.slice(0, hash), variant: value.slice(hash + 1) || undefined };
 }
 
 const VALUE_FLAG_HANDLERS = {
@@ -126,11 +123,6 @@ function scenarioFailed(result) {
   return result.status === "failed" || result.status === "error" || result.ok === false || result.passed === false;
 }
 
-function normalizeVariantIds(variants) {
-  if (!Array.isArray(variants)) return [];
-  return variants.map((variant) => (typeof variant === "string" ? variant : variant?.id)).map((variant) => (typeof variant === "string" ? variant.trim() : "")).filter(Boolean);
-}
-
 function normalizeCleanup(report = {}) {
   return {
     sessionDeleted: report.sessionDeleted ?? null,
@@ -171,7 +163,7 @@ async function main() {
   const harness = createIsolatedHarness({
     worktreePath,
     timeoutMs: options.timeoutMs,
-    paceMs: PACE_MS,
+    paceMs: options.paceMs,
     useLock,
   });
   const probeRoot = harness.probeRoot;
@@ -261,7 +253,7 @@ async function main() {
     const chosenModelInfo = Array.isArray(modelFetch.models)
       ? modelFetch.models.find((entry) => entry.id === chosenModel || entry.modelID === chosenModel)
       : undefined;
-    const availableVariants = normalizeVariantIds(chosenModelInfo?.variants);
+    const availableVariants = extractVariantIds(chosenModelInfo?.variants);
     const preferredVariant = ["low", "medium", "high", "minimal"].find((candidate) => availableVariants.includes(candidate)) ?? availableVariants[0];
     const variant = options.variant && availableVariants.includes(options.variant) ? options.variant : preferredVariant;
     summary.models = {
@@ -346,7 +338,6 @@ async function main() {
     summary.rpcStatus = {
       ok: true,
       httpStatus: statusRes.status,
-      sessionID: null,
       subagentsState: subagentsState ?? null,
       modelCount: typeof statusOutput.modelCount === "number" ? statusOutput.modelCount : null,
       activeSessionCount: typeof statusOutput.activeSessionCount === "number" ? statusOutput.activeSessionCount : null,
@@ -386,23 +377,7 @@ function isCleanupOk(summary) {
   );
 }
 
-function canonicalEntryPath(filePath) {
-  const resolved = path.resolve(filePath);
-  try {
-    return realpathSync(resolved);
-  } catch {
-    return resolved;
-  }
-}
-
-function isMainEntry() {
-  if (!process.argv[1]) return false;
-  const entryPath = canonicalEntryPath(process.argv[1]);
-  const modulePath = canonicalEntryPath(fileURLToPath(import.meta.url));
-  return process.platform === "win32" ? entryPath.toLowerCase() === modulePath.toLowerCase() : entryPath === modulePath;
-}
-
-if (isMainEntry()) {
+if (isMainEntry(import.meta.url)) {
   const exitCode = await main();
   process.exit(exitCode);
 }

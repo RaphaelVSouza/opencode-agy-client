@@ -1,5 +1,6 @@
-import { readdirSync } from "node:fs";
-import { join } from "node:path";
+import { readdirSync, realpathSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 export function walkSrc(dir, filter) {
   const out = [];
@@ -12,4 +13,20 @@ export function walkSrc(dir, filter) {
     }
   }
   return out.sort();
+}
+
+function canonicalEntryPath(filePath) {
+  const resolved = resolve(filePath);
+  try {
+    return realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+export function isMainEntry(metaUrl, argv1 = process.argv[1]) {
+  if (!argv1) return false;
+  const entryPath = canonicalEntryPath(argv1);
+  const modulePath = canonicalEntryPath(fileURLToPath(metaUrl));
+  return process.platform === "win32" ? entryPath.toLowerCase() === modulePath.toLowerCase() : entryPath === modulePath;
 }

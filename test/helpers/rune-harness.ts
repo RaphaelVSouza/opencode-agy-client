@@ -44,6 +44,10 @@ export interface RuneHarnessOptions {
   workspaceDirectory?: string;
 }
 
+export function isPollDelayHandle(handle: { readonly kind: string; readonly seconds?: number }): boolean {
+  return handle.kind === "delay" && typeof handle.seconds === "number" && Number.isInteger(handle.seconds);
+}
+
 export function loadRuneHelpers(): Record<string, any> {
   return runeRequire(runeHelpersPath) as Record<string, any>;
 }
@@ -694,8 +698,14 @@ export function createRuneHarness(options: RuneHarnessOptions = {}) {
       if (next.dark !== undefined) themeDark = next.dark;
     },
     async advancePoll() {
-      const resolve = waitResolvers.shift();
-      if (resolve) resolve();
+      const poll = taskHandles.find((handle) => isPollDelayHandle(handle) && !handle.cancelled && !handle.fired);
+      if (poll) {
+        poll.fired = true;
+        poll.run?.();
+      } else {
+        const resolve = waitResolvers.shift();
+        if (resolve) resolve();
+      }
       await flushMicrotasks(50);
     },
     dispose(includeHostCleanup = true) {

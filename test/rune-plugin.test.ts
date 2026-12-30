@@ -10,6 +10,7 @@ import {
   createRuneHarness,
   findByKey,
   flushMicrotasks,
+  isPollDelayHandle,
   loadRuneHelpers,
   quotaEntry,
   rpcOutput,
@@ -662,6 +663,14 @@ async function bootWithSettings(settings: Record<string, any> = {}) {
   return bootQuotaHarness({ settings, routeSession: false });
 }
 
+function pollDelays(harness: RuneHarness) {
+  return harness.taskHandles.filter((handle) => isPollDelayHandle(handle));
+}
+
+function activePollDelays(harness: RuneHarness) {
+  return pollDelays(harness).filter((handle) => !handle.cancelled && !handle.fired);
+}
+
 function routeSession(harness: RuneHarness, id = "s2", overrides: Record<string, any> = {}) {
   const session = { id, providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws", ...overrides };
   harness.sessions.routed = session;
@@ -1259,6 +1268,7 @@ describe("Rune host runtime", () => {
     const harness = await bootQuotaHarness();
 
     emitState(harness, "cooldown");
+    await flushMicrotasks();
     const quotaCallsBefore = harness.rpcCalls.filter((call) => call.method === "quota").length;
     const toastCountBefore = harness.toasts.length;
     const handlesBefore = harness.taskHandles.length;
@@ -1552,9 +1562,10 @@ describe("Rune host runtime", () => {
     await boot(harness);
 
     const count = (method: string) => harness.rpcCalls.filter((call) => call.method === method).length;
+    const activeHandles = () => harness.taskHandles.filter((handle) => !handle.cancelled && !handle.fired).length;
     const settingsBefore = count("getSettings");
     const quotaBefore = count("quota");
-    const handlesBefore = harness.taskHandles.length;
+    const handlesBefore = activeHandles();
 
     emitState(harness, "tos_disabled");
     harness.setConnected(false);
@@ -1563,7 +1574,7 @@ describe("Rune host runtime", () => {
 
     expect(count("getSettings")).toBe(settingsBefore + 1);
     expect(count("quota")).toBe(quotaBefore);
-    expect(harness.taskHandles).toHaveLength(handlesBefore);
+    expect(activeHandles()).toBe(handlesBefore);
     const toastsAfterTos = harness.toasts.length;
 
     emitState(harness, "cooldown");
@@ -1571,7 +1582,7 @@ describe("Rune host runtime", () => {
     await flushMicrotasks();
 
     expect(count("quota")).toBe(quotaBefore);
-    expect(harness.taskHandles).toHaveLength(handlesBefore);
+    expect(activeHandles()).toBe(handlesBefore);
     expect(harness.toasts).toHaveLength(toastsAfterTos);
 
     const inflight = createHarness();
@@ -1592,6 +1603,7 @@ describe("Rune host runtime", () => {
       untilMs: NOW + 45000,
       message: "Antigravity cooldown active.",
     });
+    await flushMicrotasks();
     const inflightHandles = inflight.taskHandles.length;
     deferred.reject?.({ type: "rpc.plugin", message: "RPC is unavailable: agy-client" });
     await flushMicrotasks();
@@ -2378,8 +2390,8 @@ describe("Rune host runtime", () => {
 
   test("ctx.Disposing cancels task handles and disconnects all subscriptions", async () => {
     const harness = await bootWithSettings();
-    expect(harness.taskHandles).toHaveLength(2);
-    expect(harness.taskWaits).toEqual([300]);
+    expect(harness.taskHandles).toHaveLength(3);
+    expect(activePollDelays(harness).map((handle) => handle.seconds)).toEqual([300]);
 
     harness.dispose();
 
@@ -2411,9 +2423,10 @@ describe("Rune host runtime", () => {
 
   test("ctx.Disposing wakes a sleeping quota poll so the poll task exits", async () => {
     const harness = await bootWithSettings();
-    expect(harness.taskWaits).toEqual([300]);
+    expect(activePollDelays(harness).map((handle) => handle.seconds)).toEqual([300]);
     expect(harness.taskSpawnsSettled()).toBe(0);
     harness.dispose();
+    expect(pollDelays(harness).every((handle) => handle.cancelled)).toBe(true);
     await flushMicrotasks();
     expect(harness.taskSpawnsSettled()).toBe(1);
   });
@@ -3340,28 +3353,36 @@ describe("Rune host runtime", () => {
       quota: () => { quotaCalls += 1; return { entries: [quotaEntry()], text: "" }; },
     });
     expect(quotaCalls).toBe(1);
-    expect(harness.taskWaits).toEqual([300]);
+    expect(activePollDelays(harness).map((handle) => handle.seconds)).toEqual([300]);
+    const firstTimer = activePollDelays(harness)[0]!;
 
-    // Active cooldown expiring in 65s: next wait is ~66s, no refresh while blocked.
+    // Active cooldown expiring in 65s: the prior timer is cancelled and replaced by ~66s, no refresh while blocked.
     harness.emit("rpc.agy-client.state_changed", { kind: "cooldown", untilMs: NOW + 65_000, message: "Antigravity cooldown active." }, "server-a");
+    await flushMicrotasks();
+    expect(firstTimer.cancelled).toBe(true);
+    expect(activePollDelays(harness).map((handle) => handle.seconds)).toEqual([66]);
+    expect(pollDelays(harness).filter((handle) => !handle.cancelled && !handle.fired)).toHaveLength(1);
     await harness.advancePoll();
     await flushMicrotasks();
     expect(quotaCalls).toBe(1);
-    expect(harness.taskWaits).toEqual([300, 66]);
+    expect(activePollDelays(harness).map((handle) => handle.seconds)).toEqual([66]);
 
     // After expiry the poll fires refreshQuota(false) and returns to the 300s interval.
     harness.setNow(NOW + 66_000);
     await harness.advancePoll();
     await flushMicrotasks();
     expect(quotaCalls).toBe(2);
-    expect(harness.taskWaits).toEqual([300, 66, 300]);
+    expect(activePollDelays(harness).map((handle) => handle.seconds)).toEqual([300]);
 
     // Long block (6h) keeps the 300s interval and suppresses refresh.
     harness.emit("rpc.agy-client.state_changed", { kind: "cooldown", untilMs: NOW + 66_000 + 6 * 60 * 60 * 1000, message: "Antigravity cooldown active." }, "server-a");
+    await flushMicrotasks();
+    expect(activePollDelays(harness).map((handle) => handle.seconds)).toEqual([300]);
     await harness.advancePoll();
     await flushMicrotasks();
     expect(quotaCalls).toBe(2);
-    expect(harness.taskWaits).toEqual([300, 66, 300, 300]);
+    expect(activePollDelays(harness).map((handle) => handle.seconds)).toEqual([300]);
+    expect(activePollDelays(harness)).toHaveLength(1);
 
     harness.dispose();
   });
@@ -4226,12 +4247,20 @@ describe("Rune runtime regressions", () => {
     expect(harness.dialogOpens.filter((dialog) => dialog.id === "quota")).toHaveLength(0);
   });
 
-  test("B38 cooldown arriving mid-wait re-arms the polling task.wait to the cooldown expiry", async () => {
+  test("B38 cooldown arriving mid-wait re-arms the polling timer to the cooldown expiry without accumulating waits", async () => {
     const harness = await bootQuotaHarness({ hostServices: true, serverKey: "server-a", routeSession: "s1" });
-    expect(harness.taskWaits).toEqual([300]);
+    expect(activePollDelays(harness).map((handle) => handle.seconds)).toEqual([300]);
+    const initialTimer = activePollDelays(harness)[0]!;
     harness.emit("rpc.agy-client.state_changed", { kind: "cooldown", untilMs: NOW + 65_000, message: COOLDOWN_MESSAGE }, "server-a");
     await flushMicrotasks();
-    expect(harness.taskWaits).toEqual([300, 66]);
+    expect(initialTimer.cancelled).toBe(true);
+    expect(activePollDelays(harness).map((handle) => handle.seconds)).toEqual([66]);
+    expect(pollDelays(harness)).toHaveLength(2);
+    harness.emit("rpc.agy-client.state_changed", { kind: "cooldown", untilMs: NOW + 70_000, message: COOLDOWN_MESSAGE }, "server-a");
+    await flushMicrotasks();
+    expect(activePollDelays(harness).map((handle) => handle.seconds)).toEqual([71]);
+    expect(pollDelays(harness).filter((handle) => !handle.cancelled && !handle.fired)).toHaveLength(1);
+    expect(pollDelays(harness)).toHaveLength(3);
     harness.dispose();
   });
 
