@@ -6170,4 +6170,56 @@ describe("SubagentBroker B22-B23 regressions", () => {
       });
     },
   );
+
+  test("evaluatePermission fails closed for guarded child sessions on unexpected errors", async () => {
+    await withHarness(async (harness) => {
+      const broker = brokerInternals(harness.broker);
+      const childID = "fail-closed-child";
+      const run = broker.beginRun(
+        { parentSessionID: "p1", parentAgent: "build", cwd: process.cwd() },
+        "fail closed test",
+        { id: "explore", model: { providerID: "agy-client", id: "gemini-4-neon" }, readOnly: true, description: "" },
+        { runID: "fail-closed-run", childSessionID: childID, continueSessionID: childID },
+      );
+      try {
+        const event: Record<string, unknown> = {
+          sessionID: childID,
+          action: "read",
+          get resources() { throw new Error("boom"); },
+        };
+        await broker.evaluatePermission(event);
+        expect(event.effect).toBe("deny");
+        expect(String(event.message)).toContain("failed closed");
+      } finally {
+        broker.finishRun(run);
+      }
+    });
+  });
+
+  test("unsettled child retains guards after cancel when wait and remove fail until session.deleted", async () => {
+    await withHarness(async (harness, ctx) => {
+      const broker = brokerInternals(harness.broker);
+      const childID = "unsettled-guard-child";
+      ctx.session.wait = async () => { throw new Error("wait failed"); };
+      ctx.session.remove = async () => { throw new Error("remove failed"); };
+      const run = broker.beginRun(
+        { parentSessionID: "p1", parentAgent: "build", cwd: process.cwd() },
+        "unsettled child test",
+        { id: "explore", model: { providerID: "agy-client", id: "gemini-4-neon" }, readOnly: true, description: "" },
+        { runID: "unsettled-guard-run", childSessionID: childID, continueSessionID: childID },
+      );
+      await broker.cancelRun(run, "CANCELLED", "cancelled while child still running");
+      expect(run.childSettled).toBe(false);
+      expect(harness.broker.isChildSession(childID)).toBe(true);
+      expect(harness.broker.isReadOnlyChildSession(childID)).toBe(true);
+      expect(harness.broker.ownsChildSession("p1", childID)).toBe(true);
+
+      const permEvent: Record<string, unknown> = { sessionID: childID, action: "edit", resources: ["src/index.ts"] };
+      await broker.evaluatePermission(permEvent);
+      expect(permEvent.effect).toBe("deny");
+
+      await harness.broker.handleEvent({ type: "session.deleted", data: { sessionID: childID } });
+      expect(harness.broker.isChildSession(childID)).toBe(false);
+    });
+  });
 });

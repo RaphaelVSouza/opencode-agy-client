@@ -1039,6 +1039,7 @@ export class SubagentBroker {
   private readonly runs = new Map<string, SubagentRun>();
   private readonly parentRuns = new Map<string, Set<string>>();
   private readonly childRuns = new Map<string, SubagentRun>();
+  private readonly unsettledChildGuards = new Map<string, ChildGuardRun>();
   private readonly settledChildren = new Map<string, number>();
   private readonly reloadCancelledChildren = new Map<string, number>();
   private readonly revocationEpochs = new Map<string, number>();
@@ -1573,6 +1574,7 @@ export class SubagentBroker {
 
   ownsChildSession(parentSessionID: string, childSessionID: string): boolean {
     if (this.childRuns.get(childSessionID)?.parentSessionID === parentSessionID) return true;
+    if (this.unsettledChildGuards.get(childSessionID)?.parentSessionID === parentSessionID) return true;
     this.pruneMapByAge(this.completedRuns, COMPLETED_RUN_TTL_MS, (rec) => rec.finishedAt);
     return this.completedRuns.get(childSessionID)?.parentSessionID === parentSessionID;
   }
@@ -1580,6 +1582,8 @@ export class SubagentBroker {
   private resolveGuardedChildRun(sessionID: string): ChildGuardRun | undefined {
     const active = this.childRuns.get(sessionID);
     if (active) return active;
+    const unsettled = this.unsettledChildGuards.get(sessionID);
+    if (unsettled) return unsettled;
     const pending = this.pendingReloadRuns.get(sessionID);
     return pending ? { parentSessionID: pending.parentSessionID, parentCwd: pending.parentCwd, readOnly: pending.readOnly, model: { providerID: pending.providerID }, childSessionID: pending.sessionID } : undefined;
   }
@@ -1770,6 +1774,9 @@ export class SubagentBroker {
     }
 
     const childRun = this.childRuns.get(sessionID);
+    if (!childRun && type === "session.deleted" && this.unsettledChildGuards.has(sessionID)) {
+      this.unsettledChildGuards.delete(sessionID);
+    }
     if (type === "session.execution.interrupted" && data.reason !== "shutdown") {
       const reloadCancelledAt = this.reloadCancelledChildren.get(sessionID);
       if (reloadCancelledAt !== undefined && Date.now() - reloadCancelledAt <= RELOAD_INTERRUPT_ECHO_GRACE_MS && (!childRun || childRun.detached)) {
@@ -1969,7 +1976,7 @@ export class SubagentBroker {
       await Promise.allSettled(jobs);
       await this.mcpServer.dispose();
       await this.disposeHooks();
-      for (const m of [this.runs, this.parentRuns, this.childRuns, this.settledChildren, this.completedRuns, this.pendingReloadRuns, this.revocationEpochs, this.interruptedEpochs, this.agentCatalogCache, this.reconcileInFlight]) m.clear();
+      for (const m of [this.runs, this.parentRuns, this.childRuns, this.unsettledChildGuards, this.settledChildren, this.completedRuns, this.pendingReloadRuns, this.revocationEpochs, this.interruptedEpochs, this.agentCatalogCache, this.reconcileInFlight]) m.clear();
     })();
     return this.disposePromise;
   }
@@ -2283,6 +2290,7 @@ export class SubagentBroker {
         if (!child?.id || child.parentID !== run.parentSessionID) throw new SubagentFailure("CHILD_FAILED", "OpenCode did not return a linked child session");
       }
       run.childSessionID = child.id;
+      this.unsettledChildGuards.delete(child.id);
       this.childRuns.set(child.id, run);
       this.checkChildModel(run, child);
       this.throwIfAborted(run);
@@ -2746,7 +2754,12 @@ export class SubagentBroker {
         }
         if (inside) event.effect = "allow";
       }
-    } catch {}
+    } catch {
+      if (this.resolveGuardedChildRun(event?.sessionID)) {
+        event.effect = "deny";
+        event.message = "OpenCode subagent permission check failed closed.";
+      }
+    }
   }
 
   private prepareChildContext(event: any): void {
@@ -2815,9 +2828,12 @@ export class SubagentBroker {
       await this.rejectPendingPermissions(childID, "Parent subagent run cancelled", undefined, 500);
       await this.withTimeout(Promise.resolve(this.ctx.session.interrupt({ sessionID: childID })), CHILD_INTERRUPT_MS).catch(() => {});
       const waitOutcome = await this.withTimeout(Promise.resolve(this.ctx.session.wait({ sessionID: childID })).then(() => true, () => false), CHILD_SETTLE_MS);
-      const settled = waitOutcome === true;
-      if (!settled && removeIfUnsettled && !run.preserveUnsettled) await this.withTimeout(Promise.resolve(this.ctx.session.remove({ sessionID: childID })), CHILD_SETTLE_MS).catch(() => {});
-      run.childSettled = true;
+      let settled = waitOutcome === true;
+      if (!settled && removeIfUnsettled && !run.preserveUnsettled) {
+        const removed = await this.withTimeout(Promise.resolve(this.ctx.session.remove({ sessionID: childID })).then(() => true, () => false), CHILD_SETTLE_MS);
+        settled = removed === true;
+      }
+      if (settled || run.preserveUnsettled) run.childSettled = true;
     })().finally(() => { run.settlePromise = undefined; });
     await run.settlePromise;
   }
@@ -2838,7 +2854,18 @@ export class SubagentBroker {
       if (parentSet.size === 0) { this.parentRuns.delete(run.parentSessionID); parentDrained = true; }
     }
     const claimedChildID = run.childSessionID ?? run.continueSessionID;
-    if (claimedChildID && this.childRuns.get(claimedChildID) === run) this.childRuns.delete(claimedChildID);
+    if (claimedChildID && this.childRuns.get(claimedChildID) === run) {
+      this.childRuns.delete(claimedChildID);
+      if (run.childSessionID && !run.childSettled && !run.succeeded && !this.disposed) {
+        this.unsettledChildGuards.set(run.childSessionID, {
+          parentSessionID: run.parentSessionID,
+          parentCwd: run.parentCwd,
+          readOnly: run.readOnly,
+          model: run.model,
+          childSessionID: run.childSessionID,
+        });
+      }
+    }
     if (parentDrained && !this.disposed) { try { this.onParentRunsDrainedCb?.(run.parentSessionID); } catch {} }
   }
 
