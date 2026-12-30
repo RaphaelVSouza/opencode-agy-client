@@ -5749,7 +5749,7 @@ propTest(
       expect(out).toContain("val");
     } else {
       expect(out.length).toBe(65_536);
-      expect(out).toMatch(/\n\.\.\.\[truncated \d+ chars by agy-client at 65536 chars\]\.\.\.\n/);
+      expect(out).toMatch(/\n\.\.\.\[truncated \d+ chars at 65536-char limit\]\.\.\.\n/);
       expect(out.startsWith("value ")).toBe(true);
       expect(out.endsWith("x".repeat(32))).toBe(true);
     }
@@ -5985,7 +5985,7 @@ describe("LoopbackMcpHttpServer in-flight request cancellation", () => {
 
       const getRes = await fetch(s1!.url, { method: "GET", headers: { Authorization: s1Auth } });
       expect(getRes.status).toBe(405);
-      expect(await getRes.json()).toEqual({});
+      expect(await getRes.json()).toEqual({ error: "Method not allowed" });
 
       const delRes = await fetch(s1!.url, { method: "DELETE", headers: { Authorization: s1Auth } });
       expect(delRes.status).toBe(200);
@@ -6381,8 +6381,8 @@ if (msg.method === "tools/list") {
       ],
     }, true);
     expect(rawRunning).toContain("Completed calls:\n- read (completed, 4ms)");
-    expect(rawRunning).toContain("Aborted calls:\n- fetch (aborted)");
-    expect(rawRunning).not.toContain("(running)");
+    expect(rawRunning).toContain("Running calls:\n- fetch (running)");
+    expect(rawRunning).not.toContain("Aborted calls:");
   }));
 });
 

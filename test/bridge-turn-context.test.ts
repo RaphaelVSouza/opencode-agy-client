@@ -4810,7 +4810,7 @@ describe("core turn trim consistency", () => {
         expect(outText).not.toContain(secret);
         expect(outText).toContain("[REDACTED]");
         expect(outText.length).toBe(TOOL_OUTPUT_MAX_CHARS);
-        expect(outText).toMatch(/\n\.\.\.\[truncated \d+ chars by agy-client at 65536 chars\]\.\.\.\n/);
+        expect(outText).toMatch(/\n\.\.\.\[truncated \d+ chars at 65536-char limit\]\.\.\.\n/);
     });
   });
 
@@ -4836,7 +4836,7 @@ describe("core turn trim consistency", () => {
         expect(outText).not.toContain(secret);
         expect(outText).toContain("[REDACTED]");
         expect(outText.length).toBe(TOOL_OUTPUT_MAX_CHARS);
-        expect(outText).toMatch(/\n\.\.\.\[truncated \d+ chars by agy-client at 65536 chars\]\.\.\.\n/);
+        expect(outText).toMatch(/\n\.\.\.\[truncated \d+ chars at 65536-char limit\]\.\.\.\n/);
     });
   });
 
@@ -5165,7 +5165,7 @@ describe("summarized history checkpoint reuse in doStream", () => {
       expect(direct.content).not.toContain(tailSecret);
       expect(direct.content.startsWith("[REDACTED] ")).toBe(true);
       expect(direct.content.endsWith(" [REDACTED]")).toBe(true);
-      expect(direct.content).toMatch(/\n\.\.\.\[truncated \d+ chars by agy-client at 65536 chars\]\.\.\.\n/);
+      expect(direct.content).toMatch(/\n\.\.\.\[truncated \d+ chars at 65536-char limit\]\.\.\.\n/);
       expect(direct.nested).toEqual({ list: [1, true, null, "ok"] });
 
       const asserted = await runPermissionAssertPrompt(directory, {
@@ -8084,7 +8084,7 @@ process.stdin.on("data", (chunk) => {
       await proc.initialize();
       expect(proc.protocolVersion).toBe(1);
       expect(proc.authMethods).toEqual([{ id: "oauth-personal" }, { id: "gemini-api-key" }]);
-      await expect(proc.authenticate("oauth-business")).rejects.toThrow('ACP auth method "oauth-business" is unavailable');
+      await expect(proc.authenticate("oauth-business")).rejects.toThrow('Sign-in method "oauth-business" is unavailable');
       const ok = await proc.authenticate("oauth-personal");
       expect(ok).toMatchObject({ methodId: "oauth-personal", seenProtocol: 1, authCalls: 1 });
     } finally {

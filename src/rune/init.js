@@ -594,8 +594,8 @@ module.exports = plugin.defineWindow((ctx) => {
                 }
                 const block = helpers.extractRpcError(err);
                 if (block.kind !== "none") applyBlock(block);
+                else if (flight.dialog && !flight.manualSeq) applyBlock(block);
                 else {
-                    if (flight.dialog && !flight.manualSeq) applyBlock(block);
                     state.alert = helpers.formatRpcError(err);
                     quotaStateVersion += 1;
                     state.quotaLoading = false;
