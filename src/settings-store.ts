@@ -309,7 +309,9 @@ export function applyResetToOverrides(current: StoredSettingsOverrides, input: A
   if (input !== undefined && !isPlainRecord(input)) return err("invalid_input", "Settings reset request must be an object.");
   const sections = Array.isArray(input?.sections) ? input.sections : [], keys = Array.isArray(input?.keys) ? input.keys : [];
   if (sections.length === 0 && keys.length === 0) return { ok: true, next: {} };
-  const next: Record<string, any> = pruneEmptyOverrides(current);
+  const next: Record<string, any> = isPlainRecord(current)
+    ? Object.fromEntries(Object.entries(current).map(([k, v]) => [k, isPlainRecord(v) ? { ...v } : v]))
+    : {};
   for (const rawSection of sections) {
     if (typeof rawSection !== "string" || !VALID_SECTIONS.has(rawSection as AgySettingsSection)) return err("invalid_input", `Unknown settings section "${String(rawSection)}".`);
     delete next[rawSection];

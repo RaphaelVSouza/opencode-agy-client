@@ -214,11 +214,11 @@ export function resolveAgyBinaryDiagnostic(env: NodeJS.ProcessEnv = process.env,
   }
 }
 
+const diagnosticPathOrThrow = (diagnostic: AgyBinaryDiagnostic): string => { if (diagnostic.error) throw new Error(diagnostic.error); return diagnostic.path ?? "agy"; };
+
 /** Resolves the Antigravity CLI binary path from AGY_BIN, PATH, or standard install locations. */
 export function resolveAgyBinary(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): string {
-  const diagnostic = resolveAgyBinaryDiagnostic(env, platform);
-  if (diagnostic.error) throw new Error(diagnostic.error);
-  return diagnostic.path ?? "agy";
+  return diagnosticPathOrThrow(resolveAgyBinaryDiagnostic(env, platform));
 }
 
 /** Resolves the `agy` binary without blocking the event loop, sharing caches with the sync resolver. */
@@ -253,9 +253,7 @@ export function resolveAgyBinaryDiagnosticAsync(env: NodeJS.ProcessEnv = process
 
 /** Resolves the Antigravity CLI binary path without blocking the event loop. */
 export async function resolveAgyBinaryAsync(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): Promise<string> {
-  const diagnostic = await resolveAgyBinaryDiagnosticAsync(env, platform);
-  if (diagnostic.error) throw new Error(diagnostic.error);
-  return diagnostic.path ?? "agy";
+  return diagnosticPathOrThrow(await resolveAgyBinaryDiagnosticAsync(env, platform));
 }
 
 /** Redacts common credential shapes and known secret values before surfacing child output. */
@@ -362,6 +360,7 @@ export function isVersionAtLeast(raw: string | undefined, min: readonly [number,
   return Boolean(p && (p[0] > min[0] || (p[0] === min[0] && (p[1] > min[1] || (p[1] === min[1] && p[2] >= min[2])))));
 }
 
+export const clampPercent = (value: number): number => Number.isFinite(value) ? Math.min(100, Math.max(0, value)) : 0;
 const stripRemainingSuffix = (value: string): string => value.replace(/\s+Remaining$/i, "");
 export const shortenQuotaGroup = (group: string, fallback = ""): string =>
   /gemini/i.test(group) ? "Gemini" : /claude|gpt/i.test(group) ? "Claude/GPT" : group.trim() || fallback;
@@ -391,7 +390,7 @@ function parseAgyUsageTsv(rawOutput: string): AgyQuotaBucket[] {
     const parsed = Number.parseFloat(pctText);
     if (!Number.isFinite(parsed)) continue;
     const resetTimeIso = parseResetTimeIso(resetTime);
-    buckets.push({ group: group.trim(), window: stripRemainingSuffix(win.trim()), percentRemaining: Math.round(Math.max(0, Math.min(100, parsed))), ...(resetTimeIso ? { resetTimeIso } : {}) });
+    buckets.push({ group: group.trim(), window: stripRemainingSuffix(win.trim()), percentRemaining: Math.round(clampPercent(parsed)), ...(resetTimeIso ? { resetTimeIso } : {}) });
   }
   return buckets;
 }
@@ -413,7 +412,7 @@ function parseAgyUsageJson(rawJson: string): ParsedAgyUsage | undefined {
         const resetTimeIso = typeof b?.reset_time === "string" ? parseResetTimeIso(b.reset_time) : undefined;
         const remainingFraction = b?.remaining_fraction;
         if (typeof remainingFraction === "number" && Number.isFinite(remainingFraction)) {
-          buckets.push({ group: groupName, window: win, percentRemaining: Math.round(Math.max(0, Math.min(1, remainingFraction)) * 100), ...(resetTimeIso ? { resetTimeIso } : {}) });
+          buckets.push({ group: groupName, window: win, percentRemaining: Math.round(clampPercent(remainingFraction * 100)), ...(resetTimeIso ? { resetTimeIso } : {}) });
         } else {
           const remainingAmount = b?.remaining_amount;
           const remaining = typeof remainingAmount === "number" && Number.isFinite(remainingAmount) ? `${remainingAmount} remaining` : "Unavailable";

@@ -452,9 +452,11 @@ export function formatCodeModeToolOutput(raw: unknown, isError = false): string 
       return scrubAndTruncateToolOutput(text);
     }
     if ("result" in obj && Object.keys(obj).every((k) => k === "result" || k === "logs" || k === "logsTruncated" || k === "warnings")) {
+      const resultValue = obj.result;
       const logsText = formatCodeModeLogs(obj.logs, obj.logsTruncated === true), warningsText = formatCodeModeWarnings(obj.warnings);
-      const body = typeof obj.result === "string" ? obj.result : obj.result === null || obj.result === undefined ? (logsText || warningsText ? "" : "null") : capTextBudget(scrubSecrets(JSON.stringify(obj.result) ?? "null"), TOOL_OUTPUT_MAX_CHARS);
-      return scrubAndTruncateToolOutput([body, warningsText, logsText].filter((section) => section.length > 0).join("\n\n"));
+      const body = typeof resultValue === "string" ? resultValue : resultValue === null || resultValue === undefined ? (logsText || warningsText ? "" : "null") : capTextBudget(scrubSecrets(JSON.stringify(resultValue) ?? "null"), TOOL_OUTPUT_MAX_CHARS);
+      const assembled = [body, warningsText, logsText].filter((section) => section.length > 0).join("\n\n");
+      return typeof resultValue === "string" ? scrubAndTruncateToolOutput(assembled) : assembled.length <= TOOL_OUTPUT_MAX_CHARS ? assembled : truncateToolOutput(assembled);
     }
   }
   return scrubAndTruncateToolOutput(typeof raw === "string" ? raw : (JSON.stringify(raw) ?? "{}"));

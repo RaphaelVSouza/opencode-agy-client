@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { fetchAgyQuotaStructured, formatAgyQuotaBuckets, normalizeQuotaWindow, shortenQuotaGroup, type AgyQuotaBucket } from "./binary.js";
+import { clampPercent, fetchAgyQuotaStructured, formatAgyQuotaBuckets, normalizeQuotaWindow, shortenQuotaGroup, type AgyQuotaBucket } from "./binary.js";
 import { scrubSecrets } from "./security.mjs";
 import {
   closeNodeHttpServer, guardLoopbackHttpRequest, listenLoopback,
@@ -61,7 +61,7 @@ export function parseEnvQuotaBridgePort(raw: string | undefined): number | undef
   const text = raw?.trim();
   if (!text) return undefined;
   const parsed = Number(text);
-  return Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535 ? parsed : undefined;
+  return isValidQuotaBridgePort(parsed) && parsed >= 1 ? parsed : undefined;
 }
 
 export function isValidQuotaBridgeToken(value: unknown): value is string {
@@ -89,7 +89,7 @@ export function toQuotaV1Payload(buckets: readonly AgyQuotaBucket[]): QuotaV1Res
       kind: "percent",
       name,
       resultType: "quota",
-      percentRemaining: Number.isFinite(bucket.percentRemaining) ? Math.min(100, Math.max(0, bucket.percentRemaining)) : 0,
+      percentRemaining: clampPercent(bucket.percentRemaining),
       label: name,
       ...(bucket.resetTimeIso !== undefined ? { resetTimeIso: bucket.resetTimeIso } : {}),
     };
@@ -128,7 +128,7 @@ export async function startAgyQuotaBridge(options: AgyQuotaBridgeOptions): Promi
   const tokenHash = sha256(token);
 
   let closed = false;
-  let lastEmittedSnapshot: unknown;
+  let lastEmittedSnapshot: unknown, lastEmittedPayload: QuotaV1Response | undefined;
   const fireCallback = <A extends readonly unknown[]>(cb: ((...args: A) => void | Promise<void>) | undefined, ...args: A) => {
     if (typeof cb !== "function" || closed) return;
     void (async () => {
@@ -170,14 +170,16 @@ export async function startAgyQuotaBridge(options: AgyQuotaBridgeOptions): Promi
           cacheTtlMs, staleWhileRevalidateMs: cacheTtlMs > 0 ? 120_000 : 0, canBackgroundRefresh: () => !closed,
         });
         if (snapshot.buckets.length === 0) return fail(503, "No quota buckets returned by agy usage");
-        const payload = toQuotaV1Payload(snapshot.buckets);
+        const payload = snapshot === lastEmittedSnapshot && lastEmittedPayload ? lastEmittedPayload : toQuotaV1Payload(snapshot.buckets);
         if (snapshot !== lastEmittedSnapshot) {
           lastEmittedSnapshot = snapshot;
+          lastEmittedPayload = payload;
           fireCallback(options.onQuotaFetched, { entries: payload.entries, text: snapshot.text ?? formatAgyQuotaBuckets(snapshot.buckets), updatedAt: Date.now() });
         }
         return send(200, payload);
       } catch (err) {
         lastEmittedSnapshot = undefined;
+        lastEmittedPayload = undefined;
         fireCallback(options.onQuotaError, err, { authMethod, apiKey, identity: authIdentity });
         return fail(502, scrub(err instanceof Error ? err.message : String(err)));
       }

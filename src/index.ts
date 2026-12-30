@@ -160,7 +160,7 @@ export default Plugin.define({
     const quotaEntry = (e: { readonly name: string; readonly percentRemaining: number; readonly label: string; readonly resetTimeIso?: string }) => ({ name: e.name, percentRemaining: e.percentRemaining, label: e.label, ...(e.resetTimeIso !== undefined ? { resetTimeIso: e.resetTimeIso } : {}) });
     const mapQuotaEntries = (buckets: Parameters<typeof toQuotaV1Payload>[0]) => toQuotaV1Payload(buckets).entries.map(quotaEntry);
     const emitQuotaUpdated = (entries: readonly Parameters<typeof quotaEntry>[0][], text: string, updatedAt = Date.now()) =>
-      rpcRegistration?.events.emit("quota_updated", { count: entries.length, text, updatedAt, entries: entries.map(quotaEntry) }).catch(() => {}) ?? Promise.resolve();
+      rpcRegistration?.events.emit("quota_updated", { count: entries.length, text, updatedAt, entries }).catch(() => {}) ?? Promise.resolve();
 
     const bridgeConfig = () => ({ authMethod: effectiveSettings.authMethod || undefined, codeMode: toBridgeCodeModeOptions(effectiveSettings), mcpForward: toBridgeMcpForwardOptions(effectiveSettings), skills: effectiveSettings.skills, worktrees: effectiveSettings.worktrees });
     const bridge = new AgySessionBridge(ctx, ctx.location.directory, {
@@ -216,7 +216,7 @@ export default Plugin.define({
           getAuthMethod: () => effectiveSettings.authMethod || undefined,
           resolveAuth: async () => { const a = await bridge.resolveAuth(); return { authMethod: a.method, apiKey: a.apiKey, identity: a.identity }; },
           getQuotaPauseReason: (id) => bridge.checkGlobalBlockReason(id),
-          onQuotaFetched: ({ entries, text, updatedAt }) => emitQuotaUpdated(entries, text, updatedAt),
+          onQuotaFetched: ({ entries, text, updatedAt }) => emitQuotaUpdated(entries.map(quotaEntry), text, updatedAt),
           onQuotaError: (err, auth) => { bridge.recordUsageFailure(err, { authMethod: auth.authMethod ?? (effectiveSettings.authMethod || undefined), apiKey: auth.apiKey, identity: auth.identity }); },
           port: desiredPort, token: desiredTok,
         });
@@ -232,11 +232,15 @@ export default Plugin.define({
 
     let providerFallbackEnabled = false;
     const settingsMutationQueue = createSettingsMutationQueue();
-    const buildCurrentSettingsSnapshot = async (signal?: AbortSignal, opts?: { readonly skipDuplicateRefresh?: boolean }): Promise<AgySettingsSnapshot> => {
+    const buildCurrentSettingsSnapshot = async (
+      signal?: AbortSignal,
+      opts?: { readonly skipDuplicateRefresh?: boolean; readonly precomputed?: Pick<AgySettingsSnapshot, "effective" | "overrides" | "quotaBridgeToken" | "quotaBridgePort"> },
+    ): Promise<AgySettingsSnapshot> => {
       if (signal?.aborted) throw abortError(signal);
       if (quotaBridgeStartupPromise) await quotaBridgeStartupPromise.catch(() => {});
       if (signal?.aborted) throw abortError(signal);
-      const extTok = externalEnvQuotaToken(), extPort = envQuotaPort();
+      const precomputed = opts?.precomputed;
+      const extTok = precomputed ? undefined : externalEnvQuotaToken(), extPort = precomputed ? undefined : envQuotaPort();
       const [liveList, liveTools, duplicateConnectionsNotice] = await Promise.all([
         ctx.mcp.list(undefined, signal ? { signal } : undefined).catch(() => undefined),
         ctx.tool?.list?.().catch(() => []) ?? Promise.resolve([]),
@@ -248,11 +252,14 @@ export default Plugin.define({
         .filter((tool: any) => tool?.options?.codemode !== false && typeof tool?.options?.namespace === "string" && tool.options.namespace.trim())
         .map((tool: any) => tool.options.namespace.trim()).filter((ns: string) => ns !== CODE_MODE_PLUGIN_TOOL_TARGET))];
       if (signal?.aborted) throw abortError(signal);
-      return {
+      const base = precomputed ?? {
         effective: mergeEffectiveSettings(storedOverrides, extPort),
         overrides: toPublicOverrides(storedOverrides),
         quotaBridgeToken: resolveQuotaBridgeTokenState(storedOverrides, extTok).info,
         quotaBridgePort: resolveQuotaBridgePortState(storedOverrides, extPort).info,
+      };
+      return {
+        ...base,
         ...(legacyOptionsNotice ? { legacyOptionsNotice } : {}),
         ...(duplicateConnectionsNotice ? { duplicateConnectionsNotice } : {}),
         availableMcpServers: buildAvailableMcpServers(openCodeMcpServers, liveList, liveToolNamespaces),
@@ -345,8 +352,9 @@ export default Plugin.define({
           const extTok = externalEnvQuotaToken(), extPort = envQuotaPort();
           const prevTok = resolveQuotaBridgeTokenState(storedOverrides, extTok).effectiveToken;
           const nextOv = applied.next, nextEff = mergeEffectiveSettings(nextOv, extPort);
-          const nextTok = resolveQuotaBridgeTokenState(nextOv, extTok).effectiveToken;
-          const changedKeys = diffEffectiveSettings(effectiveSettings, nextEff, prevTok, nextTok);
+          const nextTokenState = resolveQuotaBridgeTokenState(nextOv, extTok);
+          const nextPortInfo = resolveQuotaBridgePortState(nextOv, extPort).info;
+          const changedKeys = diffEffectiveSettings(effectiveSettings, nextEff, prevTok, nextTokenState.effectiveToken);
           const snapshotChanged = changedKeys.length > 0 || !areStoredOverridesEqual(storedOverrides, nextOv);
           const authMethodChanged = changedKeys.includes("authMethod");
           if (snapshotChanged) {
@@ -367,7 +375,15 @@ export default Plugin.define({
             if (quotaBridgeStartupPromise) await quotaBridgeStartupPromise.catch(() => {});
             await reconcileQuotaBridge();
           }
-          const snapshot = await buildCurrentSettingsSnapshot(undefined, authMethodChanged ? { skipDuplicateRefresh: true } : undefined);
+          const snapshot = await buildCurrentSettingsSnapshot(undefined, {
+            ...(authMethodChanged ? { skipDuplicateRefresh: true } : {}),
+            precomputed: {
+              effective: nextEff,
+              overrides: toPublicOverrides(nextOv),
+              quotaBridgeToken: nextTokenState.info,
+              quotaBridgePort: nextPortInfo,
+            },
+          });
           if (stopped) return settingsDisposingError(rpcCtx);
           if (snapshotChanged) await rpcRegistration?.events.emit("settings_changed", { ...snapshot, requiresRefresh, changedKeys }).catch(() => {});
           return { ...snapshot, requiresRefresh, changedKeys };

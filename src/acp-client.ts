@@ -133,6 +133,17 @@ export function buildModelCatalog(
   if (baseList.length === 0) return available.map((m) => makeEntry(m.modelId, m.name, [], m.modelId));
 
   const availIds = new Set(available.map((m) => m.modelId)), baseIds = new Set(baseList.map((b) => b.value)), matched = new Set<string>();
+  const availableByBase = new Map<string, Array<{ modelId: string; name?: string }>>();
+  for (const m of available) {
+    if (baseIds.has(m.modelId)) continue;
+    for (let i = m.modelId.indexOf("-"); i !== -1; i = m.modelId.indexOf("-", i + 1)) {
+      const baseId = m.modelId.slice(0, i);
+      if (!baseIds.has(baseId)) continue;
+      let list = availableByBase.get(baseId);
+      if (!list) availableByBase.set(baseId, list = []);
+      list.push(m);
+    }
+  }
   const catalog = baseList.map((base) => {
     const variants: AcpModelVariant[] = [], seen = new Set<string>();
     if (availIds.has(base.value)) matched.add(base.value);
@@ -150,8 +161,8 @@ export function buildModelCatalog(
       }
     }
     const prefix = `${base.value}-`;
-    for (const m of available) {
-      if (!m.modelId.startsWith(prefix) || matched.has(m.modelId) || baseIds.has(m.modelId)) continue;
+    for (const m of availableByBase.get(base.value) ?? []) {
+      if (matched.has(m.modelId)) continue;
       const suffix = m.modelId.slice(prefix.length);
       if (!suffix || seen.has(suffix)) continue;
       variants.push({ id: suffix, acpModelId: m.modelId, thoughtLevel: knownLevels.has(suffix) ? suffix : undefined });
@@ -162,11 +173,16 @@ export function buildModelCatalog(
     if (availIds.has(base.value)) {
       defId = base.value;
     } else {
+      const byAcpId = new Map<string, AcpModelVariant>(), byId = new Map<string, AcpModelVariant>();
+      for (const v of variants) {
+        if (!byAcpId.has(v.acpModelId)) byAcpId.set(v.acpModelId, v);
+        if (!byId.has(v.id)) byId.set(v.id, v);
+      }
       const probedDefault = probedDefaultThoughtLevels?.get(base.value)?.toLowerCase();
-      const reported = (currentModelId ? variants.find((v) => v.acpModelId === currentModelId) : undefined)
-        ?? (activeConfigModel === base.value && activeThoughtLevel ? variants.find((v) => v.id === activeThoughtLevel) : undefined)
-        ?? (probedDefault ? variants.find((v) => v.id === probedDefault) : undefined);
-      defId = reported?.acpModelId ?? variants.find((v) => v.id === "medium")?.acpModelId ?? variants.find((v) => v.id === "high")?.acpModelId ?? variants[0]?.acpModelId ?? base.value;
+      const reported = (currentModelId ? byAcpId.get(currentModelId) : undefined)
+        ?? (activeConfigModel === base.value && activeThoughtLevel ? byId.get(activeThoughtLevel) : undefined)
+        ?? (probedDefault ? byId.get(probedDefault) : undefined);
+      defId = reported?.acpModelId ?? byId.get("medium")?.acpModelId ?? byId.get("high")?.acpModelId ?? variants[0]?.acpModelId ?? base.value;
     }
     return makeEntry(base.value, base.name, variants, defId);
   });
