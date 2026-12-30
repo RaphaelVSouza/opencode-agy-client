@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { AUTH_METHODS } from "./rpc.js";
+import { QUOTA_BRIDGE_TOKEN_ENV } from "./rpc-events.js";
 import { scrubSecrets as scrubSecretsImpl } from "./security.mjs";
 import { setBoundedMapEntry } from "./mcp-http.js";
 
@@ -290,7 +291,7 @@ export const hasEnvGeminiApiKey = (env: NodeJS.ProcessEnv = process.env, platfor
 /** Builds child env for spawning `agy`, scrubbing colliding API-key vars unless `gemini-api-key` auth is selected. */
 export function buildAgySpawnEnv(source: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform, configuredMethod?: string, apiKey?: string, overrides?: NodeJS.ProcessEnv): Record<string, string | undefined> {
   const isWin = platform === "win32", env: Record<string, string | undefined> = overrides ? { ...source, ...overrides } : { ...source };
-  const method = resolveExplicitAcpAuthMethod(env, configuredMethod, platform), doomed = new Set(["OPENCODE_AGY_QUOTA_BRIDGE_TOKEN"]);
+  const method = resolveExplicitAcpAuthMethod(env, configuredMethod, platform), doomed = new Set([QUOTA_BRIDGE_TOKEN_ENV]);
   if (method !== "gemini-api-key") {
     doomed.add("GEMINI_API_KEY"); doomed.add("GOOGLE_API_KEY");
     if (method !== "agent-platform") doomed.add("GOOGLE_APPLICATION_CREDENTIALS");
@@ -583,12 +584,13 @@ export async function fetchAgyQuotaStructured(options?: {
   const tryJson = !options?.agyVersion || isVersionAtLeast(options.agyVersion, MIN_AGY_JSON_QUOTA_VERSION);
   const fp = quotaKeyFp(options?.apiKey), lastSeenKey = `${binary}\0${authMethod ?? ""}\0${fp}`, cacheKey = `${binary}\0${authMethod ?? ""}\0${tryJson ? "json" : "tsv"}\0${fp}`;
 
+  const detachInFlight = (entry: AgyQuotaInFlightEntry) => { if (agyQuotaInFlight.get(cacheKey) === entry) agyQuotaInFlight.delete(cacheKey); };
   const awaitInFlight = (entry: AgyQuotaInFlightEntry, signal?: AbortSignal): Promise<AgyQuotaSnapshot> => {
     entry.waiters += 1; let released = false;
     const release = () => { if (!released) { released = true; entry.waiters -= 1; } };
     if (!signal) return entry.promise.finally(release);
     return new Promise<AgyQuotaSnapshot>((resolve, reject) => {
-      const onAbort = () => { release(); if (entry.waiters === 0) entry.controller.abort(signal.reason); reject(abortError(signal)); };
+      const onAbort = () => { release(); if (entry.waiters === 0) { entry.controller.abort(signal.reason); detachInFlight(entry); } reject(abortError(signal)); };
       if (signal.aborted) { onAbort(); return; }
       signal.addEventListener("abort", onAbort, { once: true });
       entry.promise.then((value) => { signal.removeEventListener("abort", onAbort); release(); resolve(value); }, (err) => { signal.removeEventListener("abort", onAbort); release(); reject(err); });
@@ -635,8 +637,7 @@ export async function fetchAgyQuotaStructured(options?: {
     };
 
     agyQuotaInFlight.set(cacheKey, entry);
-    const cleanup = () => { if (agyQuotaInFlight.get(cacheKey) === entry) agyQuotaInFlight.delete(cacheKey); };
-    entry.promise.then(cleanup, cleanup);
+    entry.promise.then(() => detachInFlight(entry), () => detachInFlight(entry));
     return entry;
   };
 

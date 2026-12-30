@@ -72,15 +72,18 @@ const STEP_ALIASES: Record<string, NormalizedStepStatus> = {
 const STEP_GLYPHS: Record<NormalizedStepStatus, string> = { done: "[x]", in_progress: "[~]", pending: "[ ]", skipped: "[-]", failed: "[!]" };
 const TODO_MAP: Record<NormalizedStepStatus, NormalizedTodoStatus> = { done: "completed", in_progress: "in_progress", pending: "pending", skipped: "cancelled", failed: "cancelled" };
 
+const scrubOneLine = (s: string) => scrubSecrets(s).replace(/\s+/g, " ").trim();
+
 export function extractStepsFromPayload(raw: unknown): NormalizedStep[] | undefined {
   const obj = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : undefined;
   const rawList = Array.isArray(raw) ? raw : Array.isArray(obj?.steps) ? obj.steps : Array.isArray(obj?.entries) ? obj.entries : undefined;
   if (!rawList) return undefined;
   const steps: NormalizedStep[] = [];
   for (const item of rawList) {
-    if (steps.length >= 50 || !item || typeof item !== "object") continue;
+    if (steps.length >= 50) break;
+    if (!item || typeof item !== "object") continue;
     const rec = item as Record<string, unknown>, rawT = typeof rec.title === "string" ? rec.title : typeof rec.content === "string" ? rec.content : "";
-    const title = scrubSecrets(rawT).replace(/\s+/g, " ").trim().slice(0, 200);
+    const title = scrubOneLine(rawT).slice(0, 200);
     const statusKey = typeof rec.status === "string" ? rec.status.trim().toLowerCase() : "";
     if (title) steps.push({ title, status: (statusKey && Object.hasOwn(STEP_ALIASES, statusKey) ? STEP_ALIASES[statusKey] : undefined) || "pending" });
   }
@@ -116,7 +119,7 @@ export function formatStepsTitle(steps: readonly NormalizedStep[]): string {
 }
 
 const strField = (obj: Record<string, unknown> | undefined, key: string) => typeof obj?.[key] === "string" ? (obj[key] as string).trim() : "";
-const cap120 = (s: string) => scrubSecrets(s).slice(0, 120);
+const cap120 = (s: string) => scrubOneLine(s).slice(0, 120);
 const MCP_STATIC_TITLES: Record<string, string> = { "skill list": "List OpenCode skills", "worktree list": "List OpenCode worktrees" };
 
 export function deriveCodeModeSummary(code: string): string | undefined {

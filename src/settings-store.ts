@@ -159,6 +159,7 @@ export function mergeEffectiveSettings(overrides: StoredSettingsOverrides, exter
 const cloneSection = (value: unknown): unknown =>
   isPlainRecord(value) ? Object.fromEntries(Object.entries(value).filter(([, v]) => v !== undefined).map(([k, v]) => [k, Array.isArray(v) ? [...v] : v]))
     : Array.isArray(value) ? [...value] : value;
+const cloneOverrides = (current: StoredSettingsOverrides, deep = false): Record<string, any> => isPlainRecord(current) ? Object.fromEntries(Object.entries(current).map(([k, v]) => [k, deep ? cloneSection(v) : isPlainRecord(v) ? { ...v } : v])) : {};
 
 type LegacyPicker = (value: unknown) => unknown;
 const falseOnly = (v: unknown): false | undefined => (v === false ? false : undefined);
@@ -267,7 +268,7 @@ export function applyPatchToOverrides(
   getExternalEnvQuotaPort?: () => number | undefined,
 ): OverridesMutationResult {
   if (!isPlainRecord(patch)) return err("invalid_input", "Settings update request must be an object.");
-  const next: Record<string, any> = isPlainRecord(current) ? Object.fromEntries(Object.entries(current).map(([k, v]) => [k, cloneSection(v)])) : {};
+  const next = cloneOverrides(current, true);
   for (const section of VALID_SECTIONS) {
     const sectionPatch = (patch as Record<string, unknown>)[section];
     if (sectionPatch === undefined) continue;
@@ -307,9 +308,7 @@ export function applyResetToOverrides(current: StoredSettingsOverrides, input: A
   if (input !== undefined && !isPlainRecord(input)) return err("invalid_input", "Settings reset request must be an object.");
   const sections = Array.isArray(input?.sections) ? input.sections : [], keys = Array.isArray(input?.keys) ? input.keys : [];
   if (sections.length === 0 && keys.length === 0) return { ok: true, next: {} };
-  const next: Record<string, any> = isPlainRecord(current)
-    ? Object.fromEntries(Object.entries(current).map(([k, v]) => [k, isPlainRecord(v) ? { ...v } : v]))
-    : {};
+  const next = cloneOverrides(current);
   for (const rawSection of sections) {
     if (typeof rawSection !== "string" || !VALID_SECTIONS.has(rawSection as AgySettingsSection)) return err("invalid_input", `Unknown settings section "${String(rawSection)}".`);
     delete next[rawSection];

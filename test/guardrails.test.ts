@@ -1970,6 +1970,11 @@ describe("status formatting and diagnostics", () => {
     expect(untieredMd).toContain("| Auth | `oauth-personal` (source: connection: Google login) |");
   });
 
+  test("formatStatusMarkdown escapes Markdown characters in the session heading", () => {
+    const snapshot: AgyStatusSnapshot = { ...sampleSnapshot, session: { ...sampleSnapshot.session!, sessionID: "ses_a|b\nc" } };
+    expect(formatStatusMarkdown(snapshot)).toContain("### Current Session (`ses_a\\|b c`)");
+  });
+
   test("formatStatusMarkdown and formatStatusPlain surface live and recent Code Mode telemetry", () => {
     const enabledCodeMode = sampleSnapshot.bridges.codeMode as Extract<AgyStatusSnapshot["bridges"]["codeMode"], { state: "enabled" }>;
     const telemetry: AgyStatusSnapshot = {
@@ -12409,6 +12414,67 @@ describe("session bridge regression fixes (#3 #7 #17 #18 #19)", () => {
         expect(promptCount).toBe(0);
       });
     }
+  });
+
+  test("core: failed session cancel clears active turn and retries drained batch flush", async () => {
+    const syntheticCalls: any[] = [];
+    await withTempRegressionBridge("agy-core-cancel-failed-", { session: { get: async () => ({}), synthetic: async (input: any) => { syntheticCalls.push(input); } } }, { ...MOCK_OPTIONS, batchFlushGraceMs: 0 }, async (bridge) => {
+      const b = bridge as unknown as Loose;
+      const sid = "ses_core_cancel_failed";
+      const s = b.getOrCreateSession(sid);
+      s.activeTurn = makeTestActiveTurn();
+      s.bufferedBackgroundResults = ["background result"];
+      const cleared: string[] = [], drained: string[] = [];
+      const origClear = b.clearActiveTurn.bind(b);
+      b.clearActiveTurn = (sess: any, t: any) => { cleared.push(t?.modelID); return origClear(sess, t); };
+      const origNotify = b.notifySubagentRunsDrained.bind(b);
+      b.notifySubagentRunsDrained = (id: string) => { drained.push(id); return origNotify(id); };
+      await bridge.handleInterrupt(sid, "Session execution failed");
+      expect(s.activeTurn).toBeUndefined();
+      expect(cleared).toEqual(["gemini-4-neon"]);
+      expect(drained).toEqual([sid]);
+      expect(s.pendingBatchFlush).toBe(true);
+      expect(syntheticCalls.some((call) => call?.sessionID === sid && call?.text === "[opencode-agy-client:batch-flush]")).toBe(true);
+    });
+  });
+
+  test("core: resolveBinaryDiagnosticSync handles async injected resolvers without unhandled rejections and caches results", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      const message = reason instanceof Error ? reason.message : String(reason ?? "");
+      if (message.includes("async diag reject")) unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      await withTempRegressionBridge("agy-core-binary-diag-async-reject-", {}, { ...MOCK_OPTIONS, resolveBinaryDiagnostic: () => Promise.reject(new Error("async diag reject")) }, async (bridge) => {
+        const b = bridge as unknown as Loose;
+        expect(b.resolveBinaryDiagnosticSync()).toEqual({ path: null, error: null });
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        expect(unhandled).toEqual([]);
+      });
+      const diagnostic = { path: "/async/bin/agy", error: null as string | null };
+      let calls = 0;
+      await withTempRegressionBridge("agy-core-binary-diag-async-resolve-", {}, {
+        ...MOCK_OPTIONS,
+        resolveBinaryDiagnostic: () => { calls += 1; return calls === 1 ? Promise.resolve(diagnostic) : new Promise<never>(() => {}); },
+      }, async (bridge) => {
+        const b = bridge as unknown as Loose;
+        expect(b.resolveBinaryDiagnosticSync()).toEqual({ path: null, error: null });
+        await Promise.resolve();
+        expect(b.resolveBinaryDiagnosticSync()).toEqual(diagnostic);
+      });
+    } finally {
+      process.removeListener("unhandledRejection", onUnhandled);
+    }
+  });
+
+  test("core: classifies mixed 403 auth failure as 401 while plain 403 stays permission_denied", () => {
+    const auth = toUpstreamApiCallError(new Error("403 Forbidden: invalid api key"));
+    expect(auth.statusCode).toBe(401);
+    expect(JSON.stringify(auth.responseBody)).toContain("authentication_error");
+    const forbidden = toUpstreamApiCallError(new Error("403 Forbidden"));
+    expect(forbidden.statusCode).toBe(403);
+    expect(JSON.stringify(forbidden.responseBody)).toContain("permission_denied");
   });
 
   test("core: filterSettledBackgroundPrompt keeps untouched messages and parts reference-equal without trimming whitespace", () => {

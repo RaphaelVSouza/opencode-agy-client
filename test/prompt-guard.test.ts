@@ -3920,6 +3920,32 @@ describe("binary quota cache", () => {
     expect(snapshot.buckets[0].group).toBe("Gemini");
   });
 
+  test("sole-waiter abort detaches in-flight quota fetch even when usageRunner ignores abort", async () => {
+    const { promise: gate, resolve: release } = deferred();
+    const started = deferred();
+    let calls = 0;
+    const base = quotaRequest({
+      apiKey: "sole-abort-detach-key", cacheTtlMs: 0, failureCacheTtlMs: 10_000, nowMs: () => 7_000,
+      usageRunner: async () => {
+        calls += 1;
+        if (calls === 1) { started.resolve(); await gate; }
+        return jsonUsage("Gemini");
+      },
+    });
+    const controller = new AbortController();
+    const first = fetchAgyQuotaStructured({ ...base, signal: controller.signal });
+    await started.promise;
+    controller.abort();
+    const rejection = await abortRejection(first);
+    expect(rejection).toBeInstanceOf(Error);
+    expect((rejection as Error).name).toBe("AbortError");
+    const snapshot = await fetchAgyQuotaStructured(base);
+    expect(calls).toBe(2);
+    expect(snapshot.buckets[0].group).toBe("Gemini");
+    release();
+    await Promise.resolve();
+  });
+
   test("coalesces concurrent fetches and isolates cache and last-seen keys by auth and fingerprint", async () => {
     let now = 2_000_000;
     const { promise: gate, resolve: release } = deferred();

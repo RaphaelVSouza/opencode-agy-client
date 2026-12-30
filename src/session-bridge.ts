@@ -45,7 +45,7 @@ import {
   extractQuestionAnswersFromForm, extractRawQuestionTexts, formatQuestionAnswerOutputs,
   isInteractionPermissionRequest, mapElicitationToOpenCodeForm, mapFormAnswerToElicitationContent, type ResolvedQuestionItem,
 } from "./session-forms.js";
-import { formatStatusMarkdown, formatStatusPlain, type AgyStatusFormatOptions, type AgyStatusSnapshot } from "./session-status.js";
+import { formatStatusMarkdown, formatStatusPair, formatStatusPlain, type AgyStatusFormatOptions, type AgyStatusSnapshot } from "./session-status.js";
 
 export type BridgeContext = Pick<Plugin.Context, "location" | "session" | "permission" | "provider" | "model" | "worktree" | "integration" | "agent" | "websearch" | "skill" | "tool" | "vcs" | "reference"> & {
   readonly storage: Omit<Plugin.Context["storage"], "set"> & { set(key: string, value: unknown): Promise<void> };
@@ -147,6 +147,7 @@ interface StoredSystemPromptInstructions {
   readonly bridgeHash?: string;
   readonly baseChunkHashes?: readonly string[];
 }
+const shapeInstructionSnapshot = (hash: string, baseHash?: string, bridgeHash?: string, baseChunkHashes?: readonly string[]): StoredSystemPromptInstructions => ({ hash, ...(baseHash ? { baseHash } : {}), ...(bridgeHash ? { bridgeHash } : {}), ...(baseChunkHashes?.length ? { baseChunkHashes: [...baseChunkHashes] } : {}) });
 
 type CooldownBucket = QuotaBucket | "global";
 interface CooldownEntry {
@@ -174,6 +175,7 @@ const contentByteSize = (content: readonly unknown[]): number => {
 };
 const NON_WHITESPACE_RE = /\S/;
 const hasNonWhitespace = (text: string): boolean => NON_WHITESPACE_RE.test(text);
+const errorMessage = (err: unknown): string => (err instanceof Error ? err.message : String(err ?? ""));
 const QUIET_ACP_HANDLERS = {
   onUpdate: () => {},
   onPermissionRequest: async () => ({ outcome: "cancelled" as const }),
@@ -468,7 +470,6 @@ function parseSuppressedBackgroundCounts(raw: unknown): Map<string, number> {
   }
   while (out.size > SUPPRESSED_BG_MAX) {
     const oldest = out.keys().next().value;
-    if (oldest === undefined) break;
     out.delete(oldest);
   }
   return out;
@@ -1378,6 +1379,7 @@ function formatTaskBullets(
 const formatSubagentBatchWaitingStatus = (finished: number, remainingCount: number, runningTasks: ReadonlyArray<{ readonly sessionID?: string; readonly agent?: string; readonly description?: string }>): string => formatTaskBullets(`> **Background tasks** · \`${finished} done\` · \`${remainingCount} running\``, runningTasks, remainingCount);
 
 const RESTART_RESUME_NOTICE_PREFIX = "The server restarted while you were working";
+const RESTART_RESUME_NOTICE_TEXT = `${RESTART_RESUME_NOTICE_PREFIX}. Continue from where you left off without repeating completed work.`;
 const RELOAD_RESUME_NOTICE_TEXT = "[OpenCode plugin reloaded; continue from where you left off.]";
 
 function isRestartOrReloadResumePrompt(prompt: readonly any[], trailing = extractTrailingUserMessages(prompt)): boolean {
@@ -1576,15 +1578,13 @@ export function filterSettledBackgroundPrompt(
   };
 }
 
+const mapDiscoveredModelEntry = (m: AcpDiscoveredModel, limit: number | undefined, deprecated?: boolean, preserveEmptyFamily = false): AcpDiscoveredModel => ({ id: m.id, name: m.name, ...(preserveEmptyFamily ? (typeof m.family === "string" ? { family: m.family } : {}) : (m.family ? { family: m.family } : {})), variants: m.variants, defaultAcpModelId: m.defaultAcpModelId, ...(limit ? { contextLimit: limit } : {}), ...(deprecated ? { deprecated: true } : {}) });
+
 function mergeDiscoveredCatalog(live: readonly AcpDiscoveredModel[], saved: readonly AcpDiscoveredModel[], limits?: ReadonlyMap<string, number>): readonly AcpDiscoveredModel[] {
   const savedById = new Map<string, AcpDiscoveredModel>(saved.map((m) => [m.id, m] as const)), liveIds = new Set(live.map((m) => m.id));
-  const toEntry = (m: AcpDiscoveredModel, limit: number | undefined, deprecated?: boolean): AcpDiscoveredModel => ({
-    id: m.id, name: m.name, ...(m.family ? { family: m.family } : {}), variants: m.variants,
-    defaultAcpModelId: m.defaultAcpModelId, ...(limit ? { contextLimit: limit } : {}), ...(deprecated ? { deprecated: true } : {}),
-  });
   return [
-    ...live.map((m) => toEntry(m, m.contextLimit ?? limits?.get(m.id) ?? savedById.get(m.id)?.contextLimit)),
-    ...[...savedById.entries()].filter(([id]) => !liveIds.has(id)).map(([id, prev]) => toEntry(prev, limits?.get(id) ?? prev.contextLimit, true)),
+    ...live.map((m) => mapDiscoveredModelEntry(m, m.contextLimit ?? limits?.get(m.id) ?? savedById.get(m.id)?.contextLimit)),
+    ...[...savedById.entries()].filter(([id]) => !liveIds.has(id)).map(([id, prev]) => mapDiscoveredModelEntry(prev, limits?.get(id) ?? prev.contextLimit, true)),
   ];
 }
 
@@ -1606,13 +1606,15 @@ function parseStoredCatalog(raw: unknown) {
     const storedLimit = posInt(m.contextLimit);
     if (storedLimit > 0 && !contextLimits.has(m.id)) contextLimits.set(m.id, storedLimit);
     const itemLimit = storedLimit > 0 ? storedLimit : contextLimits.get(m.id);
-    models.push({ id: m.id, name: m.name, ...(typeof m.family === "string" ? { family: m.family } : {}), variants, defaultAcpModelId: m.defaultAcpModelId, ...(itemLimit ? { contextLimit: itemLimit } : {}), ...(m.deprecated === true ? { deprecated: true } : {}) });
+    models.push(mapDiscoveredModelEntry({ id: m.id, name: m.name, ...(typeof m.family === "string" ? { family: m.family } : {}), variants, defaultAcpModelId: m.defaultAcpModelId }, itemLimit, m.deprecated === true, true));
   }
   if (!isArr && rec.probed && typeof rec.probed === "object") {
     for (const [id, levels] of Object.entries(rec.probed as Record<string, unknown>)) if (Array.isArray(levels)) probed.set(id, levels.filter((l): l is string => typeof l === "string" && Boolean(l.trim())));
   }
   return { models, probed, contextLimits, updatedAt };
 }
+
+const findSessionConfigOptions = (configOptions: unknown) => { const opts = Array.isArray(configOptions) ? configOptions : []; return { modelOpt: opts.find((c: any) => c?.id === "model"), thoughtOpt: opts.find((c: any) => c?.id === "thought_level") }; };
 
 const hasLiveModelSource = (src: { readonly models?: unknown; readonly configOptions?: unknown } | undefined) =>
   (Array.isArray((src?.models as any)?.availableModels) && (src!.models as any).availableModels.length > 0) ||
@@ -1659,7 +1661,6 @@ function awaitAbortableRace<T>(promise: Promise<T> | undefined, signal: AbortSig
     };
     if (timeoutMs !== undefined) { timer = setTimeout(() => finish({ status: "timeout" }), timeoutMs); timer.unref?.(); }
     signal?.addEventListener("abort", onAbort, { once: true });
-    if (signal?.aborted) { finish({ status: "aborted" }); return; }
     promise?.then((value) => finish({ status: "fulfilled", value }), (error: unknown) => finish({ status: "rejected", error }));
   });
 }
@@ -1709,10 +1710,18 @@ const isPostSaveTurnActivity = (msg: unknown, savedAt: number): boolean => {
   }
   if (rec.type === "synthetic") {
     if (rec.description === "opencode-agy-client reload resume") return true;
-    if (typeof rec.text === "string" && (rec.text.includes("The server restarted while you were working") || rec.text.includes("[OpenCode plugin reloaded;"))) return true;
+    if (typeof rec.text === "string" && (rec.text.includes(RESTART_RESUME_NOTICE_PREFIX) || rec.text.includes("[OpenCode plugin reloaded;"))) return true;
   }
   return false;
 };
+type TurnAdmission = { readonly status: "ok" } | { readonly status: "aborted" } | { readonly status: "disposed" } | { readonly status: "tos_disabled"; readonly reason: string } | { readonly status: "circuit_open"; readonly cooldown: CooldownEntry & { readonly bucket: CooldownBucket } };
+type AdmissionFailure = { readonly kind: "disposed"; readonly rawFinish: "plugin_disposed"; readonly notice: string } | { readonly kind: "error"; readonly rawFinish: string; readonly message: string; readonly statusCode?: number; readonly retryAfterSeconds?: number; readonly errorCode?: string };
+const admissionFailure = (admission: TurnAdmission): AdmissionFailure | undefined =>
+  admission.status === "disposed" ? { kind: "disposed", rawFinish: "plugin_disposed", notice: PLUGIN_RELOADED_NOTICE }
+  : admission.status === "aborted" ? { kind: "error", rawFinish: "error", message: "Aborted" }
+  : admission.status === "tos_disabled" ? { kind: "error", rawFinish: "tos_disabled", message: formatTosDisabledMessage(admission.reason), statusCode: 403, errorCode: "permission_denied" }
+  : admission.status !== "circuit_open" ? undefined
+  : (() => { const c = admission.cooldown, isG = c.bucket === "global", code = isG ? "permission_denied" : c.kind === "allowance" || c.kind === "unavailable" ? "insufficient_quota" : "rate_limit_exceeded"; return { kind: "error", rawFinish: "circuit_open", message: formatCircuitOpenMessage(c), statusCode: isG ? 403 : 429, retryAfterSeconds: Math.max(1, Math.ceil((c.until - Date.now()) / 1000)), errorCode: code }; })();
 export function formatDuplicateConnectionsWarning(
   groups: readonly { readonly methodID: string; readonly entries: readonly { readonly label: string; readonly active: boolean }[] }[],
 ): string | undefined {
@@ -2162,7 +2171,8 @@ export class AgySessionBridge {
     const injected = this.bridgeOptions.resolveBinaryDiagnostic;
     if (injected) {
       const res = injected();
-      return res instanceof Promise ? (this.cachedBinaryDiagnostic?.diagnostic ?? { path: null, error: null }) : res;
+      if (res && typeof (res as PromiseLike<AgyBinaryDiagnostic>).then === "function") { void Promise.resolve(res).then((diagnostic) => { this.cachedBinaryDiagnostic = { diagnostic, at: Date.now() }; }).catch(() => {}); return this.cachedBinaryDiagnostic?.diagnostic ?? { path: null, error: null }; }
+      return res as AgyBinaryDiagnostic;
     }
     const cached = this.cachedBinaryDiagnostic;
     if (cached && Date.now() - cached.at < BINARY_DIAGNOSTIC_CACHE_TTL_MS) return cached.diagnostic;
@@ -2393,11 +2403,10 @@ export class AgySessionBridge {
       if (this.disposed || signal.aborted) return skipped();
       const stale = this.catalogProbeStaleReason(auth, probeConnKey);
       if (stale) { this.scheduleCatalogReprobe(); return { status: "skipped", reason: stale }; }
-      const secrets = this.activeAuthSecrets(auth.apiKey), errorMessage = scrubErrorMessage(err, secrets);
-      if (isTosDisabledError(errorMessage)) { this.latchTosDisabled(auth.identity, errorMessage); this.tripCircuitBreaker(errorMessage, "global"); }
-      else if (isGlobalBreakerError(errorMessage)) this.tripCircuitBreaker(errorMessage, "global");
-      await this.publishConnectionStatus({ message: errorMessage, url: statusUrlForMessage(errorMessage) }, secrets);
-      return { status: "error", reason: errorMessage };
+      const secrets = this.activeAuthSecrets(auth.apiKey), scrubbed = scrubErrorMessage(err, secrets);
+      this.applyGlobalFailure(scrubbed, auth.identity);
+      await this.publishConnectionStatus({ message: scrubbed, url: statusUrlForMessage(scrubbed) }, secrets);
+      return { status: "error", reason: scrubbed };
     }
   }
 
@@ -2730,7 +2739,7 @@ export class AgySessionBridge {
   private updateCatalogFromSessionData(res?: { readonly models?: unknown; readonly configOptions?: unknown }, explicitModelId?: string, expectedConnKey?: string): void {
     if (res?.models) this.lastSessionCatalogSource = { models: res.models, ...(res.configOptions !== undefined ? { configOptions: res.configOptions } : {}) };
     else if (res?.configOptions) this.lastSessionCatalogSource = { models: this.lastSessionCatalogSource?.models, configOptions: res.configOptions };
-    const opts = Array.isArray(res?.configOptions) ? res.configOptions : [], modelOpt = opts.find((c: any) => c?.id === "model"), thoughtOpt = opts.find((c: any) => c?.id === "thought_level");
+    const { modelOpt, thoughtOpt } = findSessionConfigOptions(res?.configOptions);
     const curModel = explicitModelId ?? (typeof modelOpt?.currentValue === "string" ? modelOpt.currentValue.trim() : undefined);
     let probedUpdated = false;
     let curThought = "";
@@ -2860,6 +2869,7 @@ export class AgySessionBridge {
   private getOrCreateSession = (sid: string): BridgeSession =>
     this.sessions.get(sid) ?? (() => { const s: BridgeSession = { sessionID: sid, cwd: this.defaultCwd, agent: "build", lastActivityAt: Date.now(), lastError: null }; this.sessions.set(sid, s); this.syncReaperTimer(); return s; })();
   private loadAgentSystem = (cwd: string, id: string) => resolveAgentSystem(this.ctx.agent, id, cwd);
+  private async resolveCustomAgentSystem(cwd: string, agentSystem: string | undefined, agent: string, baseIns: string | undefined): Promise<{ readonly customAgentSys: string | undefined; readonly contained: boolean; readonly hash: string | undefined }> { const customAgentSys = agentSystem !== undefined ? agentSystem : await this.loadAgentSystem(cwd, agent).catch(() => undefined); const contained = Boolean(customAgentSys && isPromptTextAlreadyContained(customAgentSys, baseIns)); return { customAgentSys, contained, hash: customAgentSys && !contained ? hashAgentSystemText(customAgentSys) : undefined }; }
   private sessionStoredTurnContext(s: BridgeSession): AcpTurnContext {
     return {
       ...(s.agent ? { agent: s.agent } : {}), ...(s.openCodeInstructions ? { instructions: s.openCodeInstructions } : {}),
@@ -2928,9 +2938,7 @@ export class AgySessionBridge {
   }
 
   private recordSessionConfigOptions(s: BridgeSession, res?: { readonly models?: any; readonly configOptions?: any }): void {
-    const cfgOpts = Array.isArray(res?.configOptions) ? res.configOptions : [];
-    const modelOpt = cfgOpts.find((c: any) => c?.id === "model");
-    const thoughtOpt = cfgOpts.find((c: any) => c?.id === "thought_level");
+    const { modelOpt, thoughtOpt } = findSessionConfigOptions(res?.configOptions);
     if (modelOpt) {
       s.hasConfigModelOption = true;
       if (typeof modelOpt.currentValue === "string" && modelOpt.currentValue.trim()) s.lastBaseModelId = modelOpt.currentValue.trim();
@@ -3107,10 +3115,8 @@ export class AgySessionBridge {
 
   getStatusSummary = (sid?: string, opts?: AgyStatusFormatOptions) => formatStatusPlain(this.getStatusSnapshot(sid), opts);
   getStatusMarkdown = (sid?: string, opts?: AgyStatusFormatOptions) => formatStatusMarkdown(this.getStatusSnapshot(sid), opts);
-  getStatusFormatted = (sid?: string, opts?: AgyStatusFormatOptions): { readonly summary: string; readonly markdown: string } => {
-    const snap = this.getStatusSnapshot(sid);
-    return { summary: formatStatusPlain(snap, opts), markdown: formatStatusMarkdown(snap, opts) };
-  };
+  getStatusFormatted = (sid?: string, opts?: AgyStatusFormatOptions): { readonly summary: string; readonly markdown: string } =>
+    formatStatusPair(this.getStatusSnapshot(sid), opts);
 
   private loadPersistedCooldown = (): Promise<void> => {
     const identity = this.lastAuthIdentity;
@@ -3202,15 +3208,16 @@ export class AgySessionBridge {
   recordUsageFailure = (err: unknown, auth?: { readonly authMethod?: string; readonly apiKey?: string; readonly identity?: string }) =>
     this.recordUpstreamFailure(err instanceof Error ? err.message : String(err ?? ""), { quotaBucket: "global", secrets: auth?.apiKey ? [auth.apiKey] : undefined, identity: auth?.identity });
 
+  private applyGlobalFailure(text: string, identity: string | undefined): boolean { if (isTosDisabledError(text)) { this.latchTosDisabled(identity, text); this.tripCircuitBreaker(text, "global"); return true; } if (isGlobalBreakerError(text)) { this.tripCircuitBreaker(text, "global"); return true; } return false; }
   private recordUpstreamFailure(errorText: string, options?: { readonly modelID?: string; readonly quotaBucket?: CooldownBucket; readonly secrets?: readonly string[]; readonly identity?: string }): AgyBlockState {
     const text = scrubSecrets(errorText ?? "", this.activeAuthSecrets(options?.secrets)).trim();
     if (this.disposed || !text) return this.getGlobalBlockState();
     if (options?.identity !== undefined && this.lastAuthIdentity !== undefined && options.identity !== this.lastAuthIdentity) return this.getGlobalBlockState();
-    if (isTosDisabledError(text)) { this.latchTosDisabled(options?.identity ?? this.lastAuthIdentity, text); this.tripCircuitBreaker(text, "global"); }
-    else if (isGlobalBreakerError(text)) this.tripCircuitBreaker(text, "global");
-    else if (isQuotaFailureError(text)) this.tripCircuitBreaker(text, options?.quotaBucket ?? quotaBucketForModel(options?.modelID ?? ""), classifyQuotaError(text));
-    else if (isAuthFailureText(text)) { this.reportAuthConnectionStatus(text, options?.secrets); return this.getGlobalBlockState(); }
-    else return this.getGlobalBlockState();
+    if (!this.applyGlobalFailure(text, options?.identity ?? this.lastAuthIdentity)) {
+      if (isQuotaFailureError(text)) this.tripCircuitBreaker(text, options?.quotaBucket ?? quotaBucketForModel(options?.modelID ?? ""), classifyQuotaError(text));
+      else if (isAuthFailureText(text)) { this.reportAuthConnectionStatus(text, options?.secrets); return this.getGlobalBlockState(); }
+      else return this.getGlobalBlockState();
+    }
     this.notifyBlockStateChanged();
     return this.getGlobalBlockState();
   }
@@ -3348,18 +3355,18 @@ export class AgySessionBridge {
     return Array.isArray(raw) ? normalizeKnownAcpSessionIds(raw).slice(-KNOWN_ACP_SESSION_IDS_MAX) : [];
   }
 
-  private async recordKnownAcpSessionId(s: BridgeSession, acpSessionId: string, existing?: readonly string[]): Promise<void> {
+  private async recordKnownAcpSessionId(s: BridgeSession, acpSessionId: string, existing?: readonly string[], stored?: readonly string[]): Promise<void> {
     const id = acpSessionId.trim();
     if (!id) return;
     const next = normalizeKnownAcpSessionIds([...(existing ?? []), ...(s.knownAcpSessionIds ?? [])], id);
     next.push(id);
     while (next.length > KNOWN_ACP_SESSION_IDS_MAX) next.shift();
     s.knownAcpSessionIds = next;
+    if (stored && stored.length === next.length && stored.every((value, index) => value === next[index])) return;
     await this.storeSet(`${KEY_PREFIX.knownSessions}${s.sessionID}`, next).catch(() => {});
   }
 
   invalidateManualSkillsCache = () => {
-    this.manualOpenCodeSkillsCache.clear();
     this.invalidateSkillCache();
   };
   invalidateSkillCache = () => {
@@ -3532,7 +3539,7 @@ export class AgySessionBridge {
                 this.resolveStoredSessionString(hashSourceId, KEY_PREFIX.systemPromptAgent, hashSourceSess?.systemPromptAppendedAgent),
                 this.resolveStoredSessionString(hashSourceId, KEY_PREFIX.systemPromptAgentHash, hashSourceSess?.systemPromptAppendedAgentHash),
                 prefetchOwnResumeKeys ? this.storeGet<unknown>(`${KEY_PREFIX.contextBaseline}${s.sessionID}`).catch(() => undefined) : Promise.resolve(undefined),
-                this.resolveStoredSystemPromptInstructions(hashSourceId, hashSourceSess?.systemPromptAppendedHash ? { hash: hashSourceSess.systemPromptAppendedHash, baseHash: hashSourceSess.systemPromptAppendedBaseHash, bridgeHash: hashSourceSess.systemPromptAppendedBridgeHash, baseChunkHashes: hashSourceSess.systemPromptAppendedBaseChunkHashes } : undefined),
+                this.resolveStoredSystemPromptInstructions(hashSourceId, hashSourceSess?.systemPromptAppendedHash ? shapeInstructionSnapshot(hashSourceSess.systemPromptAppendedHash, hashSourceSess.systemPromptAppendedBaseHash, hashSourceSess.systemPromptAppendedBridgeHash, hashSourceSess.systemPromptAppendedBaseChunkHashes) : undefined),
               ])
             : [undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined];
           const prefetchedAgent = prefetchOwnResumeKeys ? storedSourceAgent : undefined;
@@ -3592,14 +3599,9 @@ export class AgySessionBridge {
           let agentAppendBlock: string | undefined;
           let nextAgentHash: string | undefined;
           if (s.supportsSystemPromptAppend) {
-            const customAgentSys = turnCtx?.agentSystem !== undefined
-              ? turnCtx.agentSystem
-              : await this.loadAgentSystem(s.cwd, activeAgent).catch(() => undefined);
-            const customContained = Boolean(customAgentSys && isPromptTextAlreadyContained(customAgentSys, baseIns));
-            if (customAgentSys && !customContained) {
-              agentAppendBlock = wrapActiveAgentInstructions(activeAgent, customAgentSys, subagentAttached);
-            }
-            nextAgentHash = customAgentSys && !customContained ? hashAgentSystemText(customAgentSys) : undefined;
+            const { customAgentSys, contained, hash } = await this.resolveCustomAgentSystem(s.cwd, turnCtx?.agentSystem, activeAgent, baseIns);
+            if (customAgentSys && !contained) agentAppendBlock = wrapActiveAgentInstructions(activeAgent, customAgentSys, subagentAttached);
+            nextAgentHash = hash;
           }
           const agentPromptChangedOnResume = Boolean(nextAgentHash && storedSourceAgentHash && storedSourceAgentHash !== nextAgentHash);
           assertActive();
@@ -3655,7 +3657,7 @@ export class AgySessionBridge {
           }
           s.proc = proc; s.authIdentity = auth.identity; this.clearAuthConnectionStatus();
           s.acpSessionId = String(res.sessionId); this.deletedSessionIds.delete(s.sessionID);
-          await this.recordKnownAcpSessionId(s, s.acpSessionId, [...storedKnownIds, ...(typeof storedId === "string" && storedId ? [storedId] : [])]);
+          await this.recordKnownAcpSessionId(s, s.acpSessionId, [...storedKnownIds, ...(typeof storedId === "string" && storedId ? [storedId] : [])], storedKnownIds);
           s.hasConfigModelOption = false; this.recordSessionConfigOptions(s, res);
           if (sessionState === "resumed") {
             const reusedOwnHashes = Boolean(typeof storedId === "string" && storedId && !forkedFromParentId);
@@ -3681,8 +3683,7 @@ export class AgySessionBridge {
             if (remaining.length > 0) await Promise.all(remaining);
             if (forkedFromParentId) await this.inheritForkedSessionState(s.sessionID, forkedFromParentId, s);
           } else if (sessionState === "fresh") {
-            s.lastPositiveContextUsed = undefined;
-            s.lastPositiveContextModelId = undefined;
+            this.clearLastPositiveContext(s);
             void this.storeDel(`${KEY_PREFIX.contextBaseline}${s.sessionID}`);
           }
           const appendedAgentBlock = sessionState === "fresh" ? newAgentAppendBlock : resumeAgentAppendBlock;
@@ -3697,7 +3698,7 @@ export class AgySessionBridge {
           if (s.supportsSystemPromptAppend && ins.text) {
             const baseUnchanged = resumeDelta.baseUnchanged, keepStored = sessionState !== "fresh" && !resumeAppendBody && Boolean(storedSourceSysPromptIns), src = keepStored ? storedSourceSysPromptIns! : ins;
             s.systemPromptAppendedHash = src.hash; s.systemPromptAppendedBaseHash = src.baseHash; s.systemPromptAppendedBridgeHash = src.bridgeHash; s.systemPromptAppendedBaseChunkHashes = src.baseChunkHashes;
-            if (!keepStored) void this.storeSet(`${KEY_PREFIX.systemPromptInstructions}${s.sessionID}`, { hash: ins.hash, ...(ins.baseHash ? { baseHash: ins.baseHash } : {}), ...(ins.bridgeHash ? { bridgeHash: ins.bridgeHash } : {}), ...(ins.baseChunkHashes.length > 0 ? { baseChunkHashes: [...ins.baseChunkHashes] } : {}) });
+            if (!keepStored) void this.storeSet(`${KEY_PREFIX.systemPromptInstructions}${s.sessionID}`, shapeInstructionSnapshot(ins.hash, ins.baseHash, ins.bridgeHash, ins.baseChunkHashes));
             this.persistInstructionHashes(s, ins, !baseUnchanged || !(s.injectedBaseChunkHashes?.length || storedBaseChunkHashes?.length));
           } else {
             s.systemPromptAppendedHash = s.systemPromptAppendedBaseHash = s.systemPromptAppendedBridgeHash = s.systemPromptAppendedBaseChunkHashes = undefined;
@@ -3927,13 +3928,14 @@ export class AgySessionBridge {
   }
 
   private async handleElicitationRequest(s: BridgeSession, params: AcpElicitationRequestParams, options?: { readonly recordForQuestionTool?: boolean }): Promise<AcpElicitationOutcome> {
-    if (this.disposed || s.activeTurn?.cancelled || (params.mode && params.mode !== "form")) { if ((s.activeTurn?.activeNativeTools.size ?? 0) === 0) this.maybeTriggerSteerPivot(s.sessionID); return { action: "cancel" }; }
+    if (this.disposed || s.activeTurn?.cancelled || (params.mode && params.mode !== "form")) { this.maybeTriggerSteerPivotIfIdle(s); return { action: "cancel" }; }
     const { title, fields, foldedOtherKeys } = mapElicitationToOpenCodeForm(params), isQ = fields.length > 0 && fields.every((f) => f.type === "string" || f.type === "multiselect"), recQ = options?.recordForQuestionTool !== false && isQ;
     let created: any;
-    try { created = await this.ctx.session.form.create({ sessionID: s.sessionID, title, fields: fields as any, metadata: { kind: isQ ? "question" : "mcp-elicitation", source: ACP_PROVIDER_ID, ...(params.toolCallId ? { toolCallId: params.toolCallId } : {}) } as any }, { signal: this.disposeAbort.signal }); } catch { if ((s.activeTurn?.activeNativeTools.size ?? 0) === 0) this.maybeTriggerSteerPivot(s.sessionID); return { action: "cancel" }; }
+    // SAFETY: OpenCode form.create accepts the mapped elicitation fields and metadata shapes.
+    try { created = await this.ctx.session.form.create({ sessionID: s.sessionID, title, fields: fields as any, metadata: { kind: isQ ? "question" : "mcp-elicitation", source: ACP_PROVIDER_ID, ...(params.toolCallId ? { toolCallId: params.toolCallId } : {}) } as any }, { signal: this.disposeAbort.signal }); } catch { this.maybeTriggerSteerPivotIfIdle(s); return { action: "cancel" }; }
     const formID = String(created?.id ?? "");
-    if (!formID) { if ((s.activeTurn?.activeNativeTools.size ?? 0) === 0) this.maybeTriggerSteerPivot(s.sessionID); return { action: "cancel" }; }
-    if (this.disposed || s.activeTurn?.cancelled) { await this.ctx.session.form.cancel({ sessionID: s.sessionID, formID, message: this.disposed ? "Session disposed" : "Turn cancelled" }).catch(() => {}); if ((s.activeTurn?.activeNativeTools.size ?? 0) === 0) this.maybeTriggerSteerPivot(s.sessionID); return { action: "cancel" }; }
+    if (!formID) { this.maybeTriggerSteerPivotIfIdle(s); return { action: "cancel" }; }
+    if (this.disposed || s.activeTurn?.cancelled) { await this.ctx.session.form.cancel({ sessionID: s.sessionID, formID, message: this.disposed ? "Session disposed" : "Turn cancelled" }).catch(() => {}); this.maybeTriggerSteerPivotIfIdle(s); return { action: "cancel" }; }
     return new Promise<AcpElicitationOutcome>((resolve) => {
       let settled = false, pollTimer: ReturnType<typeof setInterval> | undefined, timeoutTimer: ReturnType<typeof setTimeout> | undefined;
       const cleanup = () => { clearInterval(pollTimer); clearTimeout(timeoutTimer); pollTimer = timeoutTimer = undefined; };
@@ -4152,7 +4154,7 @@ export class AgySessionBridge {
     const finishCancelled = () => {
       if (reason === "Session execution failed") this.finishControllerWithError(s, turn, new Error(reason));
       else this.emitFinishTurn(s, turn, "cancelled", "stop", false);
-      if (s.activeTurn === turn) s.activeTurn = undefined;
+      this.clearActiveTurn(s, turn);
     };
     const waitPromise = (async () => {
       await this.cancelSessionPermissionsAndForms(sessionID, reason);
@@ -4174,7 +4176,7 @@ export class AgySessionBridge {
     if (e?.acpTimeout === true) return true;
     const acpCode = typeof e?.acpCode === "number" ? e.acpCode : undefined;
     if (acpCode === -32000 || acpCode === -32002 || acpCode === -32600 || acpCode === -32601 || acpCode === -32602 || acpCode === -32800) return false;
-    const msg = err instanceof Error ? err.message : String(err ?? "");
+    const msg = errorMessage(err);
     if (isTosDisabledError(msg) || isGlobalBreakerError(msg) || isQuotaFailureError(msg) || isAuthFailureText(msg)) return false;
     if (/ACP request .* aborted|\bplugin was disposed\b|\bsession was deleted\b/i.test(msg)) return false;
     if (/\bsession\b[^\n]{0,40}\b(?:not found|does not exist|unknown|invalid|expired)\b|\bmethod not found\b|\binvalid params\b|\bunsupported\b/i.test(msg)) return false;
@@ -4277,14 +4279,13 @@ export class AgySessionBridge {
       }
       await this.rollbackPostCompactionState(s);
       s.pendingSilentCompactionInstructionReplay = undefined;
-      s.lastPositiveContextUsed = undefined;
-      s.lastPositiveContextModelId = undefined;
+      this.clearLastPositiveContext(s);
       const tokens = buildTokenUsage(promptResult?.usage);
       this.clearAuthConnectionStatus();
       compacted = true;
       return { compacted: true, summary: summary || "Antigravity natively compacted the ACP session.", ...(tokens ? { tokens } : {}) };
     } catch (err) {
-      if (!isAbortError(err)) this.recordUpstreamFailure(err instanceof Error ? err.message : String(err), { modelID: s.lastModelId ?? modelId, secrets: failureSecrets, identity: failureIdentity });
+      if (!isAbortError(err)) this.recordUpstreamFailure(errorMessage(err), { modelID: s.lastModelId ?? modelId, secrets: failureSecrets, identity: failureIdentity });
       return { compacted: false, summary: "" };
     } finally {
       if (!compacted && s.lastContextUsed === undefined) s.lastContextUsed = prevUsed;
@@ -4400,13 +4401,14 @@ export class AgySessionBridge {
       }
       Object.assign(s, {
         availableCommands: undefined, resumeFallbackWarning: undefined, subagentDesired: undefined, subagentOmittedForCatalog: undefined, subagentAgent: undefined,
-        injectedAgentInstructions: undefined, injectedAgentInstructionsHash: undefined, injectedOpenCodeInstructionsHash: undefined, injectedBaseInstructionsHash: undefined, injectedBridgeInstructionsHash: undefined, injectedBaseChunkHashes: undefined, systemPromptAppendedHash: undefined, systemPromptAppendedBaseHash: undefined, systemPromptAppendedBridgeHash: undefined, systemPromptAppendedBaseChunkHashes: undefined, systemPromptAppendedAgent: undefined, systemPromptAppendedAgentHash: undefined, lastPositiveContextUsed: undefined, lastPositiveContextModelId: undefined, pendingSilentCompactionInstructionReplay: undefined, resolvedOpenCodeSkills: undefined, resolvedOpenCodeSkillsGeneration: undefined, resolvedOpenCodeSkillsCwd: undefined, lastOpenCodeDate: undefined, compactCapture: undefined,
+        injectedAgentInstructions: undefined, injectedAgentInstructionsHash: undefined, injectedOpenCodeInstructionsHash: undefined, injectedBaseInstructionsHash: undefined, injectedBridgeInstructionsHash: undefined, injectedBaseChunkHashes: undefined, systemPromptAppendedHash: undefined, systemPromptAppendedBaseHash: undefined, systemPromptAppendedBridgeHash: undefined, systemPromptAppendedBaseChunkHashes: undefined, systemPromptAppendedAgent: undefined, systemPromptAppendedAgentHash: undefined, pendingSilentCompactionInstructionReplay: undefined, resolvedOpenCodeSkills: undefined, resolvedOpenCodeSkillsGeneration: undefined, resolvedOpenCodeSkillsCwd: undefined, lastOpenCodeDate: undefined, compactCapture: undefined,
         revertStaged: false, historyCheckpoints: undefined, historyInterrupted: undefined, historyPrefix: undefined, capturedPriorGroups: undefined,
         lastContextUsed: undefined, lastContextSize: undefined, lastSteps: undefined, lastStepsSignature: undefined, permissionAutoContinuesInUserTurn: 0, lastError: null,
         ...(!options?.preserveRevertCommitAck ? { pendingRevertCommitAck: false } : {}),
         ...(options?.clearTitle || options?.clearSuppressedBg ? { suppressedBackgroundCounts: undefined } : {}),
         ...(options?.clearTitle ? { knownAcpSessionIds: undefined, lastTitleSent: undefined, lastAcpTitle: undefined, pendingTitleUpdate: undefined, lastAutoTitle: undefined, userRenamedTitle: undefined } : {}),
       });
+      this.clearLastPositiveContext(s);
     }
     await this.clearSessionKeys(sessionID, [KEY_PREFIX.session, ...(options?.clearTitle ? [KEY_PREFIX.knownSessions, KEY_PREFIX.title] : []), ...(options?.clearTitle || options?.clearSuppressedBg ? [KEY_PREFIX.suppressedBg] : []), KEY_PREFIX.agent, KEY_PREFIX.agentHash, KEY_PREFIX.systemPromptAgent, KEY_PREFIX.systemPromptAgentHash, KEY_PREFIX.instructions, KEY_PREFIX.instructionsBase, KEY_PREFIX.instructionsBridge, KEY_PREFIX.instructionsBaseChunks, KEY_PREFIX.systemPromptInstructions, KEY_PREFIX.date, KEY_PREFIX.history, KEY_PREFIX.contextBaseline, ...(options?.clearTitle ? [KEY_PREFIX.permWait] : [])]);
   }
@@ -4707,9 +4709,9 @@ export class AgySessionBridge {
       })(),
       (async () => {
         if (target?.systemPromptAppendedHash !== undefined) return;
-        const sysIns = await this.resolveStoredSystemPromptInstructions(parentID, parent?.systemPromptAppendedHash ? { hash: parent.systemPromptAppendedHash, baseHash: parent.systemPromptAppendedBaseHash, bridgeHash: parent.systemPromptAppendedBridgeHash, baseChunkHashes: parent.systemPromptAppendedBaseChunkHashes } : undefined);
+        const sysIns = await this.resolveStoredSystemPromptInstructions(parentID, parent?.systemPromptAppendedHash ? shapeInstructionSnapshot(parent.systemPromptAppendedHash, parent.systemPromptAppendedBaseHash, parent.systemPromptAppendedBridgeHash, parent.systemPromptAppendedBaseChunkHashes) : undefined);
         if (!stillValid() || !sysIns?.hash) return;
-        const persisted = { hash: sysIns.hash, ...(sysIns.baseHash ? { baseHash: sysIns.baseHash } : {}), ...(sysIns.bridgeHash ? { bridgeHash: sysIns.bridgeHash } : {}), ...(sysIns.baseChunkHashes?.length ? { baseChunkHashes: [...sysIns.baseChunkHashes] } : {}) };
+        const persisted = shapeInstructionSnapshot(sysIns.hash, sysIns.baseHash, sysIns.bridgeHash, sysIns.baseChunkHashes);
         if (target) Object.assign(target, { systemPromptAppendedHash: sysIns.hash, systemPromptAppendedBaseHash: sysIns.baseHash, systemPromptAppendedBridgeHash: sysIns.bridgeHash, systemPromptAppendedBaseChunkHashes: sysIns.baseChunkHashes });
         await this.storeSet(`${KEY_PREFIX.systemPromptInstructions}${childID}`, persisted);
       })(),
@@ -4768,7 +4770,7 @@ export class AgySessionBridge {
           await this.bridgeOptions.subagentBroker.reconcileActiveRuns(s.sessionID).catch(() => {});
         }
         if (this.disposed || !s.deferredRestartWaiting || s.activeTurn || this.bridgeOptions.subagentBroker?.hasActiveRuns?.(s.sessionID)) return;
-        const noticeText = s.deferredRestartNoticeText || "The server restarted while you were working. Continue from where you left off without repeating completed work.";
+        const noticeText = s.deferredRestartNoticeText || RESTART_RESUME_NOTICE_TEXT;
         try {
           await this.ctx.session.synthetic({ sessionID: s.sessionID, text: noticeText, delivery: "queue", resume: true }, { signal: this.disposeAbort.signal });
         } catch { return; }
@@ -4900,6 +4902,7 @@ export class AgySessionBridge {
     });
   }
 
+  private async prepareDisposedSession(sessionID: string): Promise<void> { await this.persistInterruptedTurns({ reason: this.persistedInterruptedReason, extraSessionIds: [sessionID], onlyExtra: true }).catch(() => {}); notifyLiveBridgesForLocation(this.locationKey); }
   disposeAll(options?: { readonly allowHandover?: boolean; readonly reason?: "reload" | "shutdown" }): Promise<void> {
     const allowHandover = options?.allowHandover === true;
     const isShutdown = options?.reason === "shutdown";
@@ -5064,7 +5067,7 @@ export class AgySessionBridge {
         await this.bridgeOptions.subagentBroker.reconcileActiveRuns?.(sessionID).catch(() => {});
         if (this.disposed || ttlExpired()) return;
         if ((this.bridgeOptions.subagentBroker.listActiveRuns?.(sessionID)?.length ?? 0) > 0) {
-          const liveSess = this.getOrCreateSession(sessionID), notice = reason === "shutdown" ? `${RESTART_RESUME_NOTICE_PREFIX}. Continue from where you left off without repeating completed work.` : RELOAD_RESUME_NOTICE_TEXT;
+          const liveSess = this.getOrCreateSession(sessionID), notice = reason === "shutdown" ? RESTART_RESUME_NOTICE_TEXT : RELOAD_RESUME_NOTICE_TEXT;
           this.clearDeferredRestartWaiting(liveSess); liveSess.deferredRestartWaiting = true; liveSess.deferredRestartNoticeText = notice; dropIds.add(sessionID); return;
         }
       }
@@ -5082,7 +5085,7 @@ export class AgySessionBridge {
       for (let a = 0; a < attempts && !this.disposed && !ttlExpired(); a++) {
         try {
           const payload = reason === "shutdown"
-            ? { text: `${RESTART_RESUME_NOTICE_PREFIX}. Continue from where you left off without repeating completed work.`, description: "Continuing after restart" }
+            ? { text: RESTART_RESUME_NOTICE_TEXT, description: "Continuing after restart" }
             : { text: RELOAD_RESUME_NOTICE_TEXT, description: "opencode-agy-client reload resume" };
           await this.ctx.session.synthetic({ sessionID, ...payload, delivery: "queue", resume: true }, { signal: this.disposeAbort.signal });
           resumed = true; break;
@@ -5283,6 +5286,7 @@ export class AgySessionBridge {
       this.retryDrainedBatchFlush(s);
     }
   }
+  private clearLastPositiveContext(s: BridgeSession): void { s.lastPositiveContextUsed = undefined; s.lastPositiveContextModelId = undefined; }
 
   private retryDrainedBatchFlush(s: BridgeSession): void {
     if (!this.disposed && !s.deleted && s.bufferedBackgroundResults?.length && !s.pendingBatchFlush && !s.batchFlushTimer && !this.bridgeOptions.subagentBroker?.hasActiveRuns(s.sessionID)) {
@@ -5369,8 +5373,7 @@ export class AgySessionBridge {
     }
     if (kind === "compaction_update") {
       if (update.status === "completed") {
-        s.lastPositiveContextUsed = undefined;
-        s.lastPositiveContextModelId = undefined;
+        this.clearLastPositiveContext(s);
         s.pendingSilentCompactionInstructionReplay = true;
         void this.rollbackPostCompactionState(s).catch(() => {});
       }
@@ -5675,7 +5678,7 @@ export class AgySessionBridge {
     }
     if (deferredRestartFlushNotice && (flushBufferedOnly || flushed.length > 0)) tailBlocks = [{ type: "text", text: deferredRestartFlushNotice }, ...tailBlocks];
     let headBlocks: any[] = [];
-    const isRestartResumePrompt = extractTrailingUserMessages(effectivePrompt).some((m) => msgText(m).includes("The server restarted while you were working"));
+    const isRestartResumePrompt = extractTrailingUserMessages(effectivePrompt).some((m) => msgText(m).includes(RESTART_RESUME_NOTICE_PREFIX));
     if (sessionState === "resumed" || sessionState === "fresh" || isRestartResumePrompt) {
       if (!reconciledSubagents) await this.bridgeOptions.subagentBroker?.reconcileActiveRuns?.(sessionID).catch(() => {});
       const activeRuns = this.bridgeOptions.subagentBroker?.listActiveRuns?.(sessionID) ?? [];
@@ -5697,9 +5700,7 @@ export class AgySessionBridge {
     const needAgentCheck = baseInjectedAgentInstructions !== agentForTurn || turnCtx.agentSystem !== undefined || baseInjectedAgentInstructionsHash !== undefined;
     let agentStateUpdate: { readonly kind: "persist"; readonly hash: string | undefined } | { readonly kind: "hash"; readonly hash: string } | undefined;
     if (needAgentCheck) {
-      const customSys = turnCtx.agentSystem ?? (await this.loadAgentSystem(s.cwd, agentForTurn).catch(() => undefined));
-      const contained = Boolean(customSys && isPromptTextAlreadyContained(customSys, baseIns));
-      const nextAgentHash = customSys && !contained ? hashAgentSystemText(customSys) : undefined;
+      const { customAgentSys: customSys, contained, hash: nextAgentHash } = await this.resolveCustomAgentSystem(s.cwd, turnCtx.agentSystem, agentForTurn, baseIns);
       const sameAgent = baseInjectedAgentInstructions === agentForTurn;
       const promptAdded = Boolean(sameAgent && nextAgentHash && !baseInjectedAgentInstructionsHash);
       const promptUpdated = Boolean(sameAgent && nextAgentHash && baseInjectedAgentInstructionsHash && baseInjectedAgentInstructionsHash !== nextAgentHash);
@@ -5859,11 +5860,8 @@ export class AgySessionBridge {
     readonly compactionSummary?: string;
   }): Promise<LanguageModelV3StreamResult> {
     const { sessionID, modelID, headers, prompt, abortSignal, compactionSummary } = args;
-    const admission = await this.admitTurn(sessionID, modelID, abortSignal);
-    if (admission.status === "disposed") return { stream: this.immediateStream("plugin_disposed", PLUGIN_RELOADED_NOTICE) };
-    if (admission.status === "aborted") return { stream: this.immediateErrorStream(new Error("Aborted"), "error") };
-    if (admission.status === "tos_disabled") return { stream: this.immediateErrorStream(new Error(formatTosDisabledMessage(admission.reason)), "tos_disabled") };
-    if (admission.status === "circuit_open") return { stream: this.immediateErrorStream(new Error(formatCircuitOpenMessage(admission.cooldown)), "circuit_open") };
+    const admission = admissionFailure(await this.admitTurn(sessionID, modelID, abortSignal));
+    if (admission) return { stream: admission.kind === "disposed" ? this.immediateStream(admission.rawFinish, admission.notice) : this.immediateErrorStream(new Error(admission.message), admission.rawFinish) };
     if ((this.btwQueuedCounts.get(sessionID) ?? 0) >= BTW_MAX_QUEUED_PER_SESSION) return { stream: this.immediateErrorStream(new Error("Too many concurrent side questions for this session. Wait for one to finish and try again."), "btw_queue_full") };
 
     const prev = this.btwChains.get(sessionID) ?? Promise.resolve();
@@ -5986,7 +5984,7 @@ export class AgySessionBridge {
                 sessionRes = await raceAbort(proc.withAuthRetry(() => proc.forkSession(parentAcpId, cwd, undefined, combinedAbort.signal), btwAuthed));
                 if (sessionRes?.sessionId) { acpSessionId = String(sessionRes.sessionId); usedFork = true; }
               } catch (err) {
-                const msg = err instanceof Error ? err.message : String(err);
+                const msg = errorMessage(err);
                 if (combinedAbort.signal.aborted || this.disposed || this.disposeAbort.signal.aborted || abortSignal?.aborted || isTosDisabledError(msg) || isQuotaFailureError(msg) || isGlobalBreakerError(msg)) throw err;
                 sessionRes = undefined;
               }
@@ -6026,7 +6024,7 @@ export class AgySessionBridge {
             btwOk = mapped.unified === "stop";
             safeEnqueue({ type: "finish", finishReason: { unified: mapped.unified, raw: mapped.raw }, usage: buildUsage(promptRes?.usage) });
           } catch (err) {
-            const rawMsg = err instanceof Error ? err.message : String(err ?? "");
+            const rawMsg = errorMessage(err);
             const catchSecrets = this.activeAuthSecrets(secrets);
             const safeMessage = scrubSecrets(timedOut ? `Side question timed out after ${btwTimeoutMs}ms` : rawMsg, catchSecrets) || "Antigravity side question failed";
             if (!isLocalGateRefusal && (isQuotaFailureError(safeMessage) || isGlobalBreakerError(safeMessage))) {
@@ -6088,8 +6086,7 @@ export class AgySessionBridge {
         if (kind === "primary" && sessionID && !abortSignal?.aborted) { bridge.explicitlyCancelledIds.delete(sessionID); bridge.shutdownInterruptedIds.delete(sessionID); }
         if (bridge.disposed) {
           if (kind === "primary" && sessionID && !abortSignal?.aborted && !bridge.bridgeOptions.subagentBroker?.isChildSession?.(sessionID)) {
-            await bridge.persistInterruptedTurns({ reason: bridge.persistedInterruptedReason, extraSessionIds: [sessionID], onlyExtra: true }).catch(() => {});
-            notifyLiveBridgesForLocation(bridge.locationKey);
+            await bridge.prepareDisposedSession(sessionID);
             return { stream: bridge.immediateStream("plugin_disposed", PLUGIN_RELOADING_NOTICE) };
           }
           return { stream: bridge.immediateStream("plugin_disposed", PLUGIN_RELOADED_NOTICE) };
@@ -6111,11 +6108,11 @@ export class AgySessionBridge {
         const pendingReply = bridge.consumePendingCommandReply(sessionID, options?.prompt);
         if (pendingReply !== undefined) return refuseText("local_command", pendingReply);
 
-        const admission = await bridge.admitTurn(sessionID, modelID, abortSignal);
-        if (admission.status === "aborted") return refuseError(new Error("Aborted"));
-        if (admission.status === "disposed") return { stream: bridge.immediateStream("plugin_disposed", PLUGIN_RELOADED_NOTICE) };
-        if (admission.status === "tos_disabled") return refuseError(createAcpApiCallError({ message: formatTosDisabledMessage(admission.reason), statusCode: 403, errorCode: "permission_denied" }), "tos_disabled");
-        if (admission.status === "circuit_open") { const c = admission.cooldown, isG = c.bucket === "global", code = isG ? "permission_denied" : c.kind === "allowance" || c.kind === "unavailable" ? "insufficient_quota" : "rate_limit_exceeded"; return refuseError(createAcpApiCallError({ message: formatCircuitOpenMessage(c), statusCode: isG ? 403 : 429, retryAfterSeconds: Math.max(1, Math.ceil((c.until - Date.now()) / 1000)), errorCode: code }), "circuit_open"); }
+        const admission = admissionFailure(await bridge.admitTurn(sessionID, modelID, abortSignal));
+        if (admission) {
+          if (admission.kind === "disposed") return { stream: bridge.immediateStream(admission.rawFinish, admission.notice) };
+          return refuseError(admission.statusCode === undefined ? new Error(admission.message) : createAcpApiCallError({ message: admission.message, statusCode: admission.statusCode, ...(admission.retryAfterSeconds !== undefined ? { retryAfterSeconds: admission.retryAfterSeconds } : {}), errorCode: admission.errorCode }), admission.rawFinish);
+        }
 
         const turnContext = readAcpTurnContext(options?.providerOptions);
         const forkParentID = String(hdrs["x-opencode-fork-session-id"] ?? "").trim();
@@ -6173,7 +6170,7 @@ export class AgySessionBridge {
           bridge.clearDeferredRestartWaiting(s);
         }
         const deferredRestartFlushNotice = lastTrailingText === BATCH_FLUSH_MARKER && s.deferredRestartWaiting
-          ? (s.deferredRestartNoticeText || `${RESTART_RESUME_NOTICE_PREFIX}. Continue from where you left off without repeating completed work.`)
+          ? (s.deferredRestartNoticeText || RESTART_RESUME_NOTICE_TEXT)
           : undefined;
         if (!isRestartOnly) bridge.clearDeferredRestartWaiting(s);
         const permissionContinueTurn = lastTrailingText.startsWith(PERMISSION_CONTINUE_PREFIX);
@@ -6238,8 +6235,7 @@ export class AgySessionBridge {
           clearPreparing();
           clearRefusedMarkerFlush(s);
           if (!wasUserCancelled && !bridge.bridgeOptions.subagentBroker?.isChildSession?.(sessionID)) {
-            await bridge.persistInterruptedTurns({ reason: bridge.persistedInterruptedReason, extraSessionIds: [sessionID], onlyExtra: true }).catch(() => {});
-            notifyLiveBridgesForLocation(bridge.locationKey);
+            await bridge.prepareDisposedSession(sessionID);
             return { stream: bridge.immediateStream("plugin_disposed", PLUGIN_RELOADING_NOTICE) };
           }
           return wasUserCancelled || abortSignal?.aborted ? { stream: errorStream(new Error("Aborted")) } : { stream: bridge.immediateStream("plugin_disposed", PLUGIN_RELOADED_NOTICE) };

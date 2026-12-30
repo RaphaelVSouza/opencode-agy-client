@@ -3,7 +3,7 @@ import type { Integration, Provider } from "@opencode/plugin";
 import type { RpcCallContext, RpcRegistration } from "@opencode/plugin/promise/rpc";
 import type { AcpDiscoveredModel } from "./acp-client.js";
 import { SubagentBroker } from "./subagent-broker.js";
-import { abortError, clearAgyQuotaCache, fetchAgyQuotaStructured, formatAgyQuotaBuckets, getLastSeenAgyQuotaAsync, isAbortError, resolveAgyBinaryDiagnosticAsync, scrubSecrets } from "./binary.js";
+import { abortError, clearAgyQuotaCache, fetchAgyQuotaStructured, formatAgyQuotaBuckets, getLastSeenAgyQuotaAsync, isAbortError, resolveAgyBinaryDiagnosticAsync, scrubSecrets, type AgyQuotaSnapshot } from "./binary.js";
 import { isGeneratedQuotaBridgeToken, isValidQuotaBridgeToken, parseEnvQuotaBridgePort, QUOTA_BRIDGE_PORT_ENV, QUOTA_BRIDGE_TOKEN_ENV, startAgyQuotaBridge, toQuotaV1Payload, type AgyQuotaBridgeHandle } from "./quota-bridge.js";
 import { CODE_MODE_PLUGIN_TOOL_TARGET } from "./code-mode-config.js";
 import { setBoundedMapEntry } from "./mcp-http.js";
@@ -11,7 +11,7 @@ import { ACP_PROVIDER_ID, defaultContextLimitForModel, extractCompactionCheckpoi
 import { AgySessionBridge, clearReloadHandoverForLocation, extractOpenCodeDate, extractOpenCodeInstructionsAsync, handoverLocationKey, isTempDirectory, resolveAgentSystem, writeAcpTurnContext } from "./session-bridge.js";
 import { scrubErrorMessage } from "./session-errors.js";
 import { extractOpenCodeSkillEntries } from "./skill-bridge.js";
-import { AgyRpc, type AgyBlockState, type AgyResetSettingsInput, type AgySettingsSnapshot, type AgyUpdateSettingsInput } from "./rpc.js";
+import { AgyRpc, type AgyBlockState, type AgyResetSettingsInput, type AgySettingsErrorCode, type AgySettingsSnapshot, type AgyUpdateSettingsInput } from "./rpc.js";
 import {
   applyPatchToOverrides, applyResetToOverrides, areStoredOverridesEqual, buildAvailableMcpServers, createSettingsMutationQueue,
   diffEffectiveSettings, hasLegacyPluginOptions, importLegacyPluginOptions, mergeEffectiveSettings, mergeImportedOverrides,
@@ -157,6 +157,7 @@ export default Plugin.define({
     const mapQuotaEntries = (buckets: Parameters<typeof toQuotaV1Payload>[0]) => toQuotaV1Payload(buckets).entries.map(quotaEntry);
     const emitQuotaUpdated = (entries: readonly Parameters<typeof quotaEntry>[0][], text: string, updatedAt = Date.now()) =>
       rpcRegistration?.events.emit("quota_updated", { count: entries.length, text, updatedAt, entries }).catch(() => {}) ?? Promise.resolve();
+    const emitQuotaSnapshot = (snap: AgyQuotaSnapshot, updatedAt?: number) => { const text = snap.text ?? formatAgyQuotaBuckets(snap.buckets), entries = mapQuotaEntries(snap.buckets); return { text, entries, emitted: emitQuotaUpdated(entries, text, updatedAt) }; };
 
     const bridgeConfig = () => ({ authMethod: effectiveSettings.authMethod || undefined, codeMode: toBridgeCodeModeOptions(effectiveSettings), mcpForward: toBridgeMcpForwardOptions(effectiveSettings), skills: effectiveSettings.skills, worktrees: effectiveSettings.worktrees });
     const bridge = new AgySessionBridge(ctx, ctx.location.directory, {
@@ -175,9 +176,7 @@ export default Plugin.define({
           forceRefresh: true,
           signal: input.signal,
         });
-        const text = snap.text ?? formatAgyQuotaBuckets(snap.buckets);
-        const entries = mapQuotaEntries(snap.buckets);
-        void emitQuotaUpdated(entries, text).catch(() => {});
+        void emitQuotaSnapshot(snap).emitted.catch(() => {});
         return snap;
       },
     });
@@ -225,6 +224,7 @@ export default Plugin.define({
       }
     };
     let quotaBridgeStartupPromise: Promise<void> | undefined = reconcileQuotaBridge({ recordStartupWarning: true }).catch((err) => { bridge.addStartupWarning("quota bridge", errStr(err)); }).finally(() => { quotaBridgeStartupPromise = undefined; });
+    const awaitQuotaBridgeStartup = async (signal?: AbortSignal) => { if (signal?.aborted) throw abortError(signal); if (quotaBridgeStartupPromise) await quotaBridgeStartupPromise.catch(() => {}); if (signal?.aborted) throw abortError(signal); };
 
     let providerFallbackEnabled = false;
     const settingsMutationQueue = createSettingsMutationQueue();
@@ -232,9 +232,7 @@ export default Plugin.define({
       signal?: AbortSignal,
       opts?: { readonly skipDuplicateRefresh?: boolean; readonly precomputed?: Pick<AgySettingsSnapshot, "effective" | "overrides" | "quotaBridgeToken" | "quotaBridgePort"> },
     ): Promise<AgySettingsSnapshot> => {
-      if (signal?.aborted) throw abortError(signal);
-      if (quotaBridgeStartupPromise) await quotaBridgeStartupPromise.catch(() => {});
-      if (signal?.aborted) throw abortError(signal);
+      await awaitQuotaBridgeStartup(signal);
       const precomputed = opts?.precomputed;
       const extTok = precomputed ? undefined : externalEnvQuotaToken(), extPort = precomputed ? undefined : envQuotaPort();
       const [liveList, liveTools, duplicateConnectionsNotice] = await Promise.all([
@@ -308,9 +306,8 @@ export default Plugin.define({
         if (!auth?.identity || !currentIdentity || auth.identity === currentIdentity) {
           bridge.reconcileCooldownsFromQuota(snap.buckets, { fetchedAtMs: snap.fetchedAtMs ?? Date.now() });
         }
-        const text = snap.text ?? formatAgyQuotaBuckets(snap.buckets);
-        const entries = mapQuotaEntries(snap.buckets);
-        await emitQuotaUpdated(entries, text);
+        const { text, entries, emitted } = emitQuotaSnapshot(snap);
+        await emitted;
         return { ok: true as const, text, entries };
       } catch (err) {
         if (options?.signal?.aborted || isAbortError(err)) throw err;
@@ -331,18 +328,19 @@ export default Plugin.define({
     };
 
     type SettingsMutationRpcContext = RpcCallContext<typeof AgyRpc["methods"]["updateSettings" | "resetSettings"]>;
-    const settingsDisposingError = (rpcCtx: SettingsMutationRpcContext) => rpcCtx.error("settings_error", "Plugin is disposing.", { message: "Plugin is disposing.", code: "storage_failed" });
+    const settingsError = (rpcCtx: SettingsMutationRpcContext, message: string, code: AgySettingsErrorCode) => rpcCtx.error("settings_error", message, { message, code });
+    const settingsDisposingError = (rpcCtx: SettingsMutationRpcContext) => settingsError(rpcCtx, "Plugin is disposing.", "storage_failed");
     const runSettingsMutation = async (rpcCtx: SettingsMutationRpcContext, computeNext: (cur: StoredSettingsOverrides) => OverridesMutationResult) => {
       if (rpcCtx?.signal?.aborted) throw abortError(rpcCtx.signal);
       if (stopped) {
         const applied = computeNext(storedOverrides);
-        if (applied.ok === false) return rpcCtx.error("settings_error", applied.message, { message: applied.message, code: applied.code });
+        if (applied.ok === false) return settingsError(rpcCtx, applied.message, applied.code);
         return settingsDisposingError(rpcCtx);
       }
       return settingsMutationQueue.enqueue(async () => {
         if (rpcCtx?.signal?.aborted) throw abortError(rpcCtx.signal);
         const applied = computeNext(storedOverrides);
-        if (applied.ok === false) return rpcCtx.error("settings_error", applied.message, { message: applied.message, code: applied.code });
+        if (applied.ok === false) return settingsError(rpcCtx, applied.message, applied.code);
         if (stopped) return settingsDisposingError(rpcCtx);
         try {
           const extTok = externalEnvQuotaToken(), extPort = envQuotaPort();
@@ -368,8 +366,7 @@ export default Plugin.define({
           if (authMethodChanged) bridge.invalidateAuthCache();
           if (!stopped && authMethodChanged) await reconcileProviderAuthActivation({ refreshCredentials: true });
           if (changedKeys.some((k) => k === "quotaBridge.enabled" || k === "quotaBridge.token" || k === "quotaBridge.port")) {
-            if (quotaBridgeStartupPromise) await quotaBridgeStartupPromise.catch(() => {});
-            await reconcileQuotaBridge();
+            await awaitQuotaBridgeStartup(); await reconcileQuotaBridge();
           }
           const snapshot = await buildCurrentSettingsSnapshot(undefined, {
             ...(authMethodChanged ? { skipDuplicateRefresh: true } : {}),
@@ -385,7 +382,7 @@ export default Plugin.define({
           return { ...snapshot, requiresRefresh, changedKeys };
         } catch (err) {
           const message = errStr(err);
-          return rpcCtx.error("settings_error", message, { message, code: "storage_failed" });
+          return settingsError(rpcCtx, message, "storage_failed");
         }
       });
     };
@@ -432,8 +429,7 @@ export default Plugin.define({
         subagentBroker ? subagentBroker.hydrateReloadCancelledChildren().catch(() => {}) : Promise.resolve(),
       ]),
       optionalAsync(() => ctx.shell?.hook?.("create.before", async (invocation) => {
-        if (quotaBridgeStartupPromise) await quotaBridgeStartupPromise.catch(() => {});
-        const quotaBridge = quotaBridgeHandle, env = invocation?.env;
+        await awaitQuotaBridgeStartup(); const quotaBridge = quotaBridgeHandle, env = invocation?.env;
         if (!env || typeof env !== "object") return;
         const caseInsensitive = process.platform === "win32";
         for (const key of Object.keys(env)) {
@@ -548,8 +544,7 @@ export default Plugin.define({
       ctx.command.transform((ed) => {
         const addCmd = (name: string, description: string, execute: Parameters<typeof ed.add>[0]["execute"]) => ed.add({ name, description, execute });
         addCmd("agy-status", "Show Antigravity status. Add 'verbose' for full details.", async (input) => {
-          if (quotaBridgeStartupPromise) await quotaBridgeStartupPromise.catch(() => {});
-          await Promise.all([
+          await awaitQuotaBridgeStartup(); await Promise.all([
             bridge.resolveAuth({ bypassCache: true }).catch(() => {}),
             bridge.refreshDuplicateConnectionWarning().catch(() => {}),
           ]);
@@ -570,9 +565,7 @@ export default Plugin.define({
         try {
           rpcRegistration = await ctx.rpc.register(AgyRpc, {
             status: async (input: any, rpcCtx) => {
-              if (rpcCtx?.signal?.aborted) throw abortError(rpcCtx.signal);
-              if (quotaBridgeStartupPromise) await quotaBridgeStartupPromise.catch(() => {});
-              if (rpcCtx?.signal?.aborted) throw abortError(rpcCtx.signal);
+              await awaitQuotaBridgeStartup(rpcCtx?.signal);
               const sid = typeof input?.sessionID === "string" && input.sessionID ? input.sessionID : undefined, verbose = input?.verbose === true;
               const [auth] = await Promise.all([bridge.resolveAuth({ bypassCache: true }).catch(() => undefined), bridge.refreshDuplicateConnectionWarning().catch(() => {})]);
               const block = await bridge.checkGlobalBlockState(auth?.identity).catch(() => ({ kind: "none" as const }));
@@ -660,8 +653,7 @@ export default Plugin.define({
         await Promise.allSettled(interruptedTasks(mode.reason));
         try { await withTimeout(settingsMutationQueue.drain(), 2_000); }
         finally {
-          if (quotaBridgeStartupPromise) await quotaBridgeStartupPromise.catch(() => {});
-          await quotaBridgeHandle?.close().catch(() => {});
+          await awaitQuotaBridgeStartup(); await quotaBridgeHandle?.close().catch(() => {});
         }
         await Promise.allSettled([
           ...registrations.map((reg) => reg.dispose()),
