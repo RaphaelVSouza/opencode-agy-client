@@ -184,6 +184,7 @@ function makeBrokerContext(harness: BrokerHarness, root = process.cwd(), options
         if (!child) return;
         if (typeof input.title === "string") child.title = input.title;
         if (input.metadata && typeof input.metadata === "object") child.metadata = { ...input.metadata };
+        if (Array.isArray(input.permissions)) child.permissions = input.permissions;
       },
       async prompt({ sessionID }: { readonly sessionID: string }): Promise<void> {
         await runChildPrompt(sessionID);
@@ -471,6 +472,44 @@ async function runParentEventCase(kind: "forked" | "failed" | "deleted" | "archi
 }
 
 describe("SubagentBroker node tests", () => {
+  test("a newly delegated writable child receives the parent session rules", async () => {
+    const permissions = [
+      { action: "edit", resource: "protected/**", effect: "deny" },
+      { action: "subagent", resource: "explore", effect: "deny" },
+      { action: "read", resource: "*", effect: "allow" },
+    ];
+    await withBrokerHarness(async (harness) => {
+      const result = await callSubagentTool(harness, "run", { description: "Check inherited policy", prompt: "Read the README", agent: "general" });
+      expect(result.ok).toBe(true);
+      const child = [...harness.sessions.values()].find((session) => session.parentID === "p1");
+      expect(child?.metadata?.opencodeAgyClientSubagent?.readOnly).toBe(false);
+      expect(child?.permissions).toEqual(permissions);
+    }, process.cwd(), (_ctx, harness) => {
+      harness.sessions.get("p1")!.permissions = permissions;
+    });
+  });
+
+  test("continuing a writable child reapplies parent denials before dispatch", async () => {
+    await withBrokerHarness(async (harness) => {
+      const childID = "writable-child";
+      const saved = { action: "read", resource: "docs/**", effect: "allow" };
+      const denial = { action: "edit", resource: "protected/**", effect: "deny" };
+      seedResumeChild(harness, childID, "previous-run", {
+        agent: "general",
+        state: { agent: "general", permissions: [saved], time: { idle: Date.now() } },
+      });
+      harness.sessions.get("p1")!.permissions = [denial];
+
+      for (const description of ["Continue reading", "Check the docs"]) {
+        const result = await callSubagentTool(harness, "run", { description, prompt: description, sessionID: childID });
+        expect(result).toMatchObject({ ok: true });
+        expect(harness.sessions.get(childID)?.permissions).toEqual([saved, denial]);
+        await waitForCondition(() => !harness.broker.hasActiveRuns("p1"));
+      }
+      expect(harness.sessionUpdateCalls.filter((input) => input.permissions)).toHaveLength(1);
+    });
+  });
+
   test("cancels an active child run with AGENT_DRIFT on session.agent.selected drift", async () => {
     await withGatedChildRun({ description: "drift event task", prompt: "do work", agent: "explore" }, async ({ harness, childID, run, release }) => {
       const child = harness.sessions.get(childID) as ChildState | undefined;

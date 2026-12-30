@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import os from "node:os";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import type { Plugin } from "@opencode/plugin";
 import type { AcpHttpMcpServer } from "./code-mode-config.js";
 import {
@@ -2265,15 +2266,25 @@ export class SubagentBroker {
 
       const nextTitle = Array.from(run.description).slice(0, 120).join("");
       const nextSubagentMeta = { runID: run.runID, parentSessionID: run.parentSessionID, agent: run.agent, model: formatModel(run.model), description: run.description, readOnly: run.readOnly, ...(run.promptHash ? { promptHash: run.promptHash } : {}) };
+      const parentPermissions = Array.isArray(parent.permissions) ? parent.permissions : [];
       let child: SessionInfo, priorAssistantCount = 0;
       if (run.continueSessionID) {
         child = await this.verifyOwnedChildSession(run.parentSessionID, run.continueSessionID, run);
+        const savedPermissions = Array.isArray(child.permissions) ? child.permissions : [];
+        // OpenCode evaluates the last matching rule. Keep child rules, but let current parent denials take precedence.
+        if (parentPermissions.some((rule) => rule.effect === "deny") &&
+            !isDeepStrictEqual(savedPermissions.slice(-parentPermissions.length), parentPermissions)) {
+          const childRules = savedPermissions.filter((saved) => !parentPermissions.some((rule) => isDeepStrictEqual(saved, rule)));
+          const updated = await this.withTimeout(this.ctx.session.update({
+            sessionID: child.id, permissions: [...childRules, ...parentPermissions],
+          }).then(() => true), CHILD_SETTLE_MS);
+          if (!updated) throw new SubagentFailure("CHILD_FAILED", "Could not synchronize parent permissions before continuing the subagent");
+          this.throwIfAborted(run);
+        }
         priorAssistantCount = scanLatestAssistant((await this.ctx.session.context({ sessionID: child.id }).catch(() => [])) as any[], 0).assistantCount;
       } else {
-        const rawPerms = Array.isArray(parent.permissions) ? parent.permissions : [];
-        const childPermissions = run.readOnly ? rawPerms : rawPerms.filter((p: any) => !(nonEmpty(p?.effect).toLowerCase() === "deny" && ["edit", "subagent"].includes(nonEmpty(p?.action).toLowerCase())));
         child = await this.ctx.session.create({
-          parentID: run.parentSessionID, title: nextTitle, agent: run.agent, model: run.model, permissions: childPermissions,
+          parentID: run.parentSessionID, title: nextTitle, agent: run.agent, model: run.model, permissions: parentPermissions,
           metadata: { ...(isRecord(parent.metadata) ? parent.metadata : {}), opencodeAgyClientSubagent: nextSubagentMeta },
         });
         if (this.disposed || run.abortCode === "DISPOSED") {
