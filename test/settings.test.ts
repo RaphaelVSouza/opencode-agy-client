@@ -2308,7 +2308,7 @@ async function withFakeAgyUsage<T>(mode: "success" | "quota-error" | "tos-error"
   const dir = createTempWorkspace();
   writeFakeUsageScript(dir, mode);
   try {
-    return await withEnv({ AGY_BIN: process.execPath, TEMP: dir, TMP: dir }, async () => {
+    return await withEnv({ AGY_BIN: process.execPath, TMPDIR: dir, TEMP: dir, TMP: dir }, async () => {
       clearAgyQuotaCache();
       try {
         return await run(dir, () => { fs.writeFileSync(path.join(dir, "release"), "1", "utf8"); });

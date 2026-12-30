@@ -3682,7 +3682,8 @@ describe("external path permissions (OpenCode V2)", () => {
                   'const grMulti = await tools.grep({ path: extDir, pattern: "alpha needle\\nsecond", multiline: true });',
                   'const dirListing = await tools.read({ path: extDir });',
                   'const chainedRead = await tools.read({ path: g.files[0] });',
-                  'const grepChainedRead = await tools.read({ path: grFiles.files[0].path });',
+                  'const firstGrepPath = grFiles.files.map((f) => f.path).sort()[0];',
+                  'const grepChainedRead = await tools.read({ path: firstGrepPath });',
                   "return { g, grStd, grFiles, grMulti, dirListing, chainedRead, grepChainedRead };",
                 ].join("\n"),
               );
