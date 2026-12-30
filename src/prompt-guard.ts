@@ -451,7 +451,7 @@ function computeVisibleParts(content: unknown): unknown[] {
   for (const part of content) {
     if (typeof part === "string") { textBuf += part; continue; }
     if (!part || typeof part !== "object" || part.type === "reasoning") continue;
-    if (part.type === "text") { textBuf += typeof part.text === "string" ? part.text : typeof part.content === "string" ? part.content : ""; continue; }
+    if (part.type === "text") { textBuf += typeof part.text === "string" ? part.text : ""; continue; }
     flush();
     if (part.type === "file" || part.type === "image") out.push({ type: "file", mediaType: part.mediaType ?? part.mimeType ?? null, filename: part.filename ?? null, data: normalizeFileData(part.data ?? part.file ?? part.url ?? part.source) });
     else if (part.type === "tool-call") out.push({ type: "tool-call", id: part.toolCallId ?? part.id ?? null, name: part.toolName ?? part.name ?? null, input: part.input ?? part.args ?? part.arguments ?? null });

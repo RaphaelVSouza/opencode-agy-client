@@ -6,6 +6,7 @@ import { WORKTREE_TOOL_CREATE, WORKTREE_TOOL_LIST, WORKTREE_TOOL_REMOVE, WORKTRE
 
 const PLUGIN_MCP_HASH_SUFFIX_RE =
   /^((?:mcp_)?(?:code|opencode[-_]code[-_]mode|opencode[-_]skill|opencode[-_]worktree|opencode[-_]subagent|opencode[-_]delegate))_[0-9a-f]{8}(?=$|[_:/])/i;
+const CODE_MODE_TOOL_NAME_RE = /^(?:(?:mcp_)?code_execute|(?:mcp_)?opencode[-_]code[-_]mode(?:[_-]execute)?|(?:antigravity\.)?opencode[_-]execute)$/i;
 
 /** Strips Antigravity's `_<8-hex>` disambiguation suffix from plugin-owned MCP server/tool names. */
 export function canonicalizePluginMcpToolName(name: string): string {
@@ -14,9 +15,7 @@ export function canonicalizePluginMcpToolName(name: string): string {
 }
 
 export const isCodeModeToolName = (name: string, canonicalized = false): boolean =>
-  /^(?:(?:mcp_)?code_execute|(?:mcp_)?opencode[-_]code[-_]mode(?:[_-]execute)?|(?:antigravity\.)?opencode[_-]execute)$/i.test(
-    canonicalized ? name : canonicalizePluginMcpToolName(name),
-  );
+  CODE_MODE_TOOL_NAME_RE.test(canonicalized ? name : canonicalizePluginMcpToolName(name));
 
 type WorktreeToolKind = "list" | "create" | "remove" | "session_move";
 
@@ -59,6 +58,17 @@ const SHELL_DANGEROUS_FLAG_RE = /^(?:--exec(?:=|$)|--upload-pack(?:=|$)|--receiv
 export const PARENT_TRAVERSAL_RE = /(?:^|[\\/])\.\.(?:[ .]* [ .]*)?(?:$|[\\/])/;
 const WIN_ENV_EXPANSION_RE = /%[A-Za-z_][A-Za-z0-9_]+%|%[A-Za-z_][A-Za-z0-9_]*:[^%]+%/;
 const WIN_SEARCH_FILE_OPTION_RE = /^\/f:/i;
+const SHELL_EDGE_QUOTES_RE = /^["']+|[",;']+$/g;
+const WIN_BARE_DRIVE_RE = /^[A-Za-z]:(?![\\/])/;
+const WIN_DRIVE_PATH_RE = /^[A-Za-z]:[\\/]/;
+const SHELL_PATH_PREFIX_RE = /^(?:[\\/~]|[A-Za-z]:[\\/])/;
+const BACKSLASH_ESCAPE_RE = /\\(.)/g;
+const SHELL_CONTROL_CHARS_RE = /[\x00-\x08\x0a-\x1f\x7f]/;
+const SHELL_EXECUTABLE_SUFFIX_RE = /\.(?:exe|cmd|bat)$/i;
+const SHELL_TRAILING_VERSION_RE = /\d+(?:\.\d+)*$/;
+const SHELL_GLOB_CHARS_RE = /[*?[\]]/;
+const LEADING_EQUALS_RE = /^=/;
+const TAG_SUFFIX_RE = /^.*\./;
 
 function isOutsideOrSensitiveRoot(resolvedRoot: string, resolvedCandidate: string): boolean {
   if (!isPathInsideRoot(resolvedRoot, resolvedCandidate)) return true;
@@ -75,40 +85,55 @@ const SENSITIVE_GLOB_TARGETS = ".env .env.production .envrc .git .git-credential
 const tokenHasSensitiveGlob = (raw: string): boolean => matchesSensitiveGlobToken(raw, { targets: SENSITIVE_GLOB_TARGETS });
 
 function isExternalOrUnsafeShellPathToken(raw: string, cwd?: string): boolean {
-  const cleaned = raw.replace(/^["']+|[",;']+$/g, "");
+  const cleaned = raw.replace(SHELL_EDGE_QUOTES_RE, "");
   if (!cleaned) return false;
-  if (PARENT_TRAVERSAL_RE.test(cleaned) || cleaned.startsWith("~") || cleaned.startsWith("\\") || /^[A-Za-z]:(?![\\/])/.test(cleaned) || tokenHasSensitiveGlob(cleaned)) return true;
+  if (PARENT_TRAVERSAL_RE.test(cleaned) || cleaned.startsWith("~") || cleaned.startsWith("\\") || WIN_BARE_DRIVE_RE.test(cleaned) || tokenHasSensitiveGlob(cleaned)) return true;
   if (process.platform === "win32" && cleaned.startsWith("/")) return true;
-  const isWinDrive = /^[A-Za-z]:[\\/]/.test(cleaned);
+  const isWinDrive = WIN_DRIVE_PATH_RE.test(cleaned);
   const isPosixAbs = cleaned.startsWith("/");
   if (isWinDrive || isPosixAbs) {
     return !cwd || isOutsideOrSensitiveRoot(path.resolve(cwd), isWinDrive ? path.win32.resolve(cleaned) : path.resolve(cleaned));
   }
   if (isSensitiveResource(cleaned)) return true;
-  if (cleaned.includes("\\") && !/^(?:[\\/~]|[A-Za-z]:[\\/])/.test(cleaned)) {
-    const unescaped = cleaned.replace(/\\(.)/g, "$1");
+  if (cleaned.includes("\\") && !SHELL_PATH_PREFIX_RE.test(cleaned)) {
+    const unescaped = cleaned.replace(BACKSLASH_ESCAPE_RE, "$1");
     if (unescaped !== cleaned && isExternalOrUnsafeShellPathToken(unescaped, cwd)) return true;
   }
   return false;
 }
 
+const isShellExpansionStartCode = (code: number): boolean =>
+  (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) ||
+  code === 40 || code === 123 || code === 95 || code === 64 || code === 42 || code === 35 || code === 33 || code === 63 || code === 36 || code === 45;
+
+const isShellMetacharacterCode = (code: number): boolean => {
+  switch (code) {
+    case 59: case 38: case 124: case 60: case 62: case 40: case 41: case 123: case 125: case 36: case 94:
+      return true;
+    default:
+      return false;
+  }
+};
+
+const isDoubleQuoteEscapeCode = (code: number): boolean => code === 34 || code === 92 || code === 36 || code === 96;
+
 function tokenizeCleanShellCommand(trimmed: string): string[] | undefined {
   const tokens: string[] = [];
   let current = "", inToken = false, quote: '"' | "'" | undefined;
   for (let i = 0; i < trimmed.length; i += 1) {
-    const ch = trimmed[i];
-    if (ch === "`") return undefined;
-    if (quote === "'") { if (ch === "'") quote = undefined; else current += ch; continue; }
+    const code = trimmed.charCodeAt(i);
+    if (code === 96) return undefined;
+    if (quote === "'") { if (code === 39) quote = undefined; else current += trimmed[i]; continue; }
     if (quote === '"') {
-      if (ch === "\\" && i + 1 < trimmed.length && ['"', "\\", "$", "`"].includes(trimmed[i + 1])) { current += trimmed[++i]; continue; }
-      if (ch === "$" && /[({A-Za-z_@*#!?$0-9-]/.test(trimmed[i + 1] ?? "")) return undefined;
-      if (ch === '"') quote = undefined; else current += ch;
+      if (code === 92 && i + 1 < trimmed.length && isDoubleQuoteEscapeCode(trimmed.charCodeAt(i + 1))) { current += trimmed[++i]; continue; }
+      if (code === 36 && isShellExpansionStartCode(trimmed.charCodeAt(i + 1))) return undefined;
+      if (code === 34) quote = undefined; else current += trimmed[i];
       continue;
     }
-    if (/[;&|<>(){}$^]/.test(ch) || (ch === "#" && !inToken)) return undefined;
-    if (ch === '"' || ch === "'") { quote = ch; inToken = true; }
-    else if (ch === " " || ch === "\t") { if (inToken) { tokens.push(current); current = ""; inToken = false; } }
-    else { current += ch; inToken = true; }
+    if (isShellMetacharacterCode(code) || (code === 35 && !inToken)) return undefined;
+    if (code === 34 || code === 39) { quote = code === 34 ? '"' : "'"; inToken = true; }
+    else if (code === 32 || code === 9) { if (inToken) { tokens.push(current); current = ""; inToken = false; } }
+    else { current += trimmed[i]; inToken = true; }
   }
   if (quote !== undefined) return undefined;
   if (inToken) tokens.push(current);
@@ -151,7 +176,7 @@ function searchSavePatternExemptIndices(tokens: readonly string[], cmd0Key: stri
           if (patternOption) { exempt.add(i); explicitPatternOptionSeen = true; }
           else {
             if (isPatternFile(name, lowerName)) explicitPatternOptionSeen = true;
-            if (!isSafePath(value.slice(sep + 1).replace(/^=/, ""))) return undefined;
+            if (!isSafePath(value.slice(sep + 1).replace(LEADING_EQUALS_RE, ""))) return undefined;
           }
           i += 1; continue;
         }
@@ -166,7 +191,7 @@ function searchSavePatternExemptIndices(tokens: readonly string[], cmd0Key: stri
       }
       if (!value.startsWith("--") && value.length > 2) {
         for (let j = 1; j < value.length; j += 1) {
-          const ch = value[j], attached = value.slice(j + 1).replace(/^=/, "");
+          const ch = value[j], attached = value.slice(j + 1).replace(LEADING_EQUALS_RE, "");
           if (ch === "e") {
             explicitPatternOptionSeen = true;
             if (value.slice(j + 1)) { exempt.add(i); i += 1; }
@@ -206,12 +231,12 @@ function isGitGrepOpenPagerShortOption(token: string): boolean {
 /** Derives an OpenCode `save` command-prefix pattern (e.g. `"git status *"`) for a single, clean ACP `shell` command. */
 export function deriveSafeShellSavePattern(command: string, cwd?: string): string | undefined {
   const trimmed = command.trim();
-  if (!trimmed || trimmed.length > 4096 || /[\x00-\x08\x0a-\x1f\x7f]/.test(trimmed) || scrubSecrets(trimmed) !== trimmed || WIN_ENV_EXPANSION_RE.test(trimmed)) return undefined;
+  if (!trimmed || trimmed.length > 4096 || SHELL_CONTROL_CHARS_RE.test(trimmed) || scrubSecrets(trimmed) !== trimmed || WIN_ENV_EXPANSION_RE.test(trimmed)) return undefined;
   const tokens = tokenizeCleanShellCommand(trimmed);
   if (!tokens) return undefined;
   const cmd0 = tokens[0];
   if (!SHELL_COMMAND_NAME_RE.test(cmd0)) return undefined;
-  const cmd0Key = cmd0.toLowerCase().replace(/\.(?:exe|cmd|bat)$/i, "");
+  const cmd0Key = cmd0.toLowerCase().replace(SHELL_EXECUTABLE_SUFFIX_RE, "");
   const exemptPatterns = searchSavePatternExemptIndices(tokens, cmd0Key, cwd);
   if (!exemptPatterns) return undefined;
   const isGitGrep = cmd0Key === "git" && tokens[1]?.toLowerCase() === "grep";
@@ -224,7 +249,7 @@ export function deriveSafeShellSavePattern(command: string, cwd?: string): strin
     const eq = token.indexOf("=");
     if (eq > 0 && eq < token.length - 1 && isExternalOrUnsafeShellPathToken(token.slice(eq + 1), cwd)) return undefined;
   }
-  const cmd0Base = cmd0Key.replace(/\d+(?:\.\d+)*$/, "");
+  const cmd0Base = cmd0Key.replace(SHELL_TRAILING_VERSION_RE, "");
   if (UNSAFE_SHELL_SAVE_COMMANDS.has(cmd0Key) || (cmd0Base && cmd0Base !== cmd0Key && UNSAFE_SHELL_SAVE_COMMANDS.has(cmd0Base))) return undefined;
 
   const lowerTokens = [cmd0Key, ...tokens.slice(1).map((t) => t.toLowerCase())];
@@ -237,7 +262,7 @@ export function deriveSafeShellSavePattern(command: string, cwd?: string): strin
     if (UNSAFE_SHELL_SAVE_SUBCOMMANDS.has(lowerTokens.slice(0, len).join(" "))) return undefined;
   }
   const prefix = tokens.slice(0, arity).join(" ");
-  return !prefix || /[*?[\]]/.test(prefix) ? undefined : `${prefix} *`;
+  return !prefix || SHELL_GLOB_CHARS_RE.test(prefix) ? undefined : `${prefix} *`;
 }
 
 type PermissionRejectionKind = "blocked" | "corrected" | "declined";
@@ -279,7 +304,7 @@ export function classifyPermissionAssertError(error: unknown): ClassifiedPermiss
   const outer = readPermissionErrorText(root?.message);
   const nodes = collectPermissionErrorNodes(error);
   for (const rec of nodes) {
-    const kind = [rec._tag, rec.name].map((r) => { const k = typeof r === "string" ? r.trim().replace(/^.*\./, "") : ""; return k && Object.hasOwn(TAG_KIND_MAP, k) ? TAG_KIND_MAP[k] : undefined; }).find(Boolean);
+    const kind = [rec._tag, rec.name].map((r) => { const k = typeof r === "string" ? r.trim().replace(TAG_SUFFIX_RE, "") : ""; return k && Object.hasOwn(TAG_KIND_MAP, k) ? TAG_KIND_MAP[k] : undefined; }).find(Boolean);
     if (!kind) continue;
     if (kind === "declined") return { kind: "declined" };
     const message = [rec[kind === "blocked" ? "reason" : "feedback"], rec.message, outer].map(readPermissionErrorText).find(Boolean);

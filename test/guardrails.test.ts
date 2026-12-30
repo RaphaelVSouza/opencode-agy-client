@@ -19,7 +19,7 @@ import {
   mapFormAnswerToElicitationContent,
 } from "../src/session-forms.js";
 import { AcpProcess } from "../src/acp-client.js";
-import { canonicalizePluginMcpToolName, isCodeModeToolName, resolveWorktreeToolKind } from "../src/session-permissions.js";
+import { canonicalizePluginMcpToolName, deriveSafeShellSavePattern, isCodeModeToolName, resolveWorktreeToolKind } from "../src/session-permissions.js";
 import {
   deriveToolTitle,
   extractEditPermissionMetadata,
@@ -27,6 +27,7 @@ import {
   extractToolExitCode,
   extractToolResult,
   formatCodeModeToolOutput,
+  formatStepsTitle,
   mapCodeModeInnerToolName,
   normalizeToolDisplayName,
   normalizeToolInput,
@@ -12211,5 +12212,33 @@ describe("session bridge regression fixes (#3 #7 #17 #18 #19)", () => {
       expect(JSON.stringify(req.metadata.rawInput ?? null)).not.toContain(secret);
       expect(JSON.stringify(req.metadata.input ?? null)).not.toContain(secret);
     });
+  });
+
+  test("shell tokenizer parity and formatStepsTitle edge cases", () => {
+    const cwd = process.cwd();
+    expect(deriveSafeShellSavePattern('echo "$HOME"', cwd)).toBeUndefined();
+    expect(deriveSafeShellSavePattern('echo "a$(b)"', cwd)).toBeUndefined();
+    expect(deriveSafeShellSavePattern('echo "a$"', cwd)).toBe("echo *");
+    expect(deriveSafeShellSavePattern('echo "a\\$b"', cwd)).toBe("echo *");
+    expect(deriveSafeShellSavePattern("echo 'a$b'", cwd)).toBe("echo *");
+    expect(deriveSafeShellSavePattern("echo foo#bar", cwd)).toBe("echo *");
+    expect(deriveSafeShellSavePattern("echo #bar", cwd)).toBeUndefined();
+    expect(deriveSafeShellSavePattern("echo foo; bar", cwd)).toBeUndefined();
+    expect(deriveSafeShellSavePattern("echo a^b", cwd)).toBeUndefined();
+    expect(deriveSafeShellSavePattern("echo `pwd`", cwd)).toBeUndefined();
+    expect(deriveSafeShellSavePattern('echo "a`b"', cwd)).toBeUndefined();
+
+    expect(formatStepsTitle([])).toBe("Steps");
+    expect(formatStepsTitle([{ title: "Build", status: "in_progress" }, { title: "Test", status: "pending" }])).toBe("1/2 · Build");
+    expect(formatStepsTitle([{ title: "Plan", status: "in_progress" }, { title: "Build", status: "in_progress" }, { title: "Done", status: "done" }])).toBe("1/3 done · 2 active: Plan, Build");
+    expect(formatStepsTitle([{ title: "Done", status: "done" }, { title: "Broken", status: "failed" }, { title: "Later", status: "pending" }])).toBe("1/3 done · Failed: Broken");
+    expect(formatStepsTitle([{ title: "Done", status: "done" }, { title: "Skipped", status: "skipped" }])).toBe("1/2 done (1 skipped)");
+    expect(formatStepsTitle([{ title: "Done", status: "done" }])).toBe("1/1 · All steps done");
+    expect(formatStepsTitle([{ title: "Done", status: "done" }, { title: "Next", status: "pending" }])).toBe("1/2 done · Next: Next");
+    const secret = `ghp_${"A".repeat(20)}`;
+    const long = formatStepsTitle([{ title: `${secret} ${"x".repeat(200)}`, status: "in_progress" }]);
+    expect(long.length).toBe(120);
+    expect(long).toContain("[REDACTED]");
+    expect(long).not.toContain(secret);
   });
 });

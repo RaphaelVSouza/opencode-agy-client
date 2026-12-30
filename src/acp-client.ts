@@ -210,10 +210,9 @@ function collectMcpEnvSecrets(servers?: readonly AcpMcpServer[]): readonly strin
   return [...values];
 }
 
-const collectProcessSecrets = (opts: Pick<AcpProcessOptions, "mcpServers" | "apiKey" | "authMethod" | "env">) => {
-  const secrets = new Set<string>(collectMcpEnvSecrets(opts.mcpServers));
-  if (typeof opts.apiKey === "string" && opts.apiKey.trim()) secrets.add(opts.apiKey.trim());
-  const spawnEnv = buildAgySpawnEnv(process.env, process.platform, opts.authMethod, opts.apiKey, opts.env);
+const collectProcessEnvSecrets = (apiKey: string | undefined, spawnEnv: NodeJS.ProcessEnv): readonly string[] => {
+  const secrets = new Set<string>();
+  if (typeof apiKey === "string" && apiKey.trim()) secrets.add(apiKey.trim());
   const isWin = process.platform === "win32";
   for (const [key, value] of Object.entries(spawnEnv)) {
     const normalized = isWin ? key.toUpperCase() : key;
@@ -242,6 +241,7 @@ export class AcpProcess {
   private disposeImmediate = false;
   private binary: string;
   private stderrSecrets: readonly string[];
+  private readonly processEnvSecrets: readonly string[];
   private _agentVersion?: string;
   private _agentCapabilities?: Record<string, any>;
   private _protocolVersion?: number;
@@ -251,7 +251,9 @@ export class AcpProcess {
     const envOverrides = options.env;
     const resolveEnv = envOverrides && (envOverrides.AGY_BIN !== undefined || envOverrides.PATH !== undefined || envOverrides.Path !== undefined) ? envOverrides : process.env;
     this.binary = options.command ?? options.binaryPath ?? resolveAgyBinary(resolveEnv);
-    this.stderrSecrets = collectProcessSecrets(options);
+    const spawnEnv = buildAgySpawnEnv(process.env, process.platform, options.authMethod, options.apiKey, envOverrides);
+    this.processEnvSecrets = collectProcessEnvSecrets(options.apiKey, spawnEnv);
+    this.stderrSecrets = [...new Set([...this.processEnvSecrets, ...collectMcpEnvSecrets(options.mcpServers)])];
     this.stdoutParser = createNdjsonLineParser((line) => this.handleLine(line), {
       maxBytes: MAX_STDOUT_BUFFER_BYTES,
       onOverflow: () => {
@@ -263,7 +265,7 @@ export class AcpProcess {
     this.proc = spawn(this.binary, options.args ? [...options.args] : [...DEFAULT_ACP_ARGS], {
       cwd: typeof options.spawnCwd === "string" && options.spawnCwd.trim() ? options.spawnCwd : os.tmpdir(),
       stdio: ["pipe", "pipe", "pipe"],
-      env: buildAgySpawnEnv(process.env, process.platform, options.authMethod, options.apiKey, envOverrides),
+      env: spawnEnv,
       shell: false,
       windowsHide: true,
       detached: process.platform !== "win32",
@@ -332,7 +334,7 @@ export class AcpProcess {
 
   setMcpServers(servers: readonly AcpMcpServer[]): void {
     this.options = { ...this.options, mcpServers: servers };
-    this.stderrSecrets = collectProcessSecrets(this.options);
+    this.stderrSecrets = [...new Set([...this.processEnvSecrets, ...collectMcpEnvSecrets(servers)])];
   }
 
   private sessionCap = (key: "resume" | "fork" | "close") => {
@@ -509,7 +511,8 @@ export class AcpProcess {
   closeSession = (sessionId: string, timeoutMs = 5_000) => this.request("session/close", { sessionId }, timeoutMs).catch(() => false);
 
   async authenticateIfConfigured(authMethod?: string): Promise<boolean> {
-    const methodId = resolveExplicitAcpAuthMethod({ ...process.env, ...this.options.env }, authMethod ?? this.options.authMethod);
+    const env = this.options.env ? { ...process.env, ...this.options.env } : process.env;
+    const methodId = resolveExplicitAcpAuthMethod(env, authMethod ?? this.options.authMethod);
     if (!methodId) return false;
     await this.authenticate(methodId);
     return true;
@@ -524,7 +527,7 @@ export class AcpProcess {
   }
 
   async authenticate(explicitMethodId?: string): Promise<any | undefined> {
-    const env = { ...process.env, ...this.options.env };
+    const env = this.options.env ? { ...process.env, ...this.options.env } : process.env;
     const methodId = explicitMethodId ?? resolveExplicitAcpAuthMethod(env, this.options.authMethod) ?? "oauth-personal";
     if (this._authMethods && this._authMethods.length > 0 && !this._authMethods.some((m) => m.id === methodId)) {
       throw new Error(`ACP auth method "${methodId}" is unavailable (available: ${this._authMethods.map((m) => m.id).join(", ")})`);

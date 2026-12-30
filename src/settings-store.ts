@@ -133,8 +133,18 @@ export const sanitizeStoredOverrides = (raw: unknown): StoredSettingsOverrides =
 
 export const pruneEmptyOverrides = (overrides: StoredSettingsOverrides): StoredSettingsOverrides => copyOverrides(overrides, false) as StoredSettingsOverrides;
 
-export const areStoredOverridesEqual = (a: StoredSettingsOverrides, b: StoredSettingsOverrides): boolean =>
-  JSON.stringify(copyOverrides(a, false)) === JSON.stringify(copyOverrides(b, false));
+export function areStoredOverridesEqual(a: StoredSettingsOverrides, b: StoredSettingsOverrides): boolean {
+  const left = isPlainRecord(a) ? a : {}, right = isPlainRecord(b) ? b : {};
+  for (const spec of SETTING_FIELDS) {
+    const lv = readSpec(left, spec), rv = readSpec(right, spec);
+    if (spec.kind === "stringList") {
+      if (!Array.isArray(lv) || !Array.isArray(rv)) { if (lv !== rv) return false; continue; }
+      if (lv.length !== rv.length) return false;
+      for (let i = 0; i < lv.length; i += 1) if (lv[i] !== rv[i]) return false;
+    } else if (lv !== rv) return false;
+  }
+  return true;
+}
 
 export function toPublicOverrides(overrides: StoredSettingsOverrides): AgySettingsOverrides {
   const out = copyOverrides(overrides, false, true);

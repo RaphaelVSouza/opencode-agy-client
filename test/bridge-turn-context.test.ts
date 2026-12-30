@@ -10390,3 +10390,86 @@ describe("Issue #9 fresh handoff byte budget, revival, compaction checkpoint, an
     });
   });
 });
+
+describe("session bridge performance dedupe regressions", () => {
+  test("concurrent resolveAuth cache-miss calls share one single-flight connection lookup", async () => {
+    await withTempDir("agy-perf-auth-singleflight-", async (directory) => {
+      const gate = makeGate("auth-active");
+      let activeCalls = 0;
+      let resolveCalls = 0;
+      const bridge = minimalTrackedBridge(directory, createStorage(), {}, {
+        integration: {
+          connection: {
+            active: async () => {
+              activeCalls += 1;
+              gate.markEntered();
+              await gate.releasePromise;
+              return { id: "conn_singleflight", label: "Shared" };
+            },
+            resolve: async () => {
+              resolveCalls += 1;
+              return { credential: { type: "external", methodID: "oauth-personal" } };
+            },
+          },
+        },
+      });
+      const first = bridge.resolveAuth();
+      await gate.enteredPromise;
+      const second = bridge.resolveAuth();
+      expect(activeCalls).toBe(1);
+      gate.release();
+      const [a, b] = await Promise.all([first, second]);
+      expect(resolveCalls).toBe(1);
+      expect(a.identity).toBe(b.identity);
+      expect(a.method).toBe("oauth-personal");
+    });
+  });
+
+  test("runDefaultCatalogAndHealthProbe reuses a matching parked warm proc instead of spawning a second process", async () => {
+    await withHarness("agy-perf-probe-warm-reuse-", (directory) => createBridgeHarness(directory), async (_directory, harness) => {
+      // SAFETY: test instruments private proc factory and warm-slot state for probe reuse verification.
+      const anyBridge = harness.bridge as any;
+      const originalCreate = anyBridge.createProcFn.bind(anyBridge);
+      const procs: any[] = [];
+      let initCalls = 0;
+      anyBridge.createProcFn = (opts: any) => {
+        const proc = originalCreate(opts);
+        procs.push(proc);
+        const origInit = proc.initialize.bind(proc);
+        proc.initialize = async (...args: any[]) => { initCalls += 1; return origInit(...args); };
+        return proc;
+      };
+      anyBridge.bridgeOptions = {
+        ...(anyBridge.bridgeOptions ?? {}),
+        resolveBinaryDiagnostic: () => ({ path: "C:\\tools\\agy.exe", error: null }),
+      };
+      anyBridge.cachedBinaryDiagnostic = undefined;
+      anyBridge.binaryDiagnosticPromise = undefined;
+
+      expect(await harness.bridge.probeCatalogAndHealth({ force: true })).toEqual({ status: "ok" });
+      expect(procs).toHaveLength(1);
+      expect(initCalls).toBe(1);
+      expect(anyBridge.warmProc?.proc).toBe(procs[0]);
+
+      expect(await harness.bridge.probeCatalogAndHealth({ force: true })).toEqual({ status: "ok" });
+      expect(procs).toHaveLength(1);
+      expect(initCalls).toBe(1);
+      expect(anyBridge.warmProc?.proc).toBe(procs[0]);
+    });
+  });
+
+  test("claimWarmProc returns undefined without calling fs.promises.realpath when the warm slot is empty", async () => {
+    await withTempDir("agy-perf-claim-empty-warm-", async (directory) => {
+      const bridge = minimalTrackedBridge(directory, createStorage());
+      const realpathSpy = spyOn(fs.promises, "realpath");
+      try {
+        // SAFETY: test invokes private warm-proc claim path to verify the empty-slot fast return.
+        const claimed = await (bridge as any).claimWarmProc({ identity: "opt:test", source: "option" }, directory, "C:\\tools\\agy.exe");
+        expect(claimed).toBeUndefined();
+        expect(realpathSpy).not.toHaveBeenCalled();
+      } finally {
+        realpathSpy.mockRestore();
+      }
+    });
+  });
+});

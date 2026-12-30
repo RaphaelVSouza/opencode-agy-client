@@ -72,19 +72,25 @@ const extractProviderID = (model: unknown): string | undefined => {
 const isLocalCommandReportMessage = (msg: any) => msg?.role === "user" && Boolean(msg?.metadata?.[ACP_PROVIDER_ID]?.localStatus);
 const isNativeCompactedCheckpointMessage = (msg: any): boolean =>
   msg?.role === "user" && msg?.metadata?.[ACP_PROVIDER_ID]?.nativeCompacted === true && !msg?.metadata?.[ACP_PROVIDER_ID]?.compactionSkipped;
-const extractLatestCompactionSummary = (messages: unknown): string | undefined => {
-  if (!Array.isArray(messages)) return undefined;
-  for (let i = messages.length - 1; i >= 0; i--) {
-    if (!isNativeCompactedCheckpointMessage(messages[i])) continue;
-    const summary = extractCompactionCheckpointText(messages[i]);
-    if (summary) return summary;
-  }
-  return undefined;
-};
 const stripLocalReports = (input: any): boolean => {
   if (!Array.isArray(input?.messages) || !input.messages.some(isLocalCommandReportMessage)) return false;
   input.messages = input.messages.filter((m: any) => !isLocalCommandReportMessage(m));
   return true;
+};
+const prepareInboundMessages = (input: any, extractSummary: boolean): string | undefined => {
+  const messages = input?.messages;
+  if (!Array.isArray(messages)) return undefined;
+  let summary: string | undefined, hasLocalReports = false;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const msg = messages[i];
+    if (extractSummary && summary === undefined && isNativeCompactedCheckpointMessage(msg)) {
+      const text = extractCompactionCheckpointText(msg);
+      if (text) summary = text;
+    }
+    if (!hasLocalReports && isLocalCommandReportMessage(msg)) hasLocalReports = true;
+  }
+  if (hasLocalReports) input.messages = messages.filter((m: any) => !isLocalCommandReportMessage(m));
+  return summary;
 };
 const extractCommandArgs = (input: any): string =>
   typeof input?.prompt?.text === "string" ? input.prompt.text : typeof input?.text === "string" ? input.text : typeof input?.arguments === "string" ? input.arguments : "";
@@ -425,8 +431,7 @@ export default Plugin.define({
         ctx.aisdk.hook("sdk", (input) => { input.sdk = { languageModel: (id: string) => bridge.createLanguageModel(id) }; }, { providerID: ACP_PROVIDER_ID }),
         ctx.aisdk.hook("language", (input) => { input.language = bridge.createLanguageModel(String(input.model.modelID ?? input.model.id)); }, { providerID: ACP_PROVIDER_ID }),
         ctx.session.hook("context", async (input) => {
-          const compactionSummary = input.model?.providerID === ACP_PROVIDER_ID ? extractLatestCompactionSummary(input.messages) : undefined;
-          stripLocalReports(input);
+          const compactionSummary = prepareInboundMessages(input, input.model?.providerID === ACP_PROVIDER_ID);
           if (input.model?.providerID !== ACP_PROVIDER_ID) { sanitizeForNonAcpModel(input.messages); return; }
           flagAcpToolErrors(input.messages);
           sanitizeForAcpModel(input.messages);
@@ -459,8 +464,7 @@ export default Plugin.define({
           bridge.handlePromptAdmitted({ sessionID: input.sessionID, messageID: input.messageID, delivery: input.delivery });
         }),
         ctx.session.hook("generate", (input) => {
-          const compactionSummary = input.model?.providerID === ACP_PROVIDER_ID ? extractLatestCompactionSummary(input.messages) : undefined;
-          stripLocalReports(input);
+          const compactionSummary = prepareInboundMessages(input, input.model?.providerID === ACP_PROVIDER_ID);
           if (input.model?.providerID !== ACP_PROVIDER_ID) { sanitizeForNonAcpModel(input.messages); return; }
           flagAcpToolErrors(input.messages);
           sanitizeForNonAcpModel(input.messages);

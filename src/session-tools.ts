@@ -100,15 +100,25 @@ export const toOpenCodeTodos = (steps: readonly NormalizedStep[]): NormalizedTod
   steps.map((s) => ({ content: s.status === "failed" && !s.title.startsWith("[failed] ") ? `[failed] ${s.title}` : s.title, status: TODO_MAP[s.status] }));
 
 export function formatStepsTitle(steps: readonly NormalizedStep[]): string {
-  if (steps.length === 0) return "Steps";
-  const total = steps.length, active = steps.map((step, i) => ({ step, num: i + 1 })).filter((x) => x.step.status === "in_progress");
-  const done = steps.filter((s) => s.status === "done").length, skip = steps.filter((s) => s.status === "skipped").length;
-  const failed = steps.find((s) => s.status === "failed"), pending = steps.find((s) => s.status === "pending");
-  const raw = active.length === 1 ? `${active[0].num}/${total} · ${active[0].step.title}`
-    : active.length > 1 ? `${done}/${total} done · ${active.length} active: ${active.map((x) => x.step.title).join(", ")}`
-      : failed ? `${done}/${total} done · Failed: ${failed.title}`
+  const total = steps.length;
+  if (total === 0) return "Steps";
+  const activeTitles: string[] = [];
+  let activeCount = 0, singleActiveNum = 0, done = 0, skip = 0, failedTitle: string | undefined, pendingTitle: string | undefined;
+  for (let i = 0; i < total; i += 1) {
+    const step = steps[i];
+    switch (step.status) {
+      case "in_progress": activeCount += 1; if (activeCount === 1) singleActiveNum = i + 1; activeTitles.push(step.title); break;
+      case "done": done += 1; break;
+      case "skipped": skip += 1; break;
+      case "failed": failedTitle ??= step.title; break;
+      case "pending": pendingTitle ??= step.title; break;
+    }
+  }
+  const raw = activeCount === 1 ? `${singleActiveNum}/${total} · ${activeTitles[0]}`
+    : activeCount > 1 ? `${done}/${total} done · ${activeCount} active: ${activeTitles.join(", ")}`
+      : failedTitle !== undefined ? `${done}/${total} done · Failed: ${failedTitle}`
         : done + skip === total ? (skip > 0 ? `${done}/${total} done (${skip} skipped)` : `${done}/${total} · All steps done`)
-          : `${done}/${total} done${pending ? ` · Next: ${pending.title}` : ""}`;
+          : `${done}/${total} done${pendingTitle !== undefined ? ` · Next: ${pendingTitle}` : ""}`;
   return scrubSecrets(raw).slice(0, 120);
 }
 
@@ -222,7 +232,7 @@ export function normalizeToolInput(raw: unknown, displayName?: string, codeModeS
 }
 
 const SCRUB_BOUNDARY_MARGIN_CHARS = 32_768;
-const SCRUB_HEAD_TAIL_THRESHOLD = TOOL_OUTPUT_MAX_CHARS + 65_536;
+const SCRUB_HEAD_TAIL_THRESHOLD = TOOL_OUTPUT_MAX_CHARS + 2 * SCRUB_BOUNDARY_MARGIN_CHARS;
 const HALF_OUTPUT_MAX_CHARS = Math.floor(TOOL_OUTPUT_MAX_CHARS / 2);
 
 const isHighSurrogate = (code: number): boolean => code >= 0xd800 && code <= 0xdbff;

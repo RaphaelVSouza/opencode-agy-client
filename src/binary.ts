@@ -301,11 +301,12 @@ export function buildAgySpawnEnv(source: NodeJS.ProcessEnv = process.env, platfo
     if (method !== "agent-platform") doomed.add("GOOGLE_APPLICATION_CREDENTIALS");
   }
   const norm = (k: string) => (isWin ? k.toUpperCase() : k);
-  for (const key of Object.keys(env)) if (doomed.has(norm(key))) delete env[key];
-  if (method === "gemini-api-key" && typeof apiKey === "string" && apiKey.trim()) {
-    for (const key of Object.keys(env)) if (norm(key) === "GEMINI_API_KEY") delete env[key];
-    env.GEMINI_API_KEY = apiKey.trim();
+  const trimmedApiKey = method === "gemini-api-key" && typeof apiKey === "string" ? apiKey.trim() : "";
+  for (const key of Object.keys(env)) {
+    const n = norm(key);
+    if (doomed.has(n) || (trimmedApiKey && n === "GEMINI_API_KEY")) delete env[key];
   }
+  if (trimmedApiKey) env.GEMINI_API_KEY = trimmedApiKey;
   return env;
 }
 
@@ -485,7 +486,7 @@ function collectQuotaSecrets(apiKey: string | undefined, env: Record<string, str
 function runAgyUsage(binary: string, args: readonly string[], cwd: string | undefined, env: Record<string, string | undefined>, timeoutMs: number, secrets?: readonly string[], signal?: AbortSignal): Promise<string> {
   return new Promise<string>((resolve, reject) => {
     if (signal?.aborted) { reject(abortError(signal)); return; }
-    const maxBuffer = 1024 * 1024;
+    const maxBuffer = 1024 * 1024, cmd = args.join(" ");
     const child = spawn(binary, [...args], { cwd: cwd?.trim() ? cwd : os.tmpdir(), env, stdio: ["ignore", "pipe", "pipe"], shell: false, windowsHide: true, detached: process.platform !== "win32" });
     const stdout: Buffer[] = [], stderr: Buffer[] = [];
     let outBytes = 0, errBytes = 0, settled = false, aborting = false;
@@ -497,13 +498,13 @@ function runAgyUsage(binary: string, args: readonly string[], cwd: string | unde
       if (err) reject(err); else resolve(text ?? "");
     };
     const abortWith = (err: Error) => { if (!settled && !aborting) { aborting = true; clearTimeout(timer); void terminateProcessTree(child, 0).finally(() => done(err)); } };
-    const timer = setTimeout(() => { const tail = stderrTail(); abortWith(new Error(`agy ${args.join(" ")} timed out after ${timeoutMs}ms${tail ? `\n${tail}` : ""}`)); }, timeoutMs);
+    const timer = setTimeout(() => { const tail = stderrTail(); abortWith(new Error(`agy ${cmd} timed out after ${timeoutMs}ms${tail ? `\n${tail}` : ""}`)); }, timeoutMs);
     timer.unref?.();
     signal?.addEventListener("abort", onAbort, { once: true });
 
     child.stdout.on("data", (c: Buffer) => {
       if (settled || aborting) return;
-      if ((outBytes += c.length) > maxBuffer) return abortWith(new Error(`agy ${args.join(" ")} stdout exceeded ${maxBuffer} bytes`));
+      if ((outBytes += c.length) > maxBuffer) return abortWith(new Error(`agy ${cmd} stdout exceeded ${maxBuffer} bytes`));
       stdout.push(c);
     });
     child.stderr.on("data", (c: Buffer) => {
@@ -522,7 +523,7 @@ function runAgyUsage(binary: string, args: readonly string[], cwd: string | unde
     child.once("close", (code, signal) => {
       if (aborting) return;
       if (code === 0) return done(undefined, Buffer.concat(stdout).toString("utf8"));
-      const detail = signal ? `agy ${args.join(" ")} terminated by signal ${signal}` : `agy ${args.join(" ")} exited with code ${code ?? "unknown"}`;
+      const detail = signal ? `agy ${cmd} terminated by signal ${signal}` : `agy ${cmd} exited with code ${code ?? "unknown"}`;
       const tail = stderrTail();
       done(new Error(tail ? `${detail}\n${tail}` : detail));
     });
