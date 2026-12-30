@@ -621,8 +621,6 @@ async function readSkillBody(skill: ResolvedOpenCodeSkill): Promise<{ readonly c
   return { content, ...(baseDir ? { baseDir } : {}) };
 }
 
-interface SkillSessionCapability extends McpSessionCapability { cwd: string; }
-
 const SKILL_TOOL_DEFINITIONS = [
   {
     name: SKILL_TOOL_LOAD,
@@ -640,7 +638,7 @@ const SKILL_TOOL_DEFINITIONS = [
     annotations: mcpToolAnnotations({ readOnly: true, idempotent: true }),
   },
 ];
-export class SkillBridgeHost extends LoopbackMcpBridgeHost<SkillSessionCapability> {
+export class SkillBridgeHost extends LoopbackMcpBridgeHost<McpSessionCapability & { cwd: string }> {
   private readonly skillApi?: OpenCodeSkillApi;
   private readonly permission?: OpenCodeSkillPermissionApi;
   private readonly getSessionAgent?: (sessionID: string) => string | undefined;
@@ -662,8 +660,8 @@ export class SkillBridgeHost extends LoopbackMcpBridgeHost<SkillSessionCapabilit
     this.getSessionAgent = options?.getSessionAgent;
   }
 
-  async buildMcpServer(sessionID: string, cwd: string): Promise<AcpHttpMcpServer | undefined> {
-    return this.enabled ? this.issueBridgeServer(sessionID, cwd) : undefined;
+  buildMcpServer(sessionID: string, cwd: string): Promise<AcpHttpMcpServer | undefined> {
+    return this.issueBridgeServer(sessionID, cwd);
   }
 
   invalidateSkillCache(): void {
@@ -699,7 +697,7 @@ export class SkillBridgeHost extends LoopbackMcpBridgeHost<SkillSessionCapabilit
   }
 
   private async resolveExplicitManualSkill(
-    cap: SkillSessionCapability,
+    cap: McpSessionCapability & { cwd: string },
     rawId: string,
   ): Promise<{ readonly skill: ResolvedOpenCodeSkill } | { readonly error: string }> {
     const notAvailable = `OpenCode skill "${scrubSecrets(rawId)}" is not available in this session. Call "${SKILL_TOOL_LIST}" to see available skills.`;
@@ -724,7 +722,7 @@ export class SkillBridgeHost extends LoopbackMcpBridgeHost<SkillSessionCapabilit
     return { skill: candidate };
   }
 
-  private async handleRpc(cap: SkillSessionCapability, message: any, signal: AbortSignal): Promise<unknown> {
+  private async handleRpc(cap: McpSessionCapability & { cwd: string }, message: any, signal: AbortSignal): Promise<unknown> {
     return dispatchMcpRpc({
       serverName: SKILL_MCP_SERVER_NAME,
       message,

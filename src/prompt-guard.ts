@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import type { AcpContentBlock } from "./acp-client.js";
-import { scrubSecrets, trimUtf8, truncateMiddleUtf8, truncateUtf8WithSuffix } from "./security.mjs";
+import { scrubSecrets, trimUtf8, truncateMiddleUtf8 } from "./security.mjs";
 
 export const ACP_PROVIDER_ID = "agy-client";
 export const PLUGIN_ID = "opencode-agy-client";
@@ -487,14 +487,13 @@ const isToolMediaMessage = (msg: any) => {
   for (let i = 1; i < c.length; i++) if (c[i]?.type !== "file") return false; return true;
 };
 
+const CANONICAL_MEMBERS_PREFIX = '{"members":[';
+const canonicalMembersSuffix = (role: HistoryCheckpoint["role"]) => `],"role":${JSON.stringify(role)}}`;
+const framedCanonicalMember = (member: string, separator: boolean) => `${separator ? "," : ""}${member}`;
 const hashSortedCanonicalMembers = (role: HistoryCheckpoint["role"], sortedCanonical: readonly string[]): string => {
-  const hasher = createHash("sha256");
-  hasher.update('{"members":[');
-  for (let i = 0; i < sortedCanonical.length; i++) {
-    if (i > 0) hasher.update(",");
-    hasher.update(sortedCanonical[i]);
-  }
-  return hasher.update(`],"role":${JSON.stringify(role)}}`).digest("hex");
+  const hasher = createHash("sha256").update(CANONICAL_MEMBERS_PREFIX);
+  for (let i = 0; i < sortedCanonical.length; i++) hasher.update(framedCanonicalMember(sortedCanonical[i], i > 0));
+  return hasher.update(canonicalMembersSuffix(role)).digest("hex");
 };
 
 const USER_GROUP_MEMBER_COUNTS = new Map<string, number>();
@@ -517,7 +516,7 @@ const groupHash = (role: HistoryCheckpoint["role"], members: readonly unknown[])
 
 class SortedUserGroupHasher {
   private readonly sorted: string[] = [];
-  private readonly states: ReturnType<typeof createHash>[] = [createHash("sha256").update('{"members":[')];
+  private readonly states: ReturnType<typeof createHash>[] = [createHash("sha256").update(CANONICAL_MEMBERS_PREFIX)];
 
   add(canonical: string): string {
     let lo = 0, hi = this.sorted.length;
@@ -528,16 +527,14 @@ class SortedUserGroupHasher {
     }
     this.sorted.splice(lo, 0, canonical);
     let hasher = this.states[lo].copy();
-    if (lo > 0) hasher.update(",");
-    hasher.update(canonical);
+    hasher.update(framedCanonicalMember(canonical, lo > 0));
     this.states[lo + 1] = hasher;
     for (let i = lo + 1; i < this.sorted.length; i++) {
       hasher = this.states[i].copy();
-      hasher.update(",");
-      hasher.update(this.sorted[i]);
+      hasher.update(framedCanonicalMember(this.sorted[i], true));
       this.states[i + 1] = hasher;
     }
-    return hasher.copy().update('],"role":"user"}').digest("hex");
+    return hasher.copy().update(canonicalMembersSuffix("user")).digest("hex");
   }
 }
 
@@ -827,9 +824,14 @@ export function capHistoryWindowAtToolBoundary(prompt: readonly any[], window: P
 }
 
 const HANDOFF_TRUNC_SUFFIX = "... [truncated]";
-const truncateHandoff = (text: string, maxLen: number) => maxLen <= 0 ? "" : text.length <= maxLen ? text : maxLen <= HANDOFF_TRUNC_SUFFIX.length ? text.slice(0, maxLen) : `${text.slice(0, maxLen - HANDOFF_TRUNC_SUFFIX.length)}${HANDOFF_TRUNC_SUFFIX}`;
-const truncateHandoffUtf8 = (text: string, maxBytes: number): string => truncateUtf8WithSuffix(text, maxBytes, HANDOFF_TRUNC_SUFFIX);
-const truncateWithCount = (raw: string, maxLen: number) => raw.length <= maxLen ? raw : `${raw.slice(0, maxLen)}\n... [truncated ${raw.length - maxLen} chars]`;
+const truncateWithSuffix = (text: string, max: number, suffix: string, measure: (s: string) => number, trim: (s: string, n: number) => string, reserve = true): string =>
+  measure(text) <= max ? text
+    : reserve && max <= 0 ? ""
+      : reserve && max <= measure(suffix) ? trim(text, max)
+        : `${trim(text, reserve ? max - measure(suffix) : max)}${suffix}`;
+const truncateHandoff = (text: string, maxLen: number) => truncateWithSuffix(text, maxLen, HANDOFF_TRUNC_SUFFIX, (s) => s.length, (s, n) => s.slice(0, n));
+const truncateHandoffUtf8 = (text: string, maxBytes: number): string => truncateWithSuffix(text, maxBytes, HANDOFF_TRUNC_SUFFIX, (s) => Buffer.byteLength(s, "utf8"), trimUtf8);
+const truncateWithCount = (raw: string, maxLen: number) => truncateWithSuffix(raw, maxLen, `\n... [truncated ${raw.length - maxLen} chars]`, (s) => s.length, (s, n) => s.slice(0, n), false);
 const stringifyCompact = (v: unknown, maxLen = 2000) => truncateWithCount(typeof v === "string" ? v : JSON.stringify(v) ?? String(v), maxLen);
 function summarizeToolResultValue(result: any, maxLen = 6000): string {
   if (!result || typeof result !== "object") return stringifyCompact(result, maxLen);

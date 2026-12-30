@@ -6376,3 +6376,78 @@ describe("SubagentBroker bridge perf regressions", () => {
     });
   });
 });
+
+describe("SubagentBroker Wave 1 security and reliability regressions", () => {
+  test("evaluatePermission denies when child permission evaluation throws", async () => {
+    await withGatedChildRun({ description: "permission error", prompt: "inspect", agent: "explore" }, async ({ harness, childID }) => {
+      const internal = brokerInternals(harness.broker);
+      const spy = spyOn(internal, "isDeniedAction").mockImplementation(() => {
+        throw new Error("unexpected permission failure");
+      });
+      try {
+        const event: any = { sessionID: childID, action: "read", resources: ["README.md"], effect: undefined };
+        await internal.evaluatePermission(event);
+        expect(event.effect).toBe("deny");
+        expect(event.message).toBe("OpenCode subagent permission could not be verified.");
+      } finally {
+        spy.mockRestore();
+      }
+    });
+  });
+
+  test("restoreInterruptedRuns compares child idle time against per-item savedAt in merged records", async () => {
+    await withHarness(async (harness, ctx) => {
+      const now = Date.now();
+      const storageKey = interruptedKey(harness.broker);
+      const childID = "wave1-item-savedat-child";
+      const syntheticCalls: string[] = [];
+      seedResumeChild(harness, childID, "wave1-item-savedat-run", {
+        state: {
+          messages: [{ type: "assistant", finish: "stop", content: [{ type: "text", text: "done" }] }],
+          outcome: "succeeded",
+          time: { created: now - 300_000, updated: now - 20_000, busy: now - 30_000, idle: now - 20_000 },
+        },
+      });
+      ctx.session.synthetic = async ({ sessionID }: { readonly sessionID: string }) => {
+        syntheticCalls.push(sessionID);
+        harness.sessions.get(sessionID)?.messages.push({ type: "assistant", finish: "stop", content: [{ type: "text", text: "resumed done" }] });
+      };
+      seedInterruptedRuns(harness, harness.broker, [
+        makeSubagentRunRecord({ runID: "wave1-old-run", childSessionID: "wave1-missing-old-child", description: "older merged entry", savedAt: now - 50_000 }),
+        makeSubagentRunRecord({ runID: "wave1-item-savedat-run", childSessionID: childID, description: "fresh merged entry", savedAt: now - 10_000 }),
+      ], { savedAt: now - 50_000, reason: "reload" });
+      const reloaded = new SubagentBroker(ctx, process.cwd());
+      try {
+        await reloaded.restoreInterruptedRuns();
+        expect(syntheticCalls).toEqual([childID]);
+        await waitForCondition(() => !reloaded.hasActiveRuns("p1"));
+      } finally {
+        await reloaded.dispose();
+      }
+    });
+  });
+
+  test("handleEvent drops matching pending reload runs on child delete, model change, and failure", async () => {
+    const cases: ReadonlyArray<readonly [string, Record<string, unknown>]> = [
+      ["session.deleted", {}],
+      ["session.model.selected", { model: { providerID: "openai", id: "gpt-5.4-mini" } }],
+      ["session.failed", {}],
+    ];
+    for (const [type, extra] of cases) {
+      await withHarness(async (harness) => {
+        const internal = brokerInternals(harness.broker);
+        const childID = `wave1-${type.replaceAll(".", "-")}`;
+        const storageKey = interruptedKey(harness.broker);
+        seedInterruptedRuns(harness, harness.broker, [
+          { runID: `${childID}-run`, childSessionID: childID, description: "pending reload task", savedAt: Date.now() },
+        ]);
+        await harness.broker.hydrateReloadCancelledChildren();
+        expect(internal.pendingReloadRuns.has(childID)).toBe(true);
+        await harness.broker.handleEvent({ type, data: { sessionID: childID, ...extra } });
+        expect(internal.pendingReloadRuns.has(childID)).toBe(false);
+        expect(internal.reloadCancelledChildren.has(childID)).toBe(false);
+        expect(harness.store.has(storageKey)).toBe(false);
+      });
+    }
+  });
+});

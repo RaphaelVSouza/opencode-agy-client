@@ -563,6 +563,9 @@ function isSensitiveSearchOptionValue(rawValue: string, isAllowedPath?: (candida
   return Boolean(checked && (isSensitiveResource(checked) || isSensitiveGlobToken(checked)));
 }
 
+const isAllowedKeyValue = (key: string, val: string, isAllowedPath?: (candidate: string) => boolean): boolean =>
+  Boolean(val && isAllowedPath?.(val) && !isSensitiveResource(key) && !isSensitiveGlobToken(key));
+
 function isSensitiveShellToken(token: string, isAllowedPath?: (candidate: string) => boolean, alreadyRedacted = false): boolean {
   const cleaned = token.replace(/^["'`]+|["'`,;]+$/g, "");
   if (!cleaned) return false;
@@ -573,7 +576,7 @@ function isSensitiveShellToken(token: string, isAllowedPath?: (candidate: string
     const eq = cand.indexOf("=");
     if (eq > 0 && eq < cand.length - 1) {
       const key = cand.slice(0, eq), val = cand.slice(eq + 1).replace(/^["'`]+|["'`]+$/g, "");
-      if (val && isAllowedPath?.(val) && !isSensitiveResource(key) && !isSensitiveGlobToken(key)) return false;
+      if (isAllowedKeyValue(key, val, isAllowedPath)) return false;
       const checkedVal = val && isAllowedPath && !alreadyRedacted ? redactAllowedStepOutputPaths(val, isAllowedPath) : val;
       if (checkedVal && (isSensitiveResource(checkedVal) || isSensitiveGlobToken(checkedVal))) return true;
     }
@@ -727,7 +730,7 @@ function scanShellSegments(
         const eq = isAllowedPath ? effectiveValue.indexOf("=") : -1;
         if (eq > 0 && eq < effectiveValue.length - 1) {
           const key = effectiveValue.slice(0, eq), val = effectiveValue.slice(eq + 1).replace(/^["'`]+|["'`]+$/g, "");
-          if (val && isAllowedPath!(val) && !isSensitiveResource(key) && !isSensitiveGlobToken(key)) continue;
+          if (isAllowedKeyValue(key, val, isAllowedPath)) continue;
         }
         for (const fragment of effectiveValue.split(/[\s"'`()[\]{},;]+/)) {
           if (fragment && fragment !== effectiveValue && isSensitiveShellToken(fragment, isAllowedPath, true)) return { kind: "sensitive" };
@@ -886,20 +889,22 @@ function writeResourcePathCache(key: string, value: string | undefined, overwrit
   return value;
 }
 
-export function resolveResourcePath(cwd: string, resource: string, homeDir = os.homedir()): string | undefined {
+const resolveResourcePathCached = (cwd: string, resource: string, homeDir: string, resolve: (candidate: string) => string | Promise<string>, overwrite = true): string | undefined | Promise<string | undefined> => {
   const found = readResourcePathCache(cwd, resource, homeDir);
   if ("value" in found) return found.value;
-  const target = found.target;
-  const value = !target ? undefined : "direct" in target ? target.direct : canonicalizePath(target.candidate);
-  return writeResourcePathCache(found.key, value);
+  const { key, target } = found;
+  const store = (resolved?: string) => writeResourcePathCache(key, !target ? undefined : "direct" in target ? target.direct : resolved, overwrite || !resourcePathCache.has(key));
+  if (!target || "direct" in target) return store();
+  const value = resolve(target.candidate);
+  return typeof value === "string" ? store(value) : value.then(store);
+};
+
+export function resolveResourcePath(cwd: string, resource: string, homeDir = os.homedir()): string | undefined {
+  return resolveResourcePathCached(cwd, resource, homeDir, canonicalizePath) as string | undefined;
 }
 
 export async function resolveResourcePathAsync(cwd: string, resource: string, homeDir = os.homedir()): Promise<string | undefined> {
-  const found = readResourcePathCache(cwd, resource, homeDir);
-  if ("value" in found) return found.value;
-  const target = found.target;
-  const value = !target ? undefined : "direct" in target ? target.direct : await canonicalizePathAsync(target.candidate);
-  return writeResourcePathCache(found.key, value, !resourcePathCache.has(found.key));
+  return (await resolveResourcePathCached(cwd, resource, homeDir, canonicalizePathAsync, false)) as string | undefined;
 }
 
 const MAX_STEP_ROOT_CACHE = 256;
@@ -944,16 +949,17 @@ function isResolvedChildStepOutputPath(resolved: string, acpSessionId: string, h
 const canCheckChildStepOutput = (cwd: string, resource: string, acpSessionId: string | undefined, homeDir: string): acpSessionId is string =>
   Boolean(acpSessionId && ACP_BRAIN_ID_PATTERN.test(acpSessionId) && hasChildStepOutputPattern(cwd, resource, acpSessionId, homeDir));
 
+const isResolvedStepOutput = (resolved: string | undefined, acpSessionId: string, homeDir: string): boolean =>
+  Boolean(resolved && isResolvedChildStepOutputPath(resolved, acpSessionId, homeDir));
+
+const isChildStepOutputCandidate = (candidate: string): boolean => candidate.toLowerCase().includes(".system_generated");
+
 export function isChildStepOutputPath(cwd: string, resource: string, acpSessionId: string | undefined, homeDir = os.homedir()): boolean {
-  if (!canCheckChildStepOutput(cwd, resource, acpSessionId, homeDir)) return false;
-  const resolved = resolveResourcePath(cwd, resource, homeDir);
-  return resolved ? isResolvedChildStepOutputPath(resolved, acpSessionId, homeDir) : false;
+  return canCheckChildStepOutput(cwd, resource, acpSessionId, homeDir) && isResolvedStepOutput(resolveResourcePath(cwd, resource, homeDir), acpSessionId, homeDir);
 }
 
 async function isChildStepOutputPathAsync(cwd: string, resource: string, acpSessionId: string | undefined, homeDir = os.homedir()): Promise<boolean> {
-  if (!canCheckChildStepOutput(cwd, resource, acpSessionId, homeDir)) return false;
-  const resolved = await resolveResourcePathAsync(cwd, resource, homeDir);
-  return resolved ? isResolvedChildStepOutputPath(resolved, acpSessionId, homeDir) : false;
+  return canCheckChildStepOutput(cwd, resource, acpSessionId, homeDir) && isResolvedStepOutput(await resolveResourcePathAsync(cwd, resource, homeDir), acpSessionId, homeDir);
 }
 
 const MAX_PERMISSION_PATTERN_CACHE = 256;
@@ -1049,7 +1055,7 @@ export class SubagentBroker {
   private readonly reloadCancelledChildren = new Map<string, number>();
   private readonly revocationEpochs = new Map<string, number>();
   private readonly interruptedEpochs = new Map<string, number>();
-  private readonly pendingReloadRuns = new Map<string, { readonly parentSessionID: string; readonly sessionID: string; readonly agent: string; readonly description: string; readonly readOnly: boolean; readonly parentCwd: string; readonly providerID: string; readonly savedAt: number; readonly promptHash?: string }>();
+  private readonly pendingReloadRuns = new Map<string, { readonly parentSessionID: string; readonly sessionID: string; readonly agent: string; readonly description: string; readonly readOnly: boolean; readonly parentCwd: string; readonly providerID: string; readonly model?: SubagentModel; readonly savedAt: number; readonly promptHash?: string }>();
   private readonly reconcileInFlight = new Map<string, Promise<{ readonly listed: any[]; readonly listAttempted: boolean }>>();
   private hydrationPromise?: Promise<void>;
   private readonly completedRuns = new Map<string, { readonly parentSessionID: string; readonly status: "completed" | "failed" | "cancelled"; readonly finishedAt: number }>();
@@ -1352,6 +1358,7 @@ export class SubagentBroker {
           if (item.awaitingBackground !== true) this.reloadCancelledChildren.set(childID, now);
           const parentID = nonEmpty(item.parentSessionID), agent = nonEmpty(item.agent);
           if (parentID && agent) {
+            const parsedModel = parseModelObject(item.model);
             this.pendingReloadRuns.set(childID, {
               parentSessionID: parentID,
               sessionID: childID,
@@ -1359,7 +1366,8 @@ export class SubagentBroker {
               description: nonEmpty(item.description) || "Resumed subagent task",
               readOnly: isReadOnlySubagent(item.readOnly, agent),
               parentCwd: nonEmpty(item.parentCwd) || this.workspaceRoot,
-              providerID: parseModelObject(item.model)?.providerID ?? "",
+              providerID: parsedModel?.providerID ?? "",
+              ...(parsedModel ? { model: parsedModel } : {}),
               savedAt: now,
               ...(nonEmpty(item.promptHash) ? { promptHash: nonEmpty(item.promptHash) } : {}),
             });
@@ -1815,6 +1823,23 @@ export class SubagentBroker {
       this.bumpInterruptedEpoch(sessionID);
     }
 
+    const pendingReload = childRun ? undefined : this.pendingReloadRuns.get(sessionID);
+    if (pendingReload) {
+      const selectedModel = type === "session.model.selected" ? parseModelObject(data.model) : undefined;
+      const agentDrift = type === "session.agent.selected" || (typeof data.agent === "string" && data.agent !== "" && data.agent !== pendingReload.agent);
+      const nextAgent = type === "session.agent.selected" ? nonEmpty(data.agent) : agentDrift ? String(data.agent) : pendingReload.agent;
+      const drift = agentDrift
+        ? !nextAgent || nextAgent !== pendingReload.agent
+        : type === "session.model.selected"
+          ? !selectedModel || !isAllowedSubagentModel(selectedModel) || (pendingReload.model ? !isModelSame(pendingReload.model, selectedModel) : selectedModel.providerID !== pendingReload.providerID)
+          : type === "session.failed" || (Boolean(CHILD_CANCEL_EVENTS[type]) && type !== "session.execution.interrupted");
+      if (drift) {
+        await this.dropPersistedInterruptedRuns((item) => nonEmpty(item.childSessionID) === sessionID);
+        if (this.ctx.storage) await this.persistReloadCancelledChildren();
+        return;
+      }
+    }
+
     if (childRun) {
       if (type === "session.agent.selected" || (typeof data.agent === "string" && data.agent && data.agent !== childRun.agent)) {
         const nextAgent = type === "session.agent.selected" ? nonEmpty(data.agent) : String(data.agent);
@@ -2153,7 +2178,7 @@ export class SubagentBroker {
             const priorText = (Array.isArray(lastAssistant?.content) ? lastAssistant.content : []).filter((p: any) => p?.type === "text" && typeof p.text === "string" && p.text).map((p: any) => p.text).join("\n").trim();
             const priorLastText = priorText || "Resumed subagent completed.";
             const childBusy = isChildSessionBusy(latestChild);
-            const childIdledAfterSave = typeof latestChild?.time?.idle === "number" && Number.isFinite(latestChild.time.idle) && latestChild.time.idle > rec.savedAt;
+            const childIdledAfterSave = typeof latestChild?.time?.idle === "number" && Number.isFinite(latestChild.time.idle) && latestChild.time.idle > itemSavedAt;
             if (restoredJobs.length > 0 && !childBusy && !childIdledAfterSave && (savedPriorCount === undefined || priorCount <= savedPriorCount)) {
               for (const [k, entry] of restoredJobs) run.backgroundJobs.set(k, entry);
               run.idleHasBackground = true;
@@ -2168,7 +2193,7 @@ export class SubagentBroker {
             continue;
           }
           if (isChildSessionBusy(latestChild)) { dropItem(item); run.completionPromise = this.completeBackgroundRun(run, childSessionID, 0); continue; }
-          if (typeof latestChild?.time?.idle === "number" && Number.isFinite(latestChild.time.idle) && latestChild.time.idle > rec.savedAt && (latestChild as any)?.outcome === "succeeded") {
+          if (typeof latestChild?.time?.idle === "number" && Number.isFinite(latestChild.time.idle) && latestChild.time.idle > itemSavedAt && latestChild?.outcome === "succeeded") {
             this.finishRun(run); dropItem(item); continue;
           }
           const prevIdleAt = typeof latestChild?.time?.idle === "number" && Number.isFinite(latestChild.time.idle) ? latestChild.time.idle : undefined;
@@ -2732,25 +2757,25 @@ export class SubagentBroker {
 
   private childStepOutputMatcher(run: ChildGuardRun): ((candidate: string) => boolean) | undefined {
     const ids = this.childStepOutputIds(run);
-    if (ids.length === 0) return undefined;
-    return (candidate: string) => candidate.toLowerCase().includes(".system_generated") && ids.some((id) => isChildStepOutputPath(run.parentCwd, candidate, id, this.homeDir));
+    return ids.length === 0 ? undefined
+      : (candidate: string) => isChildStepOutputCandidate(candidate) && ids.some((id) => isChildStepOutputPath(run.parentCwd, candidate, id, this.homeDir));
   }
 
   private async isChildStepOutputPathForRun(run: ChildGuardRun, candidate: string): Promise<boolean> {
-    if (!candidate.toLowerCase().includes(".system_generated")) return false;
+    if (!isChildStepOutputCandidate(candidate)) return false;
     for (const id of this.childStepOutputIds(run)) if (await isChildStepOutputPathAsync(run.parentCwd, candidate, id, this.homeDir)) return true;
     return false;
   }
 
   private async buildShellStepOutputMatcher(run: ChildGuardRun, commands: readonly string[]): Promise<(candidate: string) => boolean> {
-    const sources = commands.filter((c) => c.toLowerCase().includes(".system_generated"));
+    const sources = commands.filter(isChildStepOutputCandidate);
     if (sources.length === 0) return () => false;
     const baseMatcher = this.childStepOutputMatcher(run);
     if (!baseMatcher) return () => false;
     const candidates = new Set<string>();
     const addCandidate = (raw: string) => {
       for (const v of [raw.trim(), raw.replace(/^["'`]+|["'`,;]+$/g, ""), raw.replace(/\\\\/g, "\\"), raw.replace(/\\(.)/g, "$1")]) {
-        if (v && v.length <= 1024 && v.toLowerCase().includes(".system_generated")) candidates.add(v);
+        if (v && v.length <= 1024 && isChildStepOutputCandidate(v)) candidates.add(v);
       }
     };
     for (const src of sources) {
@@ -2829,7 +2854,10 @@ export class SubagentBroker {
         }
         if (inside) event.effect = "allow";
       }
-    } catch {}
+    } catch {
+      event.effect = "deny";
+      event.message = "OpenCode subagent permission could not be verified.";
+    }
   }
 
   private prepareChildContext(event: any): void {

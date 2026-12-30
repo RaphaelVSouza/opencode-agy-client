@@ -57,11 +57,13 @@ export function isValidQuotaBridgePort(value: unknown): value is number {
   return typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 65535;
 }
 
+const isPinnedQuotaBridgePort = (value: unknown): value is number => isValidQuotaBridgePort(value) && value >= 1;
+
 export function parseEnvQuotaBridgePort(raw: string | undefined): number | undefined {
   const text = raw?.trim();
   if (!text) return undefined;
   const parsed = Number(text);
-  return isValidQuotaBridgePort(parsed) && parsed >= 1 ? parsed : undefined;
+  return isPinnedQuotaBridgePort(parsed) ? parsed : undefined;
 }
 
 export function isValidQuotaBridgeToken(value: unknown): value is string {
@@ -121,7 +123,7 @@ function resolveToken(optionsToken: string | undefined): { readonly token: strin
 
 export async function startAgyQuotaBridge(options: AgyQuotaBridgeOptions): Promise<AgyQuotaBridgeHandle> {
   const requestedPort =
-    isValidQuotaBridgePort(options.port) && options.port >= 1
+    isPinnedQuotaBridgePort(options.port)
       ? options.port
       : parseEnvQuotaBridgePort(process.env[QUOTA_BRIDGE_PORT_ENV]) ?? 0;
   const { token, wroteEnvToken, release } = resolveToken(options.token);

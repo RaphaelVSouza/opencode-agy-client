@@ -34,7 +34,7 @@ function buildUsage() {
 
 Options:
   --suite <name>                Scenario suite to run: smoke, no-llm, full, or all (default: smoke)
-  --scenarios <csv>             Comma-separated scenario ids to run (overrides --suite when --suite is not passed)
+  --scenarios <csv>             Comma-separated scenario ids to run (overrides default smoke; unions with explicit --suite)
   --worktree <path>             Worktree path to load as the plugin package (default: repository root)
   --model <id[#variant]>        agy-client model to request, optionally with #variant (default: gemini-helium#low)
   --cross-model <ref[#variant]> Cross-provider model reference, optionally with #variant (default: deepseek/deepseek-flash#low)

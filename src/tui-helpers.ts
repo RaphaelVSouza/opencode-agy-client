@@ -439,8 +439,8 @@ function subscribeHostEvent(data: HostEventSource | undefined, type: string, onE
   return () => { if (!active) return; active = false; if (typeof dispose === "function") dispose(); };
 }
 
-/** Subscribes to plugin inventory changes; returns a no-op cleanup when the host event bus is unavailable. */
 export const subscribeServerReconnect = (data: HostEventSource | undefined, onReconnect: () => void): () => void => subscribeHostEvent(data, "server.connected", () => onReconnect());
+/** Subscribes to plugin inventory changes; returns a no-op cleanup when the host event bus is unavailable. */
 export const subscribePluginUpdated = (data: HostEventSource | undefined, onPluginUpdated: () => void): () => void => subscribeHostEvent(data, "plugin.updated", () => onPluginUpdated(), true);
 
 export function subscribeAgyRpcEvents(
