@@ -292,30 +292,53 @@ const wrapActiveAgentInstructions = (agent: string, customSys: string, includeSu
 const statusUrlForMessage = (msg: string) =>
   /terms of service/i.test(msg) ? ANTIGRAVITY_TERMS_URL : /gemini_api_key|api key/i.test(msg) ? GEMINI_API_KEY_URL : ANTIGRAVITY_DOCS_URL;
 
-function formatQuotaHaltedPrefix(opts: { readonly bucket: QuotaBucket; readonly fromStreamNotice: boolean; readonly classification: QuotaErrorClassification; readonly cooldownSec: number }): string {
-  const { bucket, fromStreamNotice, classification, cooldownSec } = opts, cd = formatCooldownDuration(cooldownSec), verb = fromStreamNotice ? "Antigravity stopped this turn" : "Antigravity stopped";
-  if (classification.kind === "unavailable") return `${verb}: ${bucket} model is unavailable or out of quota (cooldown ${cd}). Switch models or connect an API key with /connect:`;
-  if (classification.kind === "allowance") {
-    if (classification.retrySeconds === undefined) return `${verb}: ${bucket} quota limit reached (cooldown ${cd}). Switch to another model group or wait for the quota window to reset:`;
-    const rst = formatCooldownDuration(classification.retrySeconds);
-    return `${verb}: ${bucket} quota limit reached (${rst === cd ? `resets in ${rst}` : `resets in ${rst}, cooldown ${cd}`}). Switch to another model group or switch accounts with /connect:`;
-  }
-  const retryStr = classification.retrySeconds !== undefined ? formatCooldownDuration(classification.retrySeconds) : undefined;
-  return `${verb}: ${bucket} rate limit reached (${retryStr && retryStr !== cd ? `cooldown ${cd}, retry in ${retryStr}` : `cooldown ${cd}`}):`;
+function formatQuotaBucketLabel(bucket: QuotaBucket): string {
+  if (bucket === "claude-gpt") return "Claude/GPT";
+  if (bucket === "gemini") return "Gemini";
+  return "Antigravity";
 }
 
-const formatTosDisabledMessage = (reason: string): string => `Google disabled Antigravity on this account for a Terms of Service violation (${reason}). Switch accounts or API keys with /connect, or reload after appeal.`;
+function truncateMessage(text: string, maxChars: number): string {
+  const trimmed = text.trim();
+  if (trimmed.length <= maxChars) return trimmed;
+  if (maxChars <= 3) return trimmed.slice(0, Math.max(0, maxChars));
+  const sliceEnd = maxChars - 3;
+  const cut = trimmed.slice(0, sliceEnd);
+  const nextChar = trimmed[sliceEnd];
+  if (nextChar === " " || nextChar === "\n" || nextChar === "\t") return `${cut.trimEnd()}...`;
+  const lastSpace = Math.max(cut.lastIndexOf(" "), cut.lastIndexOf("\n"), cut.lastIndexOf("\t"));
+  const body = lastSpace >= Math.floor(sliceEnd * 0.5) ? cut.slice(0, lastSpace).trimEnd() : cut.trimEnd();
+  return `${body || cut}...`;
+}
+
+function formatQuotaHaltedPrefix(opts: { readonly bucket: QuotaBucket; readonly fromStreamNotice: boolean; readonly classification: QuotaErrorClassification; readonly cooldownSec: number }): string {
+  const { bucket, fromStreamNotice, classification, cooldownSec } = opts, cd = formatCooldownDuration(cooldownSec), verb = fromStreamNotice ? "Antigravity stopped this turn" : "Antigravity stopped";
+  const group = formatQuotaBucketLabel(bucket);
+  if (classification.kind === "unavailable") return `${verb}: ${group} model is unavailable or out of quota. Wait ${cd}, switch models, or connect a Gemini API key with /connect.`;
+  if (classification.kind === "allowance") {
+    if (classification.retrySeconds !== undefined && classification.retrySeconds > cooldownSec) {
+      const rst = formatCooldownDuration(classification.retrySeconds);
+      return `${verb}: ${group} quota limit reached. Wait ${cd} before retrying (quota resets in ${rst}), switch to another model group, or switch accounts with /connect.`;
+    }
+    return `${verb}: ${group} quota limit reached. Wait ${cd}, switch to another model group, or switch accounts with /connect.`;
+  }
+  return `${verb}: ${group} rate limit reached. Wait ${cd} before retrying, or switch models.`;
+}
+
+const formatTosDisabledMessage = (reason: string): string => `Google disabled Antigravity on this account for a Terms of Service violation. Appeal at ${ANTIGRAVITY_TERMS_URL}, or switch accounts or API keys with /connect. After appeal approval, run /agy-refresh or restart OpenCode.${reason.trim() ? `\nDetails: ${reason.trim()}` : ""}`;
 const codeModeRuntimeError = (rt: CodeModeRuntimeDiagnostic): string | undefined => (!rt.path && rt.error ? scrubSecrets(rt.error) : undefined);
 
 function formatCircuitOpenMessage(cd: CooldownEntry & { readonly bucket: CooldownBucket }, nowMs = Date.now()): string {
-  const rem = formatCooldownDuration(Math.max(1, Math.ceil((cd.until - nowMs) / 1000)));
-  if (cd.bucket === "global") return `Antigravity cooldown is active (${rem} left) after an API error (${cd.reason}).`;
-  if (cd.kind === "unavailable") return `Antigravity ${cd.bucket} cooldown is active (${rem} left): model unavailable or out of quota (${cd.reason}). Switch models or connect an API key with /connect.`;
+  const remSec = Math.max(1, Math.ceil((cd.until - nowMs) / 1000)), rem = formatCooldownDuration(remSec);
+  const group = cd.bucket === "claude-gpt" ? "Antigravity Claude/GPT" : cd.bucket === "gemini" ? "Antigravity Gemini" : "Antigravity";
+  const detail = cd.reason ? ` (${cd.reason})` : "";
+  if (cd.bucket === "global") return `Antigravity cooldown is active (${rem} left) after an upstream error${detail}. Wait for the cooldown to end, or check /agy-status.`;
+  if (cd.kind === "unavailable") return `${group} cooldown is active (${rem} left): model is unavailable or out of quota${detail}. Switch models or connect a Gemini API key with /connect.`;
   if (cd.kind === "allowance") {
-    const cap = cd.retrySeconds !== undefined && cd.retrySeconds > COOLDOWN_MAX_MS / 1000 ? `; quota resets in ${formatCooldownDuration(cd.retrySeconds)}` : "";
-    return `Antigravity ${cd.bucket} quota cooldown is active (${rem} left${cap}) after an error (${cd.reason}). Switch to another model group or switch accounts with /connect.`;
+    const resetNote = cd.retrySeconds !== undefined && cd.retrySeconds > remSec ? `; quota resets in ${formatCooldownDuration(cd.retrySeconds)}` : "";
+    return `${group} quota cooldown is active (${rem} left${resetNote})${detail}. Switch to another model group or switch accounts with /connect.`;
   }
-  return `Antigravity ${cd.bucket} cooldown is active (${rem} left) after an API error (${cd.reason}).`;
+  return `${group} rate-limit cooldown is active (${rem} left)${detail}. Wait for the cooldown to end, or switch models.`;
 }
 
 interface WarmProcEntry { proc: AcpProcess; cwd: string; authKey: string; timer?: ReturnType<typeof setTimeout>; }
@@ -1362,13 +1385,16 @@ function formatTaskBullets(
   totalCount = tasks.length,
 ): string {
   const items = tasks.flatMap((task) => {
+    const desc = typeof task.description === "string" ? task.description.replace(/\s+/g, " ").trim() : "";
+    const agent = typeof task.agent === "string" ? task.agent.replace(/\s+/g, " ").trim() : "";
+    const rawTitle = desc && agent ? `${agent}: ${desc}` : desc || agent;
+    if (rawTitle) {
+      const chars = Array.from(rawTitle);
+      const safeTitle = (chars.length > 60 ? `${chars.slice(0, 59).join("")}…` : rawTitle).replace(/([\\`*_[\]<>#~|!$])/g, "\\$1");
+      return [`> - ${safeTitle}`];
+    }
     if (typeof task.sessionID === "string" && OPENCODE_SESSION_ID_RE.test(task.sessionID)) return [`> - \`${task.sessionID}\``];
-    const rawTitle = typeof task.description === "string" && task.description.trim() ? task.description : task.agent;
-    const collapsed = typeof rawTitle === "string" ? rawTitle.replace(/\s+/g, " ").trim() : "";
-    if (!collapsed) return [];
-    const chars = Array.from(collapsed);
-    const safeTitle = (chars.length > 60 ? `${chars.slice(0, 59).join("")}…` : collapsed).replace(/([\\`*_[\]<>#~|!$])/g, "\\$1");
-    return [`> - ${safeTitle}`];
+    return [];
   });
   if (items.length === 0) return header;
   const visible = items.slice(0, 5);
@@ -1636,7 +1662,7 @@ const DUPLICATE_METHOD_LABELS = new Map<string, string>([
 ]);
 const PERMISSION_WT_ACTIONS = new Map<string, string>([["remove", "edit"], ["list", "read"], ["create", "antigravity.opencode_worktree"], ["session_move", "antigravity.opencode_session_move"]]);
 const PERMISSION_KIND_ACTIONS = new Map<string, string>([["read", "read"], ["search", "read"], ["edit", "edit"], ["delete", "edit"], ["move", "edit"], ["execute", "shell"], ["fetch", "webfetch"]]);
-const methodLabel = (id: string) => DUPLICATE_METHOD_LABELS.get(normalizeAcpAuthMethod(id)) ?? id;
+const methodLabel = (id: string) => DUPLICATE_METHOD_LABELS.get(normalizeAcpAuthMethod(id)) ?? "Antigravity";
 
 function raceAbortWithSignal<T>(promise: Promise<T>, signal?: AbortSignal, useSignalReason = false): Promise<T> {
   if (!signal) return promise;
@@ -1679,12 +1705,14 @@ const isSessionNotFoundError = (err: unknown): boolean => {
   const msg = err instanceof Error ? err.message : typeof rec.message === "string" ? rec.message : String(err ?? "");
   return SESSION_NOT_FOUND_RE.test(msg);
 };
-const PLUGIN_RELOADING_NOTICE = "> **Antigravity** · `reloading`\n> Plugin is reloading; this session will resume automatically.";
-const PLUGIN_RELOADED_NOTICE = "> **Antigravity** · `reloaded`\n> Plugin reloaded. Send a new message to continue.";
-const PLUGIN_UNLOADED_NOTICE = "> **Antigravity** · `stopped`\n> Plugin unloaded; this session stopped.";
+const PLUGIN_RELOADING_NOTICE = "> **Antigravity** · `reloading`\n> Plugin is reloading. This session will resume automatically.";
+const PLUGIN_RELOADED_NOTICE = "> **Antigravity** · `reloaded`\n> Plugin reloaded while this turn was waiting. Send a new message to continue.";
+const PLUGIN_UNLOADED_NOTICE = "> **Antigravity** · `stopped`\n> Plugin stopped before this turn finished. Restart OpenCode or send a new message to continue.";
 const RELOAD_NOTICE_TEXTS = new Set([
   PLUGIN_RELOADING_NOTICE,
   PLUGIN_RELOADED_NOTICE,
+  "> **Antigravity** · `reloading`\n> Plugin is reloading; this session will resume automatically.",
+  "> **Antigravity** · `reloaded`\n> Plugin reloaded. Send a new message to continue.",
   "Plugin reloading; Antigravity session will resume automatically.",
   "Antigravity plugin reloaded. Send a new message to continue.",
 ]);
@@ -1709,7 +1737,7 @@ const isPostSaveTurnActivity = (msg: unknown, savedAt: number): boolean => {
     return true;
   }
   if (rec.type === "synthetic") {
-    if (rec.description === "opencode-agy-client reload resume") return true;
+    if (rec.description === "Antigravity reload resume" || rec.description === "opencode-agy-client reload resume") return true;
     if (typeof rec.text === "string" && (rec.text.includes(RESTART_RESUME_NOTICE_PREFIX) || rec.text.includes("[OpenCode plugin reloaded;"))) return true;
   }
   return false;
@@ -2024,7 +2052,7 @@ export class AgySessionBridge {
     if (existingConn) { if (!(await isMigrated())) await persistMigrated(); return { fallbackEnabled: false }; }
     const explicitAuth = resolveAuthMethodDetailed(this.bridgeOptions.authMethod);
     if (explicitAuth.method === "gemini-api-key" && hasEnvGeminiApiKey()) {
-      this.addStartupWarning("auth", 'Using GEMINI_API_KEY with legacy authMethod. Run /connect -> Antigravity Client (ACP) -> Gemini API key to save it in OpenCode.');
+      this.addStartupWarning("auth", 'Using GEMINI_API_KEY from legacy settings. Run /connect -> Antigravity Client (ACP) -> Gemini API key to save it in OpenCode.');
       return { fallbackEnabled: true };
     }
     if (await isMigrated()) {
@@ -2197,7 +2225,7 @@ export class AgySessionBridge {
   async syncConnectionHealth(options?: { readonly activeConnection?: any }): Promise<void> {
     const diag = await this.resolveBinaryDiagnosticAsync();
     if (diag.error) { await this.publishConnectionStatus({ message: diag.error, url: ANTIGRAVITY_DOCS_URL }, undefined, options); return; }
-    if (!diag.path) { await this.publishConnectionStatus({ message: 'Antigravity CLI ("agy") was not found. Install it, sign in with "agy", and add "agy" to PATH, set AGY_BIN, or run "opencode service set env AGY_BIN <path>".', url: ANTIGRAVITY_DOCS_URL }, undefined, options); return; }
+    if (!diag.path) { await this.publishConnectionStatus({ message: 'Antigravity CLI ("agy") was not found. Install "agy" and add it to PATH (or set AGY_BIN, or run "opencode service set env AGY_BIN <path>"), then sign in with "agy".', url: ANTIGRAVITY_DOCS_URL }, undefined, options); return; }
     const auth = await this.resolveAuth(options);
     const statusOptions = { ...options, activeConnection: auth.connection };
     if (auth.method === "gemini-api-key" && !auth.apiKey && !hasEnvGeminiApiKey()) {
@@ -2352,7 +2380,7 @@ export class AgySessionBridge {
     this.cancelStaleCatalogProbeTimer();
     if (this.catalogProbePromise) return this.catalogProbePromise;
     if (!options?.force && this.catalogHydratedFromSource) return Promise.resolve({ status: "skipped", reason: "catalog-hydrated" });
-    const ac = new AbortController(), onDispose = () => ac.abort(new Error("opencode-agy-client plugin was disposed"));
+    const ac = new AbortController(), onDispose = () => ac.abort(new Error("Antigravity plugin was disposed."));
     this.disposeAbort.signal.addEventListener("abort", onDispose, { once: true });
     this.catalogProbeAbort = ac;
     const run = this.executeCatalogAndHealthProbe(options, ac.signal).finally(() => {
@@ -2405,7 +2433,9 @@ export class AgySessionBridge {
       if (stale) { this.scheduleCatalogReprobe(); return { status: "skipped", reason: stale }; }
       const secrets = this.activeAuthSecrets(auth.apiKey), scrubbed = scrubErrorMessage(err, secrets);
       this.applyGlobalFailure(scrubbed, auth.identity);
-      await this.publishConnectionStatus({ message: scrubbed, url: statusUrlForMessage(scrubbed) }, secrets);
+      if (!isQuotaFailureError(scrubbed) || isTosDisabledError(scrubbed)) {
+        await this.publishConnectionStatus({ message: scrubbed, url: statusUrlForMessage(scrubbed) }, secrets);
+      }
       return { status: "error", reason: scrubbed };
     }
   }
@@ -2821,7 +2851,7 @@ export class AgySessionBridge {
   getAgyVersion = () => this.lastKnownAgyVersion;
   setQuotaBridgeInfo = (info: QuotaBridgeStatusInfo) => { this.quotaBridgeInfo = { ...info }; };
   addStartupWarning(category: string, message: string): void {
-    const cleanMsg = scrubSecrets(message ?? "").replace(/\s+/g, " ").trim().slice(0, 200), cleanCat = scrubSecrets(category ?? "").replace(/\s+/g, " ").trim().slice(0, 50) || "startup";
+    const cleanMsg = truncateMessage(scrubSecrets(message ?? "").replace(/\s+/g, " "), 200), cleanCat = scrubSecrets(category ?? "").replace(/\s+/g, " ").trim().slice(0, 50) || "startup";
     if (cleanMsg) this.startupWarnings.push({ category: cleanCat, message: cleanMsg });
   }
   getStartupWarnings = () => this.startupWarnings.map((w) => ({ ...w }));
@@ -2992,13 +3022,13 @@ export class AgySessionBridge {
       try {
         const srv = await build(); setW(undefined);
         return srv ? { srv, attached: true } : { attached: false };
-      } catch (err) { setW(scrubErrorMessage(err)); await host.revokeSession(sessionID).catch(() => {}); return { attached: false }; }
+      } catch (err) { setW(scrubErrorMessage(err, this.activeAuthSecrets())); await host.revokeSession(sessionID).catch(() => {}); return { attached: false }; }
     };
     const [codeRes, skillRes, worktreeRes, subagentRes] = await Promise.all([
       attach(this.codeModeHost, this.codeModeEnabled, () => this.codeModeHost!.buildMcpServer(sessionID, cwd), (w) => { this.codeModeWarning = w; }),
       attach(this.skillBridgeHost, this.skillsEnabled && includeSkills, () => this.skillBridgeHost!.buildMcpServer(sessionID, cwd), (w) => { this.skillBridgeWarning = w; }),
       attach(this.worktreeBridgeHost, this.worktreesEnabled && includeWorktrees, () => this.worktreeBridgeHost!.buildMcpServer(sessionID, cwd), (w) => { this.worktreeBridgeWarning = w; }),
-      attach(this.bridgeOptions.subagentBroker, includeSubagents, () => this.bridgeOptions.subagentBroker!.buildMcpServer(sessionID, cwd, parentAgent, activeModelID), (w) => { subagentWarning = w ?? this.bridgeOptions.subagentWarning; this.subagentWarning = subagentWarning ? scrubSecrets(subagentWarning) : undefined; }),
+      attach(this.bridgeOptions.subagentBroker, includeSubagents, () => this.bridgeOptions.subagentBroker!.buildMcpServer(sessionID, cwd, parentAgent, activeModelID), (w) => { subagentWarning = w ?? this.bridgeOptions.subagentWarning; this.subagentWarning = subagentWarning ? scrubSecrets(subagentWarning, this.activeAuthSecrets()) : undefined; }),
     ]);
     for (const res of [codeRes, skillRes, worktreeRes, subagentRes]) {
       if (res.srv) { servers.push(res.srv); eagerServerNames.push(res.srv.name); hasPluginHostedMcp = true; }
@@ -3020,16 +3050,17 @@ export class AgySessionBridge {
 
   getStatusSnapshot(sessionID?: string): AgyStatusSnapshot {
     const now = Date.now(), diag = this.codeModeEnabled ? this.codeModeHost?.getDiagnostics() : undefined;
+    const authSecrets = this.activeAuthSecrets();
     let codeMode: AgyStatusSnapshot["bridges"]["codeMode"];
     if (!this.codeModeEnabled || !this.codeModeHost) {
       codeMode = { state: "disabled" };
     } else if (this.codeModeWarning) {
-      codeMode = { state: "unavailable", warning: scrubSecrets(this.codeModeWarning) };
+      codeMode = { state: "unavailable", warning: scrubSecrets(this.codeModeWarning, authSecrets) };
     } else {
       const runtimeError = !this.codeModeHost.nodeBinary ? (() => {
         if (this.hasInjectedResolveCodeModeRuntimeDiagnostic) {
           try { return codeModeRuntimeError(this.resolveCodeModeRuntimeFn()); }
-          catch (err) { return scrubErrorMessage(err); }
+          catch (err) { return scrubErrorMessage(err, authSecrets); }
         }
         const cached = this.cachedCodeModeRuntimeDiagnostic;
         if (cached && Date.now() - cached.at < 60_000) return codeModeRuntimeError(cached.diagnostic);
@@ -3042,15 +3073,15 @@ export class AgySessionBridge {
             state: "enabled", openCodeTools: this.codeModeHost.getOpenCodeToolNames(), proxiedMcps: this.codeModeHost.getProxiedMcpNames(),
             connectedMcps: diag?.connectedMcps ?? [], activeExecutions: diag?.activeExecutions ?? 0,
             ...(diag?.activeCalls?.length ? { activeCalls: diag.activeCalls.slice(0, 10).map((call) => ({ tool: call.tool, status: call.status, ...(call.durationMs !== undefined ? { durationMs: call.durationMs } : {}) })) } : {}),
-            ...(diag?.recentExecutions?.length ? { recentExecutions: diag.recentExecutions.slice(-5).map((r) => ({ ok: r.ok, durationMs: r.durationMs, tools: [...new Set(r.toolCalls.map((c) => c.tool))].slice(0, 6), ...(r.error ? { error: r.error.slice(0, 120) } : {}) })) } : {}),
+            ...(diag?.recentExecutions?.length ? { recentExecutions: diag.recentExecutions.slice(-5).map((r) => ({ ok: r.ok, durationMs: r.durationMs, tools: [...new Set(r.toolCalls.map((c) => c.tool))].slice(0, 6), ...(r.error ? { error: truncateMessage(scrubSecrets(r.error, authSecrets), 120) } : {}) })) } : {}),
             ...(this.codeModeHost.nodeBinary ? { workerNode: this.codeModeHost.nodeBinary } : {}), ...(this.codeModeHost.workerPath ? { workerPath: this.codeModeHost.workerPath } : {}),
           };
     }
     const skInfo = this.skillsEnabled ? this.skillBridgeHost?.getStatusInfo() : undefined, wtInfo = this.worktreesEnabled ? this.worktreeBridgeHost?.getStatusInfo() : undefined;
-    const skills: AgyStatusSnapshot["bridges"]["skills"] = !this.skillsEnabled ? { state: "disabled" } : this.skillBridgeWarning ? { state: "unavailable", warning: scrubSecrets(this.skillBridgeWarning) } : skInfo?.enabled ? { state: "enabled", activeSessions: skInfo.activeSessions } : { state: "disabled" };
-    const worktrees: AgyStatusSnapshot["bridges"]["worktrees"] = !this.worktreesEnabled ? { state: "disabled" } : this.worktreeBridgeWarning ? { state: "unavailable", warning: scrubSecrets(this.worktreeBridgeWarning) } : wtInfo?.enabled ? { state: "enabled", tools: wtInfo.tools, activeSessions: wtInfo.activeSessions } : { state: "disabled" };
+    const skills: AgyStatusSnapshot["bridges"]["skills"] = !this.skillsEnabled ? { state: "disabled" } : this.skillBridgeWarning ? { state: "unavailable", warning: scrubSecrets(this.skillBridgeWarning, authSecrets) } : skInfo?.enabled ? { state: "enabled", activeSessions: skInfo.activeSessions } : { state: "disabled" };
+    const worktrees: AgyStatusSnapshot["bridges"]["worktrees"] = !this.worktreesEnabled ? { state: "disabled" } : this.worktreeBridgeWarning ? { state: "unavailable", warning: scrubSecrets(this.worktreeBridgeWarning, authSecrets) } : wtInfo?.enabled ? { state: "enabled", tools: wtInfo.tools, activeSessions: wtInfo.activeSessions } : { state: "disabled" };
     const saInfo = this.bridgeOptions.subagentBroker?.getStatusInfo();
-    const subagents: AgyStatusSnapshot["bridges"]["subagents"] = this.subagentWarning ? { state: "unavailable", warning: scrubSecrets(this.subagentWarning) } : saInfo ? { ...saInfo } : { state: "disabled" };
+    const subagents: AgyStatusSnapshot["bridges"]["subagents"] = this.subagentWarning ? { state: "unavailable", warning: scrubSecrets(this.subagentWarning, authSecrets) } : saInfo ? { ...saInfo } : { state: "disabled" };
     let forwardedMcp: string[];
     if (this.forwardedMcpInitialized) forwardedMcp = [...this.forwardedMcpNames];
     else {
@@ -3061,8 +3092,8 @@ export class AgySessionBridge {
     }
 
     let agyBinaryPath: string | undefined, agyBinaryError: string | undefined;
-    try { const d = this.resolveBinaryDiagnosticSync(); if (d.error) agyBinaryError = scrubSecrets(d.error); else if (d.path) agyBinaryPath = d.path; }
-    catch (err) { agyBinaryError = scrubErrorMessage(err); }
+    try { const d = this.resolveBinaryDiagnosticSync(); if (d.error) agyBinaryError = scrubSecrets(d.error, authSecrets); else if (d.path) agyBinaryPath = d.path; }
+    catch (err) { agyBinaryError = scrubErrorMessage(err, authSecrets); }
 
     let authSummary = this.lastAuthSummary;
     if (!authSummary) {
@@ -3103,13 +3134,13 @@ export class AgySessionBridge {
       pluginVersion: PLUGIN_VERSION, ...(this.lastKnownAgyVersion ? { agyVersion: this.lastKnownAgyVersion } : {}),
       ...(agyBinaryPath ? { agyBinaryPath } : {}), ...(agyBinaryError ? { agyBinaryError } : {}),
       ...(typeof this.lastKnownCommandCount === "number" ? { nativeCommandCount: this.lastKnownCommandCount } : {}),
-      auth: { ...(authSummary.method ? { method: authSummary.method } : {}), source: authSummary.source, ...(authSummary.connectionLabel ? { connectionLabel: authSummary.connectionLabel } : {}), ...(this.lastKnownAccountTier ? { tier: this.lastKnownAccountTier } : {}), ...(authSummary.warning ? { warning: scrubSecrets(authSummary.warning) } : {}), ...(apiKeyMissing ? { apiKeyMissing: true } : {}) },
+      auth: { ...(authSummary.method ? { method: authSummary.method } : {}), source: authSummary.source, ...(authSummary.connectionLabel ? { connectionLabel: authSummary.connectionLabel } : {}), ...(this.lastKnownAccountTier ? { tier: this.lastKnownAccountTier } : {}), ...(authSummary.warning ? { warning: scrubSecrets(authSummary.warning, authSecrets) } : {}), ...(apiKeyMissing ? { apiKeyMissing: true } : {}) },
       sessions: { tracked: this.sessions.size, liveProcesses: this.activeProcs.size, activeTurns },
       catalog: { total: this.catalog.length, deprecated: this.catalog.filter((m) => m.deprecated).length },
       ...(cachedQuota ? { cachedQuota } : {}),
       bridges: { codeMode, skills, worktrees, subagents, forwardedMcp, quotaBridge: { enabled: qInfo.enabled, active: qInfo.active, ...(qInfo.url ? { url: qInfo.url } : {}), fallback: Boolean(qInfo.fallback || (qInfo.requestedPort !== undefined && qInfo.port !== undefined && qInfo.requestedPort !== qInfo.port)) } },
       ...(session ? { session } : {}), ...(tosDisabled ? { tosDisabled: { reason: tosDisabled.reason } } : {}),
-      warnings: [...this.startupWarnings.map((w) => ({ category: w.category, message: scrubSecrets(w.message) })), ...(this.duplicateConnectionWarning ? [{ category: "auth", message: scrubSecrets(this.duplicateConnectionWarning) }] : [])], cooldowns,
+      warnings: [...this.startupWarnings.map((w) => ({ category: w.category, message: scrubSecrets(w.message, authSecrets) })), ...(this.duplicateConnectionWarning ? [{ category: "auth", message: scrubSecrets(this.duplicateConnectionWarning, authSecrets) }] : [])], cooldowns,
     };
   }
 
@@ -3162,7 +3193,7 @@ export class AgySessionBridge {
     const durationMs = Math.min(COOLDOWN_MAX_MS, Math.max(COOLDOWN_MIN_MS, parsedMs)), existing = this.cooldownsByBucket.get(bucket);
     const entry: CooldownEntry = {
       until: existing && existing.until > now ? Math.max(existing.until, now + durationMs) : now + durationMs,
-      reason: scrubSecrets(reason, this.activeAuthSecrets()).trim().slice(0, 180),
+      reason: truncateMessage(scrubSecrets(reason, this.activeAuthSecrets()), 180),
       startedAt: now,
       ...(c ? { kind: c.kind } : {}),
       ...(c?.retrySeconds !== undefined ? { retrySeconds: c.retrySeconds } : {}),
@@ -3173,7 +3204,7 @@ export class AgySessionBridge {
   }
 
   private latchTosDisabled(identity: string | undefined, reason: string): string {
-    const trimmed = scrubSecrets(reason, this.activeAuthSecrets()).trim().slice(0, 180), resolvedId = identity ?? this.lastAuthIdentity ?? "default";
+    const trimmed = truncateMessage(scrubSecrets(reason, this.activeAuthSecrets()), 180), resolvedId = identity ?? this.lastAuthIdentity ?? "default";
     this.tosDisabledState = { identity: resolvedId, reason: trimmed }; void this.disposeWarmProc(); void this.disposeBtwWarmProc(); this.notifyBlockStateChanged({ identity: resolvedId });
     return trimmed;
   }
@@ -3226,7 +3257,7 @@ export class AgySessionBridge {
     return COOLDOWN_BUCKETS.flatMap((bucket) => {
       const c = this.cooldownsByBucket.get(bucket);
       return c && c.until > now
-        ? [{ bucket, remainingSec: Math.max(1, Math.ceil((c.until - now) / 1000)), untilMs: c.until, reason: scrubSecrets(c.reason), ...(c.kind ? { kind: c.kind } : {}) }]
+        ? [{ bucket, remainingSec: Math.max(1, Math.ceil((c.until - now) / 1000)), untilMs: c.until, reason: scrubSecrets(c.reason, this.activeAuthSecrets()), ...(c.kind ? { kind: c.kind } : {}) }]
         : [];
     });
   }
@@ -3409,7 +3440,7 @@ export class AgySessionBridge {
   }> {
     const setupAbort = { signal: options?.signal ? AbortSignal.any([this.disposeAbort.signal, options.signal]) : this.disposeAbort.signal };
     const assertActive = () => {
-      if (this.disposed) throw new Error("opencode-agy-client plugin was disposed");
+      if (this.disposed) throw new Error("Antigravity plugin was disposed.");
       if (options?.signal?.aborted) throw abortError(options.signal);
       if (s.deleted || this.sessions.get(s.sessionID) !== s) throw new Error("Session was deleted");
     };
@@ -3593,7 +3624,7 @@ export class AgySessionBridge {
               authed = await raceAbortWithSignal(warmProc.authenticateIfConfigured(auth.method), setupAbort.signal, true);
             }
           }
-          if (!proc) throw new Error("Failed to establish Antigravity ACP process");
+          if (!proc) throw new Error("Could not start the Antigravity process. Run /agy-status to check your setup.");
           const { storedId, storedKnownIds, storedFullInsHash, storedBaseInsHash, storedBridgeInsHash, storedBaseChunkHashes, prefetchOwnResumeKeys, prefetchedAgent, prefetchedAgentHash, prefetchedDate, prefetchedContextBaseline, ins, activeAgent, baseIns, storedSourceAgent, storedSourceAgentHash, storedSourceSysPromptAgent, storedSourceSysPromptAgentHash, storedSourceSysPromptIns } = prepRes;
           computedInstructions = ins;
           let agentAppendBlock: string | undefined;
@@ -3705,7 +3736,7 @@ export class AgySessionBridge {
             if (sessionState === "fresh") void this.storeDel(`${KEY_PREFIX.systemPromptInstructions}${s.sessionID}`);
           }
           Object.assign(s, { subagentAttached, subagentDesired, subagentAgent: includeSub ? s.agent : undefined, skillBridgeDesired: includeSk, skillBridgeAttached: skillAttached, codeModeDesired: this.codeModeEnabled, worktreeBridgeDesired: this.worktreesEnabled && !s.isChildSession, worktreeBridgeAttached: worktreeAttached, hasPluginHostedMcp: hasPluginMcp, lastMcpSignature: nextMcpSig, eagerMcpServers: [...eagerServerNames], lastActivityAt: Date.now(), lastError: null });
-          if (resumeFailed) s.resumeFallbackWarning = "Could not resume the previous Antigravity session. Started a new session.";
+          if (resumeFailed) s.resumeFallbackWarning = "Could not resume the previous Antigravity session. Started a fresh session with your chat history.";
           s.lastModelId = typeof res?.models?.currentModelId === "string" && res.models.currentModelId.trim() ? res.models.currentModelId.trim() : undefined;
           s.lastAppliedThoughtLevel = undefined;
           void this.storeSet(`${KEY_PREFIX.session}${s.sessionID}`, s.acpSessionId).catch(() => {});
@@ -3716,7 +3747,8 @@ export class AgySessionBridge {
           const acpCode = (err as { acpCode?: unknown } | null)?.acpCode, aborted = Boolean(options?.signal?.aborted) || isAbortError(err);
           if (!aborted && (err instanceof AgyNotFoundError || acpCode === -32000 || isTosDisabledError(msg) || isGlobalBreakerError(msg) || isQuotaFailureError(msg) || /not found|unauthenticated|sign in|log in|login|gemini_api_key|api key|permission_denied|terms of service/i.test(msg))) {
             this.recordUpstreamFailure(msg, { modelID: knownModelId ?? infoModelId ?? s.lastModelId, secrets, identity: auth.identity });
-            if (!this.lastAuthIdentity || this.lastAuthIdentity === auth.identity) void this.publishConnectionStatus({ message: msg, url: statusUrlForMessage(msg) }, secrets);
+            const isAuthOrBinaryError = err instanceof AgyNotFoundError || acpCode === -32000 || isTosDisabledError(msg) || /unauthenticated|sign in|log in|login|gemini_api_key|api key/i.test(msg);
+            if ((!isQuotaFailureError(msg) || isAuthOrBinaryError) && (!this.lastAuthIdentity || this.lastAuthIdentity === auth.identity)) void this.publishConnectionStatus({ message: msg, url: statusUrlForMessage(msg) }, secrets);
           }
           if (!aborted && acpCode === -32000) this.invalidateAuthCache();
           await this.revokeSessionCapabilities(s.sessionID, { preserveSubagentRuns: true });
@@ -3730,7 +3762,7 @@ export class AgySessionBridge {
         continue;
       }
       if (s.authIdentity !== auth.identity) continue;
-      if (!s.proc || !s.acpSessionId) throw new Error("Failed to establish Antigravity ACP session");
+      if (!s.proc || !s.acpSessionId) throw new Error("Could not start the Antigravity session. Run /agy-status to check your setup.");
       const effectiveWantSub = s.isChildSession ? false : wantSub;
       if (effectiveWantSub !== undefined && (subagentDesired !== effectiveWantSub || (effectiveWantSub && s.subagentAgent !== s.agent))) continue;
       if (s.codeModeDesired !== this.codeModeEnabled || s.worktreeBridgeDesired !== (this.worktreesEnabled && !s.isChildSession)) continue;
@@ -3885,7 +3917,7 @@ export class AgySessionBridge {
       };
       this.pendingPermissions.set(token, { sessionID: s.sessionID, acpPermissionId, cancel: () => finish({ outcome: "cancelled" }) });
       timer = setTimeout(() => {
-        void this.rejectPendingPermissions(s.sessionID, "Permission request timed out", [acpPermissionId]);
+        void this.rejectPendingPermissions(s.sessionID, "Permission request timed out. Send your message again to retry.", [acpPermissionId]);
         finish({ outcome: "cancelled" });
       }, REVERSE_REQUEST_TIMEOUT_MS);
       timer.unref?.();
@@ -3935,7 +3967,7 @@ export class AgySessionBridge {
     try { created = await this.ctx.session.form.create({ sessionID: s.sessionID, title, fields: fields as any, metadata: { kind: isQ ? "question" : "mcp-elicitation", source: ACP_PROVIDER_ID, ...(params.toolCallId ? { toolCallId: params.toolCallId } : {}) } as any }, { signal: this.disposeAbort.signal }); } catch { this.maybeTriggerSteerPivotIfIdle(s); return { action: "cancel" }; }
     const formID = String(created?.id ?? "");
     if (!formID) { this.maybeTriggerSteerPivotIfIdle(s); return { action: "cancel" }; }
-    if (this.disposed || s.activeTurn?.cancelled) { await this.ctx.session.form.cancel({ sessionID: s.sessionID, formID, message: this.disposed ? "Session disposed" : "Turn cancelled" }).catch(() => {}); this.maybeTriggerSteerPivotIfIdle(s); return { action: "cancel" }; }
+    if (this.disposed || s.activeTurn?.cancelled) { await this.ctx.session.form.cancel({ sessionID: s.sessionID, formID, message: this.disposed ? "Session ended" : "Turn cancelled" }).catch(() => {}); this.maybeTriggerSteerPivotIfIdle(s); return { action: "cancel" }; }
     return new Promise<AcpElicitationOutcome>((resolve) => {
       let settled = false, pollTimer: ReturnType<typeof setInterval> | undefined, timeoutTimer: ReturnType<typeof setTimeout> | undefined;
       const cleanup = () => { clearInterval(pollTimer); clearTimeout(timeoutTimer); pollTimer = timeoutTimer = undefined; };
@@ -3949,7 +3981,7 @@ export class AgySessionBridge {
       const settleAccept = (raw: Record<string, unknown>) => { if (!settled) { recordQ({ action: "accept", items: extractQuestionAnswersFromForm(fields, raw) }); settle({ action: "accept", content: mapFormAnswerToElicitationContent(raw, foldedOtherKeys) }); } };
       const settleCancel = () => { if (!settled) { recordQ({ action: "cancel", items: [] }); settle({ action: "cancel" }); } };
       this.pendingForms.set(formID, { sessionID: s.sessionID, formID, resolveAccept: settleAccept, resolveCancel: settleCancel });
-      timeoutTimer = setTimeout(() => { settleCancel(); void this.ctx.session.form.cancel({ sessionID: s.sessionID, formID }).catch(() => {}); }, REVERSE_REQUEST_TIMEOUT_MS);
+      timeoutTimer = setTimeout(() => { settleCancel(); void this.ctx.session.form.cancel({ sessionID: s.sessionID, formID, message: "Question timed out" }).catch(() => {}); }, REVERSE_REQUEST_TIMEOUT_MS);
       timeoutTimer.unref?.();
       pollTimer = setInterval(() => {
         void this.ctx.session.form.get({ sessionID: s.sessionID, formID }, { signal: this.disposeAbort.signal }).then((d) => {
@@ -3971,15 +4003,15 @@ export class AgySessionBridge {
   private async cancelPendingForms(sid?: string): Promise<void> {
     const targets = [...this.pendingForms.values()].filter((e) => !sid || e.sessionID === sid);
     for (const e of targets) e.resolveCancel();
-    if (targets.length > 0) await Promise.allSettled(targets.map((e) => this.ctx.session.form.cancel({ sessionID: e.sessionID, formID: e.formID })));
+    if (targets.length > 0) await Promise.allSettled(targets.map((e) => this.ctx.session.form.cancel({ sessionID: e.sessionID, formID: e.formID, message: "Turn cancelled" })));
   }
 
   private handleProcExit(s: BridgeSession, proc: AcpProcess, code: number | null, signal: NodeJS.Signals | null, tail: string, disposedByBridge: boolean): void {
     this.deleteActiveProc(proc);
     if (disposedByBridge || this.disposed || this.intentionallyDisposed.has(proc) || (s.proc && s.proc !== proc)) return;
-    s.lastError = scrubSecrets(`agy acp exited (code=${code}, signal=${signal})${tail ? `: ${tail.split("\n").at(-1)}` : ""}`, this.activeAuthSecrets());
+    s.lastError = scrubSecrets(`Antigravity exited unexpectedly (code ${code ?? "unknown"}${signal ? `, signal ${signal}` : ""}). Send your message again, or run /agy-status for details.${tail ? `\nDetails: ${tail.split("\n").at(-1)}` : ""}`, this.activeAuthSecrets());
     this.resetSessionProcFields(s, proc); void this.revokeSessionCapabilities(s.sessionID, { preserveSubagentRuns: true });
-    void this.cancelSessionPermissionsAndForms(s.sessionID, "Antigravity process exited");
+    void this.cancelSessionPermissionsAndForms(s.sessionID, "Antigravity stopped unexpectedly. Send your message again to continue.");
     if (s.activeTurn) { this.finishControllerWithError(s, s.activeTurn, new Error(s.lastError)); s.activeTurn = undefined; }
     this.retryDrainedBatchFlush(s);
   }
@@ -4228,7 +4260,8 @@ export class AgySessionBridge {
   async compactSession(sessionID: string, options?: { readonly modelID?: string }): Promise<{ compacted: boolean; summary: string; reason?: string; tokens?: ReturnType<typeof buildTokenUsage> }> {
     if (this.disposed || !sessionID) return { compacted: false, summary: "" };
     await this.loadPersistedCooldown();
-    if (this.getGlobalBlockReason()) return { compacted: false, summary: "" };
+    const globalBlock = this.getGlobalBlockReason();
+    if (globalBlock) return { compacted: false, summary: "", reason: globalBlock };
     const existing = this.sessions.get(sessionID);
     if (!existing?.acpSessionId && typeof (await this.storeGet(`${KEY_PREFIX.session}${sessionID}`)) !== "string") return { compacted: false, summary: "" };
     const s = this.getOrCreateSession(sessionID);
@@ -4237,7 +4270,8 @@ export class AgySessionBridge {
     if (s.activeTurn || s.sessionOpLock || s.preparingTurn || s.startLock) return { compacted: false, summary: "" };
     const requestedModelId = typeof options?.modelID === "string" && options.modelID.trim() ? options.modelID.trim() : undefined;
     const prevUsed = s.lastContextUsed, modelId = requestedModelId ?? s.lastModelId;
-    if (modelId && this.cooldownForModel(modelId)) return { compacted: false, summary: "" };
+    const initialCooldown = modelId ? this.cooldownForModel(modelId) : undefined;
+    if (initialCooldown) return { compacted: false, summary: "", reason: formatCircuitOpenMessage(initialCooldown) };
     let failureIdentity = s.authIdentity ?? this.lastAuthIdentity;
     let failureSecrets = this.activeAuthSecrets();
     const releaseSessionOpLock = this.acquireSessionOpLock(s);
@@ -4251,10 +4285,13 @@ export class AgySessionBridge {
       if (sessionState === "fresh") {
         await this.clearSessionProc(s, proc, { closeAcpId: acpSessionId });
         await this.storeDel(`${KEY_PREFIX.session}${sessionID}`);
-        return { compacted: false, summary: "", reason: "Previous Antigravity session could not be resumed for native compaction." };
+        return { compacted: false, summary: "", reason: "Could not resume the previous Antigravity session for compaction. Send a message or run /agy-refresh." };
       }
       const effectiveModelId = s.lastModelId ?? modelId;
-      if (this.getGlobalBlockReason() || (effectiveModelId && this.cooldownForModel(effectiveModelId))) return { compacted: false, summary: "" };
+      const postEnsureGlobalBlock = this.getGlobalBlockReason();
+      if (postEnsureGlobalBlock) return { compacted: false, summary: "", reason: postEnsureGlobalBlock };
+      const postEnsureCooldown = effectiveModelId ? this.cooldownForModel(effectiveModelId) : undefined;
+      if (postEnsureCooldown) return { compacted: false, summary: "", reason: formatCircuitOpenMessage(postEnsureCooldown) };
       if (s.availableCommands && !s.availableCommands.has("compact")) return { compacted: false, summary: "" };
       s.lastContextUsed = undefined;
       const capture: string[] = []; s.compactCapture = capture;
@@ -4268,14 +4305,14 @@ export class AgySessionBridge {
           if (!proc.isClosed) proc.notifyCancel(acpSessionId);
           const settled = await this.waitForPromptSettle(promptPromise);
           if (!settled && s.proc === proc) await this.clearSessionProc(s, proc);
-          return { compacted: false, summary: "", reason: timedOut ? "Antigravity /compact timed out" : "Antigravity /compact aborted" };
+          return { compacted: false, summary: "", reason: timedOut ? "Antigravity compaction timed out. Try again or run /agy-refresh." : "Antigravity compaction was cancelled." };
         }
         if (outcome.status === "rejected") throw outcome.error;
       } finally { if (s.compactCapture === capture) s.compactCapture = undefined; }
       const summary = capture.join("").trim();
       if (summary && ACP_STREAM_API_ERROR_NOTICE_PATTERN.test(summary)) {
         this.recordUpstreamFailure(summary, { modelID: s.lastModelId ?? modelId, secrets: failureSecrets, identity: failureIdentity });
-        return { compacted: false, summary: "" };
+        return { compacted: false, summary: "", reason: truncateMessage(scrubSecrets(summary, this.activeAuthSecrets(failureSecrets)), 200) };
       }
       await this.rollbackPostCompactionState(s);
       s.pendingSilentCompactionInstructionReplay = undefined;
@@ -4283,10 +4320,11 @@ export class AgySessionBridge {
       const tokens = buildTokenUsage(promptResult?.usage);
       this.clearAuthConnectionStatus();
       compacted = true;
-      return { compacted: true, summary: summary || "Antigravity natively compacted the ACP session.", ...(tokens ? { tokens } : {}) };
+      return { compacted: true, summary: summary || "Antigravity compacted this session.", ...(tokens ? { tokens } : {}) };
     } catch (err) {
-      if (!isAbortError(err)) this.recordUpstreamFailure(errorMessage(err), { modelID: s.lastModelId ?? modelId, secrets: failureSecrets, identity: failureIdentity });
-      return { compacted: false, summary: "" };
+      const msg = scrubErrorMessage(err, this.activeAuthSecrets(failureSecrets));
+      if (!isAbortError(err)) this.recordUpstreamFailure(msg, { modelID: s.lastModelId ?? modelId, secrets: failureSecrets, identity: failureIdentity });
+      return { compacted: false, summary: "", reason: isAbortError(err) ? "Antigravity compaction was cancelled." : truncateMessage(msg, 200) || "Antigravity compaction failed." };
     } finally {
       if (!compacted && s.lastContextUsed === undefined) s.lastContextUsed = prevUsed;
       releaseSessionOpLock();
@@ -4916,7 +4954,7 @@ export class AgySessionBridge {
       if (set?.size === 0) activeBridges.delete(this.locationKey);
       this.lateResumeCallback = undefined;
     }
-    this.catalogProbeAbort?.abort(new Error("opencode-agy-client plugin was disposed")); this.disposeAbort.abort();
+    this.catalogProbeAbort?.abort(new Error("Antigravity plugin was disposed.")); this.disposeAbort.abort();
     for (const m of [this.manualOpenCodeSkillsCache, this.pendingForks, this.deletedSessionIds, this.pendingCommandReplies, this.recentAutoTitles, this.recentUserRenames] as const) m.clear();
     const pendingPermissionSessionIds = new Set([...this.pendingPermissions.values()].map((e) => e.sessionID));
     this.cancelPendingPermissions(); clearInterval(this.reaperTimer); this.reaperTimer = undefined;
@@ -4931,7 +4969,7 @@ export class AgySessionBridge {
       await this.persistInterruptedTurns({ reason: isShutdown ? "shutdown" : "reload" });
       const jobs: Promise<void>[] = this.catalogProbePromise ? [this.catalogProbePromise.then(() => undefined, () => undefined)] : [];
       jobs.push(warmDispose, btwWarmDispose);
-      for (const sid of pendingPermissionSessionIds) jobs.push(this.rejectPendingPermissions(sid, "opencode-agy-client plugin was disposed").catch(() => {}));
+      for (const sid of pendingPermissionSessionIds) jobs.push(this.rejectPendingPermissions(sid, "Antigravity plugin was disposed.").catch(() => {}));
       const parked: ParkedProcessEntry[] = [];
       for (const s of this.sessions.values()) {
         jobs.push(this.flushPendingHistorySave(s));
@@ -5054,7 +5092,7 @@ export class AgySessionBridge {
         }
       }
       if (this.disposed || ttlExpired()) return;
-      if (!lookupDone) { dropIds.add(sessionID); this.addStartupWarning("reload resume", `Failed to inspect interrupted session ${sessionID}: ${lastLookupError || "unknown error"}`); return; }
+      if (!lookupDone) { dropIds.add(sessionID); this.addStartupWarning("reload resume", `Could not inspect interrupted session (${lastLookupError || "lookup failed"}). Open the session manually to continue.`); return; }
       const isBrokerChild = this.isBrokerChildSession(sessionID, session?.metadata);
       const live = this.sessions.get(sessionID);
       if (notFound || !session || session.time?.archived || prov !== ACP_PROVIDER_ID || isBrokerChild || live?.activeTurn || (live && live.lastActivityAt > savedAt)) { dropIds.add(sessionID); return; }
@@ -5086,7 +5124,7 @@ export class AgySessionBridge {
         try {
           const payload = reason === "shutdown"
             ? { text: RESTART_RESUME_NOTICE_TEXT, description: "Continuing after restart" }
-            : { text: RELOAD_RESUME_NOTICE_TEXT, description: "opencode-agy-client reload resume" };
+            : { text: RELOAD_RESUME_NOTICE_TEXT, description: "Antigravity reload resume" };
           await this.ctx.session.synthetic({ sessionID, ...payload, delivery: "queue", resume: true }, { signal: this.disposeAbort.signal });
           resumed = true; break;
         } catch (err) {
@@ -5097,7 +5135,7 @@ export class AgySessionBridge {
       if (this.disposed || (ttlExpired() && !resumed)) return;
       remaining.delete(sessionID);
       await persist();
-      if (!resumed) this.addStartupWarning("reload resume", `Failed to resume interrupted session ${sessionID}: ${lastError || "unknown error"}`);
+      if (!resumed) this.addStartupWarning("reload resume", `Could not resume interrupted session automatically (${lastError || "resume failed"}). Open the session and send a message to continue.`);
     }
     await persist();
   }
@@ -5269,7 +5307,7 @@ export class AgySessionBridge {
 
   private emitFinishTurn(s: BridgeSession, t: ActiveTurn, rawFinish: string, unified: UnifiedFinishReason, local: boolean, text?: string): void {
     this.flushContextBaseline(s, t);
-    this.closePendingToolsOnAbort(t, () => t.cancelled ? { status: "cancelled", message: "Tool call cancelled before completion." } : { status: "unknown", message: "ACP did not report a final status for this tool call." });
+    this.closePendingToolsOnAbort(t, () => t.cancelled ? { status: "cancelled", message: "Tool call cancelled before completion." } : { status: "unknown", message: "Antigravity did not report a final status for this tool call." });
     const meta = local ? LOCAL_META : { providerMetadata: ACP_META };
     if (text !== undefined) this.emitTextBlock(t, text, meta);
     const rawUsage = buildUsage(t.promptResult?.usage, t.contextUsed ?? s.lastContextUsed);
@@ -5314,9 +5352,9 @@ export class AgySessionBridge {
       void this.storeDel(`${KEY_PREFIX.session}${s.sessionID}`);
       if (proc && !proc.isClosed && acpSid) proc.notifyCancel(acpSid);
       void this.clearSessionProc(s, proc, { graceMs: 0 }); s.lastModelId = undefined;
-      const prefix = tosDisabled ? 'Google disabled Antigravity on this account for a Terms of Service violation. Appeal to Google, or switch accounts or API keys with /connect:' : "Antigravity stopped after an upstream error:";
+      const prefix = tosDisabled ? `Google disabled Antigravity on this account for a Terms of Service violation. Appeal at ${ANTIGRAVITY_TERMS_URL}, or switch accounts or API keys with /connect. After appeal approval, run /agy-refresh or restart OpenCode.` : "Antigravity stopped after an upstream error. Wait briefly and try again, or run /agy-status for details.";
       const cdSec = entry ? Math.max(1, Math.ceil((entry.until - Date.now()) / 1000)) : undefined;
-      this.finishControllerWithError(s, t, createAcpApiCallError({ message: `${prefix}\n${safeErrorText.trim()}`, statusCode: 403, errorCode: "permission_denied", ...(tosDisabled || cdSec === undefined ? {} : { retryAfterSeconds: cdSec }) }), { rawFinish: "api_error_halted", local: true, contextUsed: s.lastContextUsed });
+      this.finishControllerWithError(s, t, createAcpApiCallError({ message: `${prefix}${safeErrorText.trim() ? `\nDetails: ${safeErrorText.trim()}` : ""}`, statusCode: 403, errorCode: "permission_denied", ...(tosDisabled || cdSec === undefined ? {} : { retryAfterSeconds: cdSec }) }), { rawFinish: "api_error_halted", local: true, contextUsed: s.lastContextUsed });
       this.clearActiveTurn(s, t);
       return;
     }
@@ -5325,7 +5363,7 @@ export class AgySessionBridge {
     if (entry) s.lastError = entry.reason;
     if (proc && !proc.isClosed && acpSid) proc.notifyCancel(acpSid);
     const cdSec = entry ? Math.max(1, Math.ceil((entry.until - Date.now()) / 1000)) : Math.max(1, Math.ceil(COOLDOWN_MIN_MS / 1000));
-    this.finishControllerWithError(s, t, createAcpApiCallError({ message: `${formatQuotaHaltedPrefix({ bucket, fromStreamNotice, classification: cls, cooldownSec: cdSec })}\n${safeErrorText.trim()}`, statusCode: 429, retryAfterSeconds: cdSec, errorCode: cls.kind === "burst" ? "rate_limit_exceeded" : "insufficient_quota" }), { rawFinish: "quota_cooldown", local: true, contextUsed: s.lastContextUsed });
+    this.finishControllerWithError(s, t, createAcpApiCallError({ message: `${formatQuotaHaltedPrefix({ bucket, fromStreamNotice, classification: cls, cooldownSec: cdSec })}${safeErrorText.trim() ? `\nDetails: ${safeErrorText.trim()}` : ""}`, statusCode: 429, retryAfterSeconds: cdSec, errorCode: cls.kind === "burst" ? "rate_limit_exceeded" : "insufficient_quota" }), { rawFinish: "quota_cooldown", local: true, contextUsed: s.lastContextUsed });
     this.clearActiveTurn(s, t);
     const promptPromise = t.promptPromise;
     if (fromStreamNotice && proc && !proc.isClosed && promptPromise) {
@@ -5828,7 +5866,7 @@ export class AgySessionBridge {
       };
       const applyLeg = () => raceAbort(proc.setModel(acpSessionId, target.acpModelId, abortSignal));
       const [pFn, fFn] = s.hasConfigModelOption ? [applyCfg, applyLeg] : [applyLeg, applyCfg];
-      const failMsg = (err: unknown) => { const msg = scrubErrorMessage(err, this.activeAuthSecrets()); s.lastError = msg; return `Failed to select Antigravity model "${target.acpModelId}": ${msg}`; };
+      const failMsg = (err: unknown) => { const msg = scrubErrorMessage(err, this.activeAuthSecrets()); s.lastError = msg; return `Could not select Antigravity model "${target.acpModelId}" (${msg}). Run /agy-refresh or switch models.`; };
       try { await pFn(); s.lastModelId = target.acpModelId; s.lastAppliedThoughtLevel = target.thoughtLevel; return undefined; }
       catch (pErr) {
         if (abortSignal?.aborted) throw new Error("Aborted");
@@ -5880,6 +5918,7 @@ export class AgySessionBridge {
     };
 
     const btwTimeoutMs = this.bridgeOptions.btwTimeoutMs ?? DEFAULT_BTW_TIMEOUT_MS;
+    const btwTimeoutLabel = formatCooldownDuration(Math.max(1, Math.ceil(btwTimeoutMs / 1000)));
     const combinedAbort = new AbortController();
     const stream = new ReadableStream<any>({
       start: (controller) => {
@@ -5905,7 +5944,7 @@ export class AgySessionBridge {
           let timedOut = false;
           let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
           const externalAbort = abortSignal ? AbortSignal.any([this.disposeAbort.signal, abortSignal]) : this.disposeAbort.signal;
-          const onExternalAbort = () => combinedAbort.abort(this.disposeAbort.signal.aborted ? new Error("Plugin disposed") : abortSignal?.reason instanceof Error ? abortSignal.reason : new Error("Aborted"));
+          const onExternalAbort = () => combinedAbort.abort(this.disposeAbort.signal.aborted ? new Error("Antigravity plugin was disposed.") : abortSignal?.reason instanceof Error ? abortSignal.reason : new Error("Aborted"));
           const onCombinedAbort = () => {
             if (proc && acpSessionId && !proc.isClosed) { try { proc.notifyCancel(acpSessionId); } catch {} }
             if (proc) void proc.dispose().catch(() => {});
@@ -5916,11 +5955,11 @@ export class AgySessionBridge {
           try {
             await raceAbort(prev);
             if (Number.isFinite(btwTimeoutMs) && btwTimeoutMs > 0) {
-              timeoutTimer = setTimeout(() => { timedOut = true; combinedAbort.abort(new Error(`Side question timed out after ${btwTimeoutMs}ms`)); }, btwTimeoutMs);
+              timeoutTimer = setTimeout(() => { timedOut = true; combinedAbort.abort(new Error(`Side question timed out after ${btwTimeoutLabel}. Try again or ask a shorter question.`)); }, btwTimeoutMs);
               timeoutTimer.unref?.();
             }
             const queued = await this.admitTurn(sessionID, modelID, combinedAbort.signal);
-            if (queued.status === "disposed") throw new Error("Plugin disposed");
+            if (queued.status === "disposed") throw new Error("Antigravity plugin was disposed.");
             if (queued.status === "aborted") throw new Error("Aborted");
             if (queued.status === "tos_disabled") { isLocalGateRefusal = true; throw new Error(formatTosDisabledMessage(queued.reason)); }
             if (queued.status === "circuit_open") { isLocalGateRefusal = true; throw new Error(formatCircuitOpenMessage(queued.cooldown)); }
@@ -5991,7 +6030,7 @@ export class AgySessionBridge {
             }
             if (!acpSessionId) {
               sessionRes = await raceAbort(proc.withAuthRetry(() => proc.newSession(cwd, undefined, combinedAbort.signal), btwAuthed));
-              if (!sessionRes?.sessionId) throw new Error("Antigravity did not return a session id for the side question.");
+              if (!sessionRes?.sessionId) throw new Error("Antigravity did not start a session for this side question. Try again.");
               acpSessionId = String(sessionRes.sessionId);
             }
 
@@ -6026,7 +6065,7 @@ export class AgySessionBridge {
           } catch (err) {
             const rawMsg = errorMessage(err);
             const catchSecrets = this.activeAuthSecrets(secrets);
-            const safeMessage = scrubSecrets(timedOut ? `Side question timed out after ${btwTimeoutMs}ms` : rawMsg, catchSecrets) || "Antigravity side question failed";
+            const safeMessage = scrubSecrets(timedOut ? `Side question timed out after ${btwTimeoutLabel}. Try again or ask a shorter question.` : rawMsg, catchSecrets) || "Antigravity side question failed. Try again.";
             if (!isLocalGateRefusal && (isQuotaFailureError(safeMessage) || isGlobalBreakerError(safeMessage))) {
               try { this.recordUpstreamFailure(safeMessage, { modelID, secrets: catchSecrets, identity: btwAuthIdentity }); } catch {}
             }
@@ -6091,10 +6130,10 @@ export class AgySessionBridge {
           }
           return { stream: bridge.immediateStream("plugin_disposed", PLUGIN_RELOADED_NOTICE) };
         }
-        if (kind === "generate") return !sessionID ? { stream: bridge.immediateStream("session_required", "Refused request: missing x-opencode-session-id header.") } : bridge.runEphemeralGenerate({ sessionID, modelID, headers: hdrs, prompt: options?.prompt ?? [], abortSignal, compactionSummary: readAcpTurnContext(options?.providerOptions)?.compactionSummary });
-        if (!kind) return { stream: bridge.immediateErrorStream(createAcpApiCallError({ message: "Stateless and unhooked background requests are not supported on agy-client: Antigravity runs interactive OpenCode session messages only.", statusCode: 400, errorCode: "invalid_request_error" }), "auxiliary_refused") };
-        if (kind !== "primary") return { stream: bridge.immediateStream("auxiliary_refused", `Blocked background request (${kind}): Antigravity runs user messages only.`) };
-        if (!sessionID) return { stream: bridge.immediateStream("session_required", "Refused request: missing x-opencode-session-id header.") };
+        if (kind === "generate") return !sessionID ? { stream: bridge.immediateStream("session_required", "Request refused: missing session ID header (x-opencode-session-id).") } : bridge.runEphemeralGenerate({ sessionID, modelID, headers: hdrs, prompt: options?.prompt ?? [], abortSignal, compactionSummary: readAcpTurnContext(options?.providerOptions)?.compactionSummary });
+        if (!kind) return { stream: bridge.immediateErrorStream(createAcpApiCallError({ message: "Antigravity supports interactive OpenCode sessions and side questions only. Stateless background requests are not supported.", statusCode: 400, errorCode: "invalid_request_error" }), "auxiliary_refused") };
+        if (kind !== "primary") return { stream: bridge.immediateStream("auxiliary_refused", `Blocked background request (${kind}): Antigravity supports interactive session messages and side questions only.`) };
+        if (!sessionID) return { stream: bridge.immediateStream("session_required", "Request refused: missing session ID header (x-opencode-session-id).") };
 
         const rawPrompt = options?.prompt ?? [], rawTrailingMessages = extractTrailingUserMessages(rawPrompt), rawTrailingText = msgText(rawTrailingMessages.at(-1));
         const clearRefusedMarkerFlush = (targetSession?: BridgeSession): void => {
@@ -6180,7 +6219,7 @@ export class AgySessionBridge {
         if (turnContext.agent || reqAgent) { s.agent = agentForTurn; s.agentExplicit = true; }
         const target = resolveAcpModelTarget(bridge.catalog, modelID, variant);
         if (agentForTurn === "orchestrator" && (isOrchestratorModel(modelID) || isOrchestratorModel(target.acpModelId))) {
-          return refuseText("orchestrator_model_disallowed", `The "orchestrator" agent cannot use ${modelID} because OpenCode subagents are disabled on Orchestrator models. Switch to gemini-4-neon, gemini-4-carbon, or gemini-4-hydrogen.`, s);
+          return refuseText("orchestrator_model_disallowed", `The "orchestrator" agent cannot use ${modelID} because OpenCode subagents are disabled on Orchestrator models. Switch to gemini-4-neon, gemini-4-carbon, gemini-4-hydrogen, or gemini-helium.`, s);
         }
 
         const priorPrompt = extractPriorPromptMessages(effectivePrompt);
@@ -6346,7 +6385,7 @@ export class AgySessionBridge {
               }
               const finishCancelledTurn = (rawFinish = "cancelled") => {
                 const local = !turn.hasVisibleOutput && !abortSignal?.aborted;
-                bridge.emitFinishTurn(s, turn, rawFinish, "stop", local, local ? "Antigravity stopped before producing a response." : undefined);
+                bridge.emitFinishTurn(s, turn, rawFinish, "stop", local, local ? "Antigravity stopped before producing a response. Send your message again." : undefined);
               };
               const finishInterruptedTurn = () => {
                 if (bridge.shutdownInterruptedIds.has(sessionID)) { bridge.abortTurnController(turn, "Step interrupted"); return; }
@@ -6413,7 +6452,7 @@ export class AgySessionBridge {
                     bridge.emitFinishTurn(s, turn, mapped.raw, mapped.unified, false);
                     void Promise.resolve().then(() => bridge.ctx.session.synthetic({
                       sessionID, text: buildPermissionContinuationPrompt(denial),
-                      description: denial.kind === "corrected" ? "opencode-agy-client permission feedback" : "opencode-agy-client permission policy recovery",
+                      description: denial.kind === "corrected" ? "Antigravity permission feedback" : "Antigravity permission policy recovery",
                       delivery: "queue", resume: true,
                     }, { signal: bridge.disposeAbort.signal })).catch(() => {});
                   } else bridge.emitFinishTurn(s, turn, mapped.raw, mapped.unified, false, buildPermissionStopNotice(denial));

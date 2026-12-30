@@ -99,20 +99,20 @@ export function formatStepsTitle(steps: readonly NormalizedStep[]): string {
   const total = steps.length;
   if (total === 0) return "Steps";
   const activeTitles: string[] = [];
-  let activeCount = 0, singleActiveNum = 0, done = 0, skip = 0, failedTitle: string | undefined, pendingTitle: string | undefined;
+  let activeCount = 0, singleActiveNum = 0, done = 0, skip = 0, failedCount = 0, failedTitle: string | undefined, pendingTitle: string | undefined;
   for (let i = 0; i < total; i += 1) {
     const step = steps[i];
     switch (step.status) {
       case "in_progress": activeCount += 1; if (activeCount === 1) singleActiveNum = i + 1; activeTitles.push(step.title); break;
       case "done": done += 1; break;
       case "skipped": skip += 1; break;
-      case "failed": failedTitle ??= step.title; break;
+      case "failed": failedCount += 1; failedTitle = step.title; break;
       case "pending": pendingTitle ??= step.title; break;
     }
   }
   const raw = activeCount === 1 ? `${singleActiveNum}/${total} · ${activeTitles[0]}`
     : activeCount > 1 ? `${done}/${total} done · ${activeCount} active: ${activeTitles.join(", ")}`
-      : failedTitle !== undefined ? `${done}/${total} done · Failed: ${failedTitle}`
+      : failedTitle !== undefined ? (failedCount > 1 ? `${done}/${total} done · ${failedCount} failed (latest: ${failedTitle})` : `${done}/${total} done · Failed: ${failedTitle}`)
         : done + skip === total ? (skip > 0 ? `${done}/${total} done (${skip} skipped)` : `${done}/${total} · All steps done`)
           : `${done}/${total} done${pendingTitle !== undefined ? ` · Next: ${pendingTitle}` : ""}`;
   return scrubSecrets(raw).slice(0, 120);
@@ -247,7 +247,7 @@ function safeTailStart(text: string, start: number): number {
 }
 
 function formatTruncationMarker(omitted: number): string {
-  return `\n...[truncated ${omitted} chars by agy-client at ${TOOL_OUTPUT_MAX_CHARS} chars]...\n`;
+  return `\n...[truncated ${omitted} chars at ${TOOL_OUTPUT_MAX_CHARS}-char limit]...\n`;
 }
 
 function fitHeadTailWithMarker(head: string, tail: string, extraOmitted: number, singleSource: boolean): string {
@@ -310,7 +310,8 @@ export function buildCodeModeInstructionBlock(proxiedNames: readonly string[], o
 function mapStrings(value: unknown, fn: (s: string) => string, depth = 0, seen = new WeakSet<object>()): unknown {
   if (typeof value === "string") return fn(value);
   if (!value || typeof value !== "object") return value;
-  if (depth >= 32 || seen.has(value)) return "[truncated]";
+  if (seen.has(value)) return "[circular]";
+  if (depth >= 32) return "[max depth]";
   seen.add(value);
   try {
     if (Array.isArray(value)) {
@@ -425,22 +426,25 @@ export function formatCodeModeToolOutput(raw: unknown, isError = false): string 
       let text = `${typeof obj.kind === "string" && obj.kind ? `[${obj.kind}] ` : ""}${error}${formatLocationSuffix(obj.location)}`;
       const suggestions = collectSuggestions(obj.suggestions);
       if (suggestions.length > 0) text += `\nSuggestions: ${capTextBudget(scrubSecrets(suggestions.join(", ")), 4_096)}`;
-      const callLines: string[] = [], abortedLines: string[] = [];
+      const callLines: string[] = [], abortedLines: string[] = [], runningLines: string[] = [];
       if (Array.isArray(obj.completedCalls)) {
         for (const entry of obj.completedCalls) {
           const call = parseJsonRecord(entry);
           if (!call) continue;
           const tool = truthyString(call.tool) ?? "tool", status = truthyString(call.status) ?? "completed";
           const duration = typeof call.durationMs === "number" && Number.isFinite(call.durationMs) ? call.durationMs : undefined;
-          const callError = truthyString(call.error), aborted = status === "aborted" || status === "running";
-          (aborted ? abortedLines : callLines).push(formatCallLine(tool, aborted ? "aborted" : status, duration, callError));
+          const callError = truthyString(call.error);
+          const target = status === "aborted" ? abortedLines : status === "running" ? runningLines : callLines;
+          target.push(formatCallLine(tool, status, duration, callError));
         }
       }
       const failedCall = parseJsonRecord(obj.failedCall), failedError = truthyString(failedCall?.error);
       const failedInput = failedCall ? scrubSecrets(JSON.stringify(failedCall.input ?? {}) ?? "{}") : "";
-      const failedLine = failedCall ? scrubSecrets(`Failed call: ${truthyString(failedCall.tool) ?? "tool"}(${failedInput.slice(0, 200)})${failedError ? ` -> ${failedError}` : ""}`).slice(0, 360) : "";
+      const failedErrorText = failedError ? scrubSecrets(failedError).slice(0, 240) : "";
+      const failedLine = failedCall ? scrubSecrets(`Failed call: ${truthyString(failedCall.tool) ?? "tool"}(${failedInput.slice(0, 180)})${failedErrorText ? ` -> ${failedErrorText}` : ""}`) : "";
       if (failedLine) text += `\n\n${failedLine}`;
       if (callLines.length > 0) text += `\n\nCompleted calls:\n${callLines.join("\n")}`;
+      if (runningLines.length > 0) text += `\n\nRunning calls:\n${runningLines.join("\n")}`;
       if (abortedLines.length > 0) text += `\n\nAborted calls:\n${abortedLines.join("\n")}`;
       for (const section of [formatCodeModeWarnings(obj.warnings), formatCodeModeLogs(obj.logs, obj.logsTruncated === true)]) {
         if (section) text += `\n\n${section}`;

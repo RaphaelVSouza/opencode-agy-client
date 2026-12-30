@@ -158,17 +158,17 @@ export async function startAgyQuotaBridge(options: AgyQuotaBridgeOptions): Promi
       if (typeof options.getQuotaPauseReason === "function") {
         let pauseReason: string | undefined;
         try { pauseReason = await options.getQuotaPauseReason(authIdentity); }
-        catch { return fail(503, "Quota bridge paused: could not verify whether a quota cooldown or account block is active."); }
+        catch { return fail(503, "Quota bridge paused: could not verify whether a cooldown or account block is active. Try again shortly."); }
         if (typeof pauseReason === "string" && pauseReason.trim()) return fail(503, scrub(pauseReason.trim()));
       }
-      if (closed) return fail(503, "Quota bridge is closing.");
+      if (closed) return fail(503, "Quota bridge is shutting down. Try again after reload.");
       try {
         const cacheTtlMs = options.cacheTtlMs ?? 60_000;
         const snapshot = await fetchAgyQuotaStructured({
           authMethod, apiKey, cwd: options.cwd, agyVersion: options.getAgyVersion(), timeoutMs: options.timeoutMs ?? 10_000,
           cacheTtlMs, staleWhileRevalidateMs: cacheTtlMs > 0 ? 120_000 : 0, canBackgroundRefresh: () => !closed,
         });
-        if (snapshot.buckets.length === 0) return fail(503, "No quota buckets returned by agy usage");
+        if (snapshot.buckets.length === 0) return fail(503, "No Antigravity quota data available. Run /agy-status to verify your sign-in.");
         const payload = snapshot === lastEmittedSnapshot && lastEmittedPayload ? lastEmittedPayload : toQuotaV1Payload(snapshot.buckets);
         if (snapshot !== lastEmittedSnapshot) {
           lastEmittedSnapshot = snapshot;

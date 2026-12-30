@@ -122,10 +122,10 @@ export default Plugin.define({
       const merged = mergeImportedOverrides(storedOverrides, imported);
       if (Object.keys(merged).length > 0) { storedOverrides = merged; await ctx.storage.set(SETTINGS_STORAGE_KEY, merged as any); }
       await ctx.storage.set(SETTINGS_MIGRATED_STORAGE_KEY, { migratedAt: Date.now(), version: 1 } as any);
-      legacyOptionsNotice = "Options from opencode.json(c) were imported into Antigravity Settings. You can remove that options block.";
+      legacyOptionsNotice = "Options from opencode.json(c) were imported into Antigravity Settings. Open Antigravity Settings (Command Palette -> Antigravity: Settings) to manage them, and remove that options block from opencode.json(c).";
       legacyWarnings.push(...warnings);
     } else if (legacyPresent) {
-      legacyOptionsNotice = "OpenCode no longer reads Antigravity options from opencode.json(c). Use Antigravity Settings and remove that block.";
+      legacyOptionsNotice = "Antigravity no longer reads options from opencode.json(c). Manage them in Antigravity Settings (Command Palette -> Antigravity: Settings) and remove that options block.";
     }
     let effectiveSettings = mergeEffectiveSettings(storedOverrides, envQuotaPort()), settingsUpdatedAt = Date.now();
     const binaryDiagnosticPromise = resolveAgyBinaryDiagnosticAsync().catch(() => undefined);
@@ -150,7 +150,7 @@ export default Plugin.define({
         resolveSessionProviderID, checkAgyModelBlocked: (modelID) => bridgeRef?.getModelBlockReason(modelID),
         getChildAcpSessionID: (sessionID) => bridgeRef?.getAcpSessionId(sessionID), getChildAcpSessionIDs: (sessionID) => bridgeRef?.getAcpSessionIds(sessionID),
       });
-    } catch (err) { subagentWarning = err instanceof Error ? err.message : String(err); }
+    } catch (err) { subagentWarning = scrubSecrets(err instanceof Error ? err.message : String(err)); }
 
     let rpcRegistration: RpcRegistration<typeof AgyRpc> | undefined;
     const quotaEntry = (e: { readonly name: string; readonly percentRemaining: number; readonly label: string; readonly resetTimeIso?: string }) => ({ name: e.name, percentRemaining: e.percentRemaining, label: e.label, ...(e.resetTimeIso !== undefined ? { resetTimeIso: e.resetTimeIso } : {}) });
@@ -283,7 +283,7 @@ export default Plugin.define({
       const auth = await bridge.resolveAuth().catch(() => undefined);
       const block = await bridge.checkGlobalBlockState(auth?.identity).catch(() => ({ kind: "none" as const }));
       if (options?.signal?.aborted) throw abortError(options.signal);
-      if (block.kind !== "none") return { ok: false as const, blocked: true as const, block, message: block.message ?? "Antigravity quota check is paused." };
+      if (block.kind !== "none") return { ok: false as const, blocked: true as const, block, message: block.message ?? "Antigravity quota checks are paused during cooldown. Wait for the cooldown to end, or run /agy-status." };
       const authMethod = auth?.method ?? (effectiveSettings.authMethod || undefined);
       const force = options?.force === true;
       const lastSeen = await getLastSeenAgyQuotaAsync({ authMethod, apiKey: auth?.apiKey });
@@ -329,7 +329,7 @@ export default Plugin.define({
 
     type SettingsMutationRpcContext = RpcCallContext<typeof AgyRpc["methods"]["updateSettings" | "resetSettings"]>;
     const settingsError = (rpcCtx: SettingsMutationRpcContext, message: string, code: AgySettingsErrorCode) => rpcCtx.error("settings_error", message, { message, code });
-    const settingsDisposingError = (rpcCtx: SettingsMutationRpcContext) => settingsError(rpcCtx, "Plugin is disposing.", "storage_failed");
+    const settingsDisposingError = (rpcCtx: SettingsMutationRpcContext) => settingsError(rpcCtx, "Antigravity plugin is shutting down. Try again after reload.", "storage_failed");
     const runSettingsMutation = async (rpcCtx: SettingsMutationRpcContext, computeNext: (cur: StoredSettingsOverrides) => OverridesMutationResult) => {
       if (rpcCtx?.signal?.aborted) throw abortError(rpcCtx.signal);
       if (stopped) {
@@ -510,10 +510,17 @@ export default Plugin.define({
           });
           const second = await ctx.session.hook("compaction", async (input) => {
             if (input.result) return;
-            const res = await bridge.compactSession(input.sessionID, { modelID: input.model?.id }).catch(() => ({ compacted: false, summary: "", tokens: undefined }));
+            const res = await bridge.compactSession(input.sessionID, { modelID: input.model?.id }).catch((err) => ({
+              compacted: false,
+              summary: "",
+              tokens: undefined,
+              reason: `Compaction failed (${scrubSecrets(err instanceof Error ? err.message : String(err))}). Try again or run /agy-refresh.`,
+            }));
             input.result = res.compacted
               ? { summary: res.summary, metadata: { [ACP_PROVIDER_ID]: { localStatus: true, nativeCompacted: true } }, ...(res.tokens ? { tokens: res.tokens } : {}) }
-              : { summary: "Antigravity manages conversation context directly. Local compaction was skipped.", metadata: { [ACP_PROVIDER_ID]: { localStatus: true, compactionSkipped: true } } };
+              : res.reason
+                ? { summary: `Antigravity could not compact this session: ${res.reason}`, metadata: { [ACP_PROVIDER_ID]: { localStatus: true, compactionSkipped: true } } }
+                : { summary: "Antigravity manages conversation context directly. Local compaction was skipped.", metadata: { [ACP_PROVIDER_ID]: { localStatus: true, compactionSkipped: true } } };
           }, { providerID: ACP_PROVIDER_ID });
           return [first, second];
         })(),
@@ -552,7 +559,7 @@ export default Plugin.define({
         });
         addCmd("agy-quota", "Show remaining Antigravity model quota.", async (input) => {
           const r = await fetchAndBroadcastQuota({ timeoutMs: 10_000 });
-          await emitCommandOutput(input?.sessionID, "agy-quota", r.ok ? r.text : r.blocked ? r.message : `Failed to fetch Antigravity quota: ${r.message}`);
+          await emitCommandOutput(input?.sessionID, "agy-quota", r.ok ? r.text : r.blocked ? r.message : `Could not fetch Antigravity quota: ${r.message.replace(/\.+$/, "")}. Check /agy-status or try again.`);
         });
         addCmd("agy-refresh", "Restart the Antigravity session and keep your chat history.", async (input) => {
           bridge.invalidateAuthCache();
@@ -732,7 +739,8 @@ export default Plugin.define({
                     if (interruptReason === "shutdown") {
                       await bridge.handleShutdownInterrupt(sid).catch(() => {});
                     } else {
-                      if (bridge.hasSession(sid)) await bridge.handleInterrupt(sid, "Interrupted by user");
+                      const interruptMessage = interruptReason === "user" || !interruptReason ? "Interrupted by user" : `Interrupted (${interruptReason})`;
+                      if (bridge.hasSession(sid)) await bridge.handleInterrupt(sid, interruptMessage);
                       else await bridge.clearPersistedInterruptedTurn(sid).catch(() => {});
                     }
                   } else {

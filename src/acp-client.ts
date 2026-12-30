@@ -261,7 +261,7 @@ export class AcpProcess {
     this.stdoutParser = createNdjsonLineParser((line) => this.handleLine(line), {
       maxBytes: MAX_STDOUT_BUFFER_BYTES,
       onOverflow: () => {
-        this.failAllPending(new Error(`Antigravity ACP output buffer exceeded ${MAX_STDOUT_BUFFER_BYTES} bytes; stopping agy process`));
+        this.failAllPending(new Error(`Antigravity output exceeded the ${MAX_STDOUT_BUFFER_BYTES}-byte buffer limit; stopping process.`));
         void this.dispose(0);
       },
     });
@@ -499,7 +499,7 @@ export class AcpProcess {
     const ver = typeof res?.agentInfo?.version === "string" ? res.agentInfo.version.trim() : undefined;
     if (ver) {
       this._agentVersion = ver;
-      if (parseSemver(ver) && !isVersionAtLeast(ver, MIN_AGY_ACP_VERSION)) throw new Error(`Antigravity CLI version ${ver} is unsupported (requires >= ${MIN_AGY_ACP_VERSION.join(".")}). Update "agy" to continue.`);
+      if (parseSemver(ver) && !isVersionAtLeast(ver, MIN_AGY_ACP_VERSION)) throw new Error(`Antigravity CLI v${ver} is unsupported (requires >= ${MIN_AGY_ACP_VERSION.join(".")}). Update "agy" and run /agy-refresh.`);
     }
     return res;
   }
@@ -541,10 +541,10 @@ export class AcpProcess {
     const env = this.effectiveEnv();
     const methodId = explicitMethodId ?? resolveExplicitAcpAuthMethod(env, this.options.authMethod) ?? "oauth-personal";
     if (this._authMethods && this._authMethods.length > 0 && !this._authMethods.some((m) => m.id === methodId)) {
-      throw new Error(`ACP auth method "${methodId}" is unavailable (available: ${this._authMethods.map((m) => m.id).join(", ")})`);
+      throw new Error(`Sign-in method "${methodId}" is unavailable (available: ${this._authMethods.map((m) => m.id).join(", ")}). Run /connect to choose a supported method.`);
     }
     const hasKey = Boolean(typeof this.options.apiKey === "string" && this.options.apiKey.trim()) || hasEnvGeminiApiKey(env);
-    if (methodId === "gemini-api-key" && !hasKey) throw new Error('ACP auth method "gemini-api-key" requires a Gemini API key (via /connect or GEMINI_API_KEY).');
+    if (methodId === "gemini-api-key" && !hasKey) throw new Error('Sign-in method "gemini-api-key" requires a Gemini API key (via /connect or GEMINI_API_KEY).');
     try { return await this.request("authenticate", { methodId }, 10_000); }
     catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -565,7 +565,7 @@ export class AcpProcess {
     const immediate = this.closed || this.proc.exitCode !== null || this.proc.signalCode !== null || graceMs <= 0;
     this.disposeImmediate = immediate;
     this.closed = true;
-    this.failAllPending(new Error(graceMs <= 0 ? "AcpProcess halted immediately" : "AcpProcess disposed"));
+    this.failAllPending(new Error(graceMs <= 0 ? "Antigravity process halted immediately" : "Antigravity process closed"));
     this.disposePromise = (async () => {
       if (!immediate) { try { this.proc.stdin.end(); } catch {} }
       await terminateProcessTree(this.proc, immediate ? 0 : graceMs);

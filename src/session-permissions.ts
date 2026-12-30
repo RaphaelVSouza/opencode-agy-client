@@ -298,7 +298,10 @@ export function classifyPermissionAssertError(error: unknown): ClassifiedPermiss
   for (const rec of nodes) {
     const kind = [rec._tag, rec.name].map((r) => { const k = typeof r === "string" ? r.trim().replace(TAG_SUFFIX_RE, "") : ""; return k && Object.hasOwn(TAG_KIND_MAP, k) ? TAG_KIND_MAP[k] : undefined; }).find(Boolean);
     if (!kind) continue;
-    if (kind === "declined") return { kind: "declined" };
+    if (kind === "declined") {
+      const message = [rec.feedback, rec.reason, rec.message, outer].map(readPermissionErrorText).find(Boolean);
+      return message ? { kind: "declined", message } : { kind: "declined" };
+    }
     const message = [rec[kind === "blocked" ? "reason" : "feedback"], rec.message, outer].map(readPermissionErrorText).find(Boolean);
     return message ? { kind, message } : { kind };
   }
@@ -328,10 +331,15 @@ export function buildPermissionContinuationPrompt(denial: RecordedPermissionDeni
   const { action, tool, target, agent, message } = permissionDenialFields(denial);
   const targetText = target ? `, target ${target}` : "";
   if (denial.kind === "corrected") {
-    return `${PERMISSION_CONTINUE_PREFIX} The user rejected permission for action ${action} (tool ${tool}${targetText})${message ? ` with feedback: ${message}` : " without feedback"}. Follow the user's feedback and continue the task without performing the rejected action.`;
+    return message
+      ? `${PERMISSION_CONTINUE_PREFIX} The user rejected permission for action ${action} (tool ${tool}${targetText}) with feedback: ${message}. Follow the user's feedback and continue the task without performing the rejected action.`
+      : `${PERMISSION_CONTINUE_PREFIX} The user rejected permission for action ${action} (tool ${tool}${targetText}). Continue the task without performing the rejected action.`;
   }
   const agentText = agent ? `, active agent ${agent}` : "";
   const reasonText = message ? ` with reason: ${message}` : "";
+  if (denial.kind === "declined") {
+    return `${PERMISSION_CONTINUE_PREFIX} Permission for action ${action} (tool ${tool}${targetText}${agentText}) was declined${reasonText}. Do not repeat the declined action. Continue with the permitted actions and workflows available to you, and report what cannot be done without that permission.`;
+  }
   return `${PERMISSION_CONTINUE_PREFIX} OpenCode's permission policy denied ${action} (tool ${tool}${targetText}${agentText})${reasonText}. Do not repeat or circumvent the denied action. Continue with the permitted actions and workflows available to you, and report what cannot be done without that permission.`;
 }
 
@@ -339,6 +347,11 @@ export function buildPermissionContinuationPrompt(denial: RecordedPermissionDeni
 export function buildPermissionStopNotice(denial: RecordedPermissionDenial): string {
   const { action, target, agent, message } = permissionDenialFields(denial);
   const targetText = target ? ` (${target})` : "";
-  const headline = denial.kind === "corrected" ? `The user rejected permission for ${action}${targetText}.` : `OpenCode's permission policy denied ${action}${targetText}.`;
-  return `${headline}${message ? ` Reason: ${message}` : ""} Antigravity stopped this turn.${agent ? ` Active agent: ${agent}.` : ""} Send a follow-up message to continue or switch agents.`;
+  const headline = denial.kind === "corrected"
+    ? `You rejected permission for ${action}${targetText}.`
+    : denial.kind === "declined"
+      ? `Permission for ${action}${targetText} was declined.`
+      : `OpenCode's permission policy denied ${action}${targetText}.`;
+  const label = denial.kind === "corrected" ? "Feedback" : "Reason";
+  return `${headline}${message ? ` ${label}: ${message}` : ""} Antigravity stopped this turn.${agent ? ` Active agent: ${agent}.` : ""} Send a follow-up message to continue or switch agents.`;
 }

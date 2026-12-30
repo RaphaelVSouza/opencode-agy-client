@@ -1547,7 +1547,7 @@ propTest(
               normalized as "BlockedError" | "CorrectedError" | "DeclinedError"
             ]
           : undefined;
-      if (recognized === undefined || recognized === "declined") {
+      if (recognized === undefined) {
         expect(result).toEqual({ kind: "declined" });
         return;
       }
@@ -1650,8 +1650,8 @@ propTest(
     } else {
       expect(prompt).toContain(actionFragment);
       expect(notice).toContain(actionFragment);
-      if (c.kind === "corrected") expect(prompt).toContain(`for action ${actionFragment} `);
-      else expect(prompt).toContain(`denied ${actionFragment} `);
+      if (c.kind === "blocked") expect(prompt).toContain(`denied ${actionFragment} `);
+      else expect(prompt).toContain(`for action ${actionFragment} `);
     }
     if (!toolFragment) expect(prompt).toContain("tool unknown");
     else expect(prompt).toContain(`tool ${toolFragment}`);
@@ -1671,13 +1671,29 @@ propTest(
 
     if (c.kind === "corrected") {
       expect(prompt).toContain("The user rejected permission for action");
-      expect(prompt).toContain("Follow the user's feedback and continue the task");
-      expect(notice).toContain("The user rejected permission for ");
+      expect(notice).toContain("You rejected permission for ");
       if (messageFragment) {
         expect(prompt).toContain(`with feedback: ${messageFragment}`);
+        expect(prompt).toContain(". Follow the user's feedback and continue the task");
+        expect(notice).toContain(` Feedback: ${messageFragment}`);
+      } else {
+        expect(prompt).not.toContain("Follow the user's feedback");
+        expect(prompt).not.toContain("without feedback");
+        expect(prompt).toContain("Continue the task without performing the rejected action.");
+        expect(notice).not.toContain(" Feedback: ");
+        expect(notice).not.toContain(" Reason: ");
+      }
+    } else if (c.kind === "declined") {
+      expect(prompt).toContain("was declined");
+      expect(prompt).not.toContain("OpenCode's permission policy");
+      expect(prompt).toContain("Do not repeat the declined action.");
+      expect(notice).toContain("was declined.");
+      expect(notice).not.toContain("OpenCode's permission policy");
+      if (messageFragment) {
+        expect(prompt).toContain(`with reason: ${messageFragment}`);
         expect(notice).toContain(` Reason: ${messageFragment}`);
       } else {
-        expect(prompt).toContain("without feedback");
+        expect(prompt).not.toContain("with reason:");
         expect(notice).not.toContain(" Reason: ");
       }
     } else {
@@ -1776,7 +1792,7 @@ test("buildThinPromptBlocks supports inline audio, embedded audio/video resource
 
   const oversized = `data:audio/mpeg;base64,${"A".repeat(28_000_004)}`;
   expect(buildThinPromptBlocks([mediaPrompt("large.mp3", "audio/mpeg", oversized)], { audio: true })).toEqual([
-    { type: "text", text: "[Attached file: large.mp3 (audio/mpeg)]" },
+    { type: "text", text: "[Attached file omitted (exceeds size limit): large.mp3 (audio/mpeg)]" },
   ]);
 });
 
@@ -1798,7 +1814,7 @@ test("buildThinPromptBlocks rejects single inline image and PDF over the per-ite
   for (const [filename, mediaType] of [["big.png", "image/png"], ["big.pdf", "application/pdf"]]) {
     const prompt = mediaPrompt(filename, mediaType, `data:${mediaType};base64,${payload}`);
     expect(buildThinPromptBlocks([prompt])).toEqual([
-      { type: "text", text: `[Attached file: ${filename} (${mediaType})]` },
+      { type: "text", text: `[Attached file omitted (exceeds size limit): ${filename} (${mediaType})]` },
     ]);
   }
 });
@@ -1812,7 +1828,7 @@ test("buildThinPromptBlocks caps cumulative inline media at the total ACP budget
   expect(blocks).toHaveLength(3);
   expect(blocks[0]?.type).toBe("image");
   expect(blocks[1]?.type).toBe("image");
-  expect(blocks[2]).toEqual({ type: "text", text: "[Attached file: three.png (image/png)]" });
+  expect(blocks[2]).toEqual({ type: "text", text: "[Attached file omitted (exceeds size limit): three.png (image/png)]" });
 });
 
 test("buildThinPromptBlocks places attached <skill_content> blocks after non-skill user text while preserving non-skill ordering", () => {
@@ -2509,7 +2525,7 @@ describe("legacy oauth-business normalization in binary auth helpers", () => {
     expect(resolveAuthMethodDetailed("bogus-method", { ANTIGRAVITY_ACP_AUTH_METHOD: "oauth-business" }, "linux")).toEqual({
       method: "oauth-personal",
       source: "environment",
-      warning: 'Unknown sign-in method "bogus-method". Using saved Antigravity login.',
+      warning: 'Unknown sign-in method "bogus-method" in Antigravity Settings (supported: oauth-personal, gemini-api-key, agent-platform). Using saved Antigravity login.',
     });
     const scrubbed = buildAgySpawnEnv(
       { PATH: "/bin", GEMINI_API_KEY: "secret-key", GOOGLE_API_KEY: "google-key", GOOGLE_APPLICATION_CREDENTIALS: "/tmp/creds.json" },

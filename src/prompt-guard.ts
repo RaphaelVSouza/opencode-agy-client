@@ -240,7 +240,7 @@ function transformSubagentBackgroundResults(text: string, capBytes?: number, ann
     let nextBody = body, sid: string | undefined;
     if (capBytes !== undefined && Buffer.byteLength(nextBody, "utf8") > capBytes) {
       sid = sessionID;
-      const marker = `\n... [truncated to ${capBytes} bytes; full output remains in OpenCode child session ${sid || "unknown"}]\n`;
+      const marker = sid ? `\n... [truncated to ${capBytes} bytes; full output remains in OpenCode child session ${sid}]\n` : `\n... [truncated to ${capBytes} bytes]\n`;
       const avail = Math.max(0, capBytes - Buffer.byteLength(marker, "utf8"));
       const idx = nextBody.lastIndexOf(STILL_RUNNING_MARKER);
       if (idx >= 0) {
@@ -255,7 +255,7 @@ function transformSubagentBackgroundResults(text: string, capBytes?: number, ann
       } else nextBody = truncateMiddleUtf8(nextBody, capBytes, marker);
     }
     if (annotateRunning && state === "running" && !nextBody.includes("[STATUS: STILL RUNNING:")) {
-      const sidLabel = (sid ?? sessionID) || "unknown";
+      const resolvedSid = sid ?? sessionID;
       const idx = nextBody.lastIndexOf(STILL_RUNNING_MARKER);
       const lines = idx >= 0
         ? nextBody.slice(idx + STILL_RUNNING_MARKER.length).split(/\r?\n/).map((l) => l.trim()).filter((l) => l && l !== "... [truncated]")
@@ -263,7 +263,10 @@ function transformSubagentBackgroundResults(text: string, capBytes?: number, ann
       const items = lines.slice(0, 3).map((l) => (l.length > 180 ? `${l.slice(0, 177)}...` : l));
       if (lines.length > 3) items.push(`- ... (+${lines.length - 3} more)`);
       const summary = items.length > 0 ? `\n${items.join("\n")}` : "";
-      nextBody = `\n[STATUS: STILL RUNNING: Subagent ${sidLabel} has not finished; background work is still active.${summary}\nWait for a later <background-result kind="subagent" sessionID="${sidLabel}" state="completed"> message before treating this subagent as finished, or call cancel with sessionID "${sidLabel}" if this interim output is already sufficient.]\n\n${nextBody.replace(/^\n+/, "")}`;
+      const notice = resolvedSid
+        ? `\n[STATUS: STILL RUNNING: Subagent ${resolvedSid} has not finished; background work is still active.${summary}\nWait for a later <background-result kind="subagent" sessionID="${resolvedSid}" state="completed"> message before treating this subagent as finished, or call cancel with sessionID "${resolvedSid}" if this interim output is already sufficient.]\n\n`
+        : `\n[STATUS: STILL RUNNING: Subagent has not finished; background work is still active.${summary}\nWait for a completion message before treating this subagent as finished.]\n\n`;
+      nextBody = `${notice}${nextBody.replace(/^\n+/, "")}`;
     }
     return nextBody === body ? full : `<background-result${attrs}>${nextBody}</background-result>`;
   });
@@ -310,7 +313,7 @@ export function buildThinPromptBlocks(prompt: readonly any[], options?: { readon
       } else if (rawMime.startsWith("audio/") && b64 && inlineFits) {
         if (options?.audio === true) { totalInlineMediaBase64Chars += b64.length; msgBlocks.push({ type: "audio", data: b64, mimeType: part.mediaType }); }
         else if (allowEmbedded) { totalInlineMediaBase64Chars += b64.length; msgBlocks.push({ type: "resource", resource: { uri: `file:///${encodeURIComponent(String(part.filename ?? "audio"))}`, mimeType: part.mediaType, blob: b64 } }); }
-        else msgBlocks.push({ type: "text", text: `[Attached file: ${part.filename ?? "file"} (${part.mediaType ?? "unknown"})]` });
+        else msgBlocks.push({ type: "text", text: `[Attached file omitted (unsupported format): ${part.filename ?? "file"} (${part.mediaType ?? "unknown"})]` });
       } else if (rawMime.startsWith("video/") && allowEmbedded && b64 && inlineFits) {
         totalInlineMediaBase64Chars += b64.length;
         msgBlocks.push({ type: "resource", resource: { uri: `file:///${encodeURIComponent(String(part.filename ?? "video"))}`, mimeType: part.mediaType, blob: b64 } });
@@ -322,7 +325,22 @@ export function buildThinPromptBlocks(prompt: readonly any[], options?: { readon
       } else {
         const text = allowEmbedded && isTextLikeMediaType(part.mediaType) ? fileDataToText(part.data) : undefined;
         if (text) msgBlocks.push({ type: "resource", resource: { uri: `file:///${encodeURIComponent(String(part.filename ?? "attachment"))}`, mimeType: part.mediaType, text } });
-        else msgBlocks.push({ type: "text", text: `[Attached file: ${part.filename ?? "file"} (${part.mediaType ?? "unknown"})]` });
+        else {
+          const comma = typeof part.data === "string" && part.data.startsWith("data:") ? part.data.indexOf(",") : -1;
+          const rawB64Len = part.data instanceof Uint8Array
+            ? Math.ceil(part.data.byteLength / 3) * 4
+            : comma !== -1 && part.data.slice(0, comma).includes(";base64")
+              ? part.data.length - comma - 1
+              : typeof part.data === "string" && part.data.length >= 32 && !/[\s:\\]|^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(part.data)
+                ? part.data.length
+                : 0;
+          const isSupportedInline = (allowImage && rawMime.startsWith("image/")) || rawMime.startsWith("audio/") || (allowEmbedded && (rawMime.startsWith("video/") || rawMime === "application/pdf"));
+          const remainingInline = MAX_TOTAL_INLINE_MEDIA_BASE64_CHARS - totalInlineMediaBase64Chars;
+          const reason = (b64 !== undefined && !inlineFits) || (isSupportedInline && rawB64Len > Math.min(MAX_EMBEDDED_MEDIA_BASE64_CHARS, remainingInline))
+            ? "exceeds size limit"
+            : "unsupported format";
+          msgBlocks.push({ type: "text", text: `[Attached file omitted (${reason}): ${part.filename ?? "file"} (${part.mediaType ?? "unknown"})]` });
+        }
       }
     }
     if (deferredSkillBlocks.length > 0) {
@@ -1081,7 +1099,7 @@ export function sanitizeForNonAcpModel(messages: any[]): void {
     });
     if (!changed) return undefined;
     const merged = mergeAdjacentTextParts(next);
-    return merged.length > 0 ? merged : [{ type: "text", text: "[Antigravity turn completed]" }];
+    return merged.length > 0 ? merged : [{ type: "text", text: "[Prior Antigravity turn]" }];
   });
 }
 

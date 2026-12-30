@@ -10,7 +10,11 @@ import { setBoundedMapEntry } from "./mcp-http.js";
 
 export class AgyNotFoundError extends Error {
   constructor(binary: string) {
-    super(`Antigravity CLI ("${binary}") was not found. Install it, sign in with "agy", and add "agy" to PATH, set AGY_BIN, or run "opencode service set env AGY_BIN <path>".`);
+    super(
+      binary === "agy"
+        ? 'Antigravity CLI ("agy") was not found. Install "agy" and add it to PATH (or set AGY_BIN, or run "opencode service set env AGY_BIN <path>"), then sign in with "agy".'
+        : `Antigravity CLI ("${binary}") was not found. Update AGY_BIN to a valid "agy" executable path, or unset AGY_BIN and add "agy" to PATH.`,
+    );
     this.name = "AgyNotFoundError";
   }
 }
@@ -115,13 +119,13 @@ function checkFreshBinaryCache(cacheKey: string): AgyBinaryDiagnostic | undefine
 
 const invalidOverrideDiagnostic = (override: string): AgyBinaryDiagnostic => ({
   path: null,
-  error: `AGY_BIN is not an executable file: ${override}. Set AGY_BIN to the agy program path or remove it.`,
+  error: `AGY_BIN is not an executable file: ${override || "(empty)"}. Set AGY_BIN to the "agy" executable path or unset it.`,
 });
 const shimDiagnostic = (shimPath: string): AgyBinaryDiagnostic => ({
   path: null,
   error: `Found an agy shim at ${shimPath}, but Antigravity requires the native agy.exe file. Add agy.exe to PATH or set AGY_BIN to it.`,
 });
-const binaryErrorDiagnostic = (err: unknown): AgyBinaryDiagnostic => ({ path: null, error: err instanceof Error ? err.message : String(err) });
+const binaryErrorDiagnostic = (err: unknown): AgyBinaryDiagnostic => ({ path: null, error: scrubSecrets(err instanceof Error ? err.message : String(err)) });
 
 const pathDirs = (env: NodeJS.ProcessEnv): string[] => (env.PATH ?? env.Path ?? "").split(path.delimiter).map((e) => e.trim().replace(/^"(.*)"$/, "$1")).filter(Boolean);
 
@@ -261,6 +265,7 @@ export async function resolveAgyBinaryAsync(env: NodeJS.ProcessEnv = process.env
 export const scrubSecrets = (text: string, secrets?: Iterable<string>): string => scrubSecretsImpl(text, secrets);
 
 const KNOWN_AUTH_METHODS = new Set<string>(AUTH_METHODS.filter((method) => method !== ""));
+const SUPPORTED_AUTH_METHODS = [...KNOWN_AUTH_METHODS].join(", ");
 export const normalizeAcpAuthMethod = (value: string): string => { const trimmed = value.trim(); return trimmed === "oauth-business" ? "oauth-personal" : trimmed; };
 export const isKnownAcpAuthMethod = (value: string): boolean => KNOWN_AUTH_METHODS.has(value);
 
@@ -272,12 +277,12 @@ export function resolveAuthMethodDetailed(
   const configuredRaw = typeof configuredMethod === "string" ? configuredMethod.trim() : "", configured = normalizeAcpAuthMethod(configuredRaw);
   if (configured) {
     if (KNOWN_AUTH_METHODS.has(configured)) return { method: configured, source: "option" };
-    warning = `Unknown sign-in method "${configuredRaw}". Using saved Antigravity login.`;
+    warning = `Unknown sign-in method "${configuredRaw}" in Antigravity Settings (supported: ${SUPPORTED_AUTH_METHODS}). Using saved Antigravity login.`;
   }
   const envRaw = (findEnvValue(env, "ANTIGRAVITY_ACP_AUTH_METHOD", platform === "win32") ?? "").trim(), envVal = normalizeAcpAuthMethod(envRaw);
   if (envVal) {
     if (KNOWN_AUTH_METHODS.has(envVal)) return { method: envVal, source: "environment", ...(warning ? { warning } : {}) };
-    warning ??= `Unknown sign-in method "${envRaw}". Using saved Antigravity login.`;
+    warning ??= `Unknown sign-in method "${envRaw}" in ANTIGRAVITY_ACP_AUTH_METHOD (supported: ${SUPPORTED_AUTH_METHODS}). Using saved Antigravity login.`;
   }
   return { source: "cached-login", ...(warning ? { warning } : {}) };
 }
@@ -453,13 +458,13 @@ function formatParsedAgyUsage(parsed: ParsedAgyUsage, nowMs: number): string {
   }
   for (const section of parsed.info) bodyParts.push(section.title ? `### ${section.title}\n${section.body}` : section.body);
   if (parsed.responseText) bodyParts.push(parsed.responseText);
-  if (bodyParts.length === 0) return "No Antigravity quota data available.";
+  if (bodyParts.length === 0) return "No Antigravity quota data available. Run /agy-status to verify your sign-in.";
   return scrubSecrets(["## Antigravity Quota", ...bodyParts].join("\n\n"));
 }
 
 /** Formats structured quota buckets into a Markdown table. */
 export function formatAgyQuotaBuckets(buckets: readonly AgyQuotaBucket[], nowMs = Date.now()): string {
-  if (buckets.length === 0) return "No Antigravity quota data available.";
+  if (buckets.length === 0) return "No Antigravity quota data available. Run /agy-status to verify your sign-in.";
   return scrubSecrets(["## Antigravity Quota", "", ...formatAgyQuotaTableLines(buckets, nowMs)].join("\n"));
 }
 
@@ -495,13 +500,13 @@ function runAgyUsage(binary: string, args: readonly string[], cwd: string | unde
       if (err) reject(err); else resolve(text ?? "");
     };
     const abortWith = (err: Error) => { if (!settled && !aborting) { aborting = true; clearTimeout(timer); void terminateProcessTree(child, 0).finally(() => done(err)); } };
-    const timer = setTimeout(() => { const tail = stderrTail(); abortWith(new Error(`agy ${cmd} timed out after ${timeoutMs}ms${tail ? `\n${tail}` : ""}`)); }, timeoutMs);
+    const timer = setTimeout(() => { const tail = stderrTail(); abortWith(new Error(`agy ${cmd} timed out after ${Math.max(1, Math.round(timeoutMs / 1000))}s. Try again or run /agy-status.${tail ? `\n${tail}` : ""}`)); }, timeoutMs);
     timer.unref?.();
     signal?.addEventListener("abort", onAbort, { once: true });
 
     child.stdout.on("data", (c: Buffer) => {
       if (settled || aborting) return;
-      if ((outBytes += c.length) > maxBuffer) return abortWith(new Error(`agy ${cmd} stdout exceeded ${maxBuffer} bytes`));
+      if ((outBytes += c.length) > maxBuffer) return abortWith(new Error(`agy ${cmd} output exceeded the ${Math.round(maxBuffer / 1024)} KB limit.`));
       stdout.push(c);
     });
     child.stderr.on("data", (c: Buffer) => {
@@ -520,9 +525,8 @@ function runAgyUsage(binary: string, args: readonly string[], cwd: string | unde
     child.once("close", (code, signal) => {
       if (aborting) return;
       if (code === 0) return done(undefined, Buffer.concat(stdout).toString("utf8"));
-      const detail = signal ? `agy ${cmd} terminated by signal ${signal}` : `agy ${cmd} exited with code ${code ?? "unknown"}`;
       const tail = stderrTail();
-      done(new Error(tail ? `${detail}\n${tail}` : detail));
+      done(new Error(`agy ${cmd} ${signal ? `was terminated by signal ${signal}` : `exited with code ${code ?? "unknown"}`}. Check "agy" login and run /agy-status.${tail ? `\n${tail}` : ""}`));
     });
   });
 }

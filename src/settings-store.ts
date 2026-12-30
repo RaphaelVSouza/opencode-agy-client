@@ -92,14 +92,15 @@ function normalizeAuthMethodValue(raw: unknown): AgyAuthMethodSetting | undefine
   return normalized === "" ? "" : isKnownAcpAuthMethod(normalized) ? (normalized as AgyAuthMethodSetting) : undefined;
 }
 
+const NON_EMPTY_AUTH_METHODS = AUTH_METHODS.filter((method) => method !== "");
 const SPEC_HANDLERS: Record<SettingFieldKind, { sanitize: (v: unknown) => unknown; error: (k: string) => [AgySettingsErrorCode, string] }> = {
   boolean: { sanitize: (v) => (typeof v === "boolean" ? v : undefined), error: (k) => ["invalid_input", `${k} must be a boolean.`] },
   quotaIndicator: { sanitize: (v) => (v === "auto" || typeof v === "boolean" ? v : undefined), error: (k) => ["invalid_input", `${k} must be "auto", true, or false.`] },
-  guiQuotaPill: { sanitize: (v) => (v === "auto" || v === "always" || v === "off" ? v : v === true ? "auto" : v === false ? "off" : undefined), error: (k) => ["invalid_input", `${k} must be "auto", "always", or "off".`] },
+  guiQuotaPill: { sanitize: (v) => (v === "auto" || v === "always" || v === "off" ? v : v === true ? "auto" : v === false ? "off" : undefined), error: (k) => ["invalid_input", `${k} must be "auto", "always", "off", or a boolean.`] },
   stringList: { sanitize: (v) => (Array.isArray(v) ? normalizeStringList(v) : undefined), error: (k) => ["invalid_input", `${k} must be an array of server names.`] },
-  authMethod: { sanitize: normalizeAuthMethodValue, error: () => ["invalid_auth_method", `authMethod must be ${AUTH_METHODS.slice(0, -1).map((method) => `"${method}"`).join(", ")}, or "${AUTH_METHODS[AUTH_METHODS.length - 1]}".`] },
-  port: { sanitize: normalizeStoredPort, error: () => ["invalid_port", "Enter a whole number from 1 to 65535, or leave empty for automatic."] },
-  token: { sanitize: (v) => (typeof v === "string" && isValidQuotaBridgeToken(v) ? v : undefined), error: () => ["invalid_token", `Quota bridge token must be at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters with no spaces at the start or end, or empty to clear.`] },
+  authMethod: { sanitize: normalizeAuthMethodValue, error: () => ["invalid_auth_method", `authMethod must be ${NON_EMPTY_AUTH_METHODS.map((method) => `"${method}"`).join(", ")}, or empty for the saved login.`] },
+  port: { sanitize: normalizeStoredPort, error: () => ["invalid_port", "Enter a whole number from 1 to 65535, or leave empty (or 0) for automatic."] },
+  token: { sanitize: (v) => (typeof v === "string" && isValidQuotaBridgeToken(v) ? v : undefined), error: () => ["invalid_token", `Quota bridge token must be at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters with no leading or trailing whitespace, or empty to clear.`] },
 };
 
 const readSpec = (obj: Record<string, any>, spec: SettingFieldSpec): unknown =>
@@ -200,11 +201,11 @@ export function importLegacyPluginOptions(rawOpts: unknown): { readonly imported
     if (rawQb.port !== undefined) {
       const validPort = normalizeStoredPort(rawQb.port);
       if (validPort !== undefined) qb.port = validPort;
-      else if (rawQb.port !== 0) warnings.push("Invalid quotaBridge.port in opencode.json(c); it was not imported.");
+      else if (rawQb.port !== 0) warnings.push("Invalid quotaBridge.port in opencode.json(c); it was not imported. Set a valid port (1-65535) in Antigravity Settings.");
     }
     if (rawQb.token !== undefined) {
       if (isValidQuotaBridgeToken(rawQb.token)) qb.token = rawQb.token;
-      else warnings.push("Invalid quotaBridge.token in opencode.json(c); it was not imported.");
+      else warnings.push("Invalid quotaBridge.token in opencode.json(c); it was not imported. Set a valid 32+ character token in Antigravity Settings.");
     }
     if (Object.keys(qb).length > 0) imported.quotaBridge = qb;
   }
@@ -310,7 +311,7 @@ export function applyResetToOverrides(current: StoredSettingsOverrides, input: A
   if (sections.length === 0 && keys.length === 0) return { ok: true, next: {} };
   const next = cloneOverrides(current);
   for (const rawSection of sections) {
-    if (typeof rawSection !== "string" || !VALID_SECTIONS.has(rawSection as AgySettingsSection)) return err("invalid_input", `Unknown settings section "${String(rawSection)}".`);
+    if (typeof rawSection !== "string" || !VALID_SECTIONS.has(rawSection as AgySettingsSection)) return err("invalid_input", `Unknown settings section "${String(rawSection)}". Valid sections: ${[...VALID_SECTIONS].join(", ")}.`);
     delete next[rawSection];
   }
   for (const rawKey of keys) {

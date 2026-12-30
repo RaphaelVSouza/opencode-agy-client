@@ -912,7 +912,7 @@ describe("native /btw generate support", () => {
       expect(apiErr.statusCode).toBe(400);
       expect(apiErr.isRetryable).toBe(false);
       expect(apiErr.responseBody).toContain("invalid_request_error");
-      expect(apiErr.message).toContain("Stateless and unhooked background requests are not supported");
+      expect(apiErr.message).toBe("Antigravity supports interactive OpenCode sessions and side questions only. Stateless background requests are not supported.");
       expect(apiErr.message).not.toMatch(/tool[_ ]?choice/i);
 
       // SAFETY: test passes minimal OpenCode stream options accepted by doStream.
@@ -2650,7 +2650,7 @@ describe("agy 1.5.31 compatibility", () => {
         };
         const beforeCompact = harness.promptCalls.length;
         const result = await harness.bridge.compactSession(sessionID);
-        expect(result).toEqual({ compacted: false, summary: "", reason: "Previous Antigravity session could not be resumed for native compaction." });
+        expect(result).toEqual({ compacted: false, summary: "", reason: "Could not resume the previous Antigravity session for compaction. Send a message or run /agy-refresh." });
         expect(harness.promptCalls.length).toBe(beforeCompact);
         expect(promptText(harness.promptCalls.slice(beforeCompact))).not.toContain("/compact");
         expect((harness.storage.data.get(historyKey) as any)?.checkpoints?.length).toBeGreaterThan(0);
@@ -5610,7 +5610,7 @@ describe("summarized history checkpoint reuse in doStream", () => {
           return await drainStream(stream);
       };
 
-      const notice = "Antigravity stopped before producing a response.";
+      const notice = "Antigravity stopped before producing a response. Send your message again.";
 
       const emptyCancelled = await runCase({});
       expect(emptyCancelled.find((p) => p.type === "finish")?.finishReason).toEqual({ unified: "stop", raw: "cancelled" });
@@ -7533,7 +7533,7 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
         const emptyStartPart = emptyParts.find((p: any) => p.type === "stream-start");
         expect(emptyRes.counts()).toEqual({ resumeCalls: 2, newSessionCalls: 1 });
         expect(emptyRes.bridge.getAcpSessionId("ses_empty_res")).toBe("acp-fresh-1");
-        expect(emptyStartPart?.warnings).toEqual([{ type: "other", message: "Could not resume the previous Antigravity session. Started a new session." }]);
+        expect(emptyStartPart?.warnings).toEqual([{ type: "other", message: "Could not resume the previous Antigravity session. Started a fresh session with your chat history." }]);
     });
   });
 
@@ -8794,7 +8794,7 @@ describe("cancellation hardening regressions", () => {
         timeoutCompact = true;
         const timedOut = await bridge.compactSession(sid);
         expect(timedOut.compacted).toBe(false);
-        expect(timedOut.reason).toBe("Antigravity /compact timed out");
+        expect(timedOut.reason).toBe("Antigravity compaction timed out. Try again or run /agy-refresh.");
         expect(cancelCalls).toBe(1);
         expect(failSpy).not.toHaveBeenCalled();
 
@@ -8805,7 +8805,7 @@ describe("cancellation hardening regressions", () => {
         };
         const aborted = await bridge.compactSession(sid);
         expect(aborted.compacted).toBe(false);
-        expect(aborted.reason).toBe("Antigravity /compact aborted");
+        expect(aborted.reason).toBe("Antigravity compaction was cancelled.");
         expect(cancelCalls).toBe(2);
         expect(disposeCalls).toBe(1);
         const s = (bridge as unknown as { sessions: Map<string, { proc?: unknown; acpSessionId?: string }> }).sessions.get(sid);
@@ -9004,7 +9004,7 @@ describe("session bridge regression fixes (#5 #20 #21)", () => {
           } else {
             const internal = bridge as unknown as { disposed: boolean; disposeAbort: AbortController };
             internal.disposed = true;
-            internal.disposeAbort.abort(new Error("opencode-agy-client plugin was disposed"));
+            internal.disposeAbort.abort(new Error("Antigravity plugin was disposed."));
           }
           const summary = await draining;
           expect(summary.error).toBeUndefined();

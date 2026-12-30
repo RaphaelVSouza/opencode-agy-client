@@ -441,7 +441,7 @@ describe("server settings persistence and RPC handlers", () => {
     for (const [value, normalized] of [["auto", "auto"], ["always", "always"], ["off", "off"], [true, "auto"], [false, "off"]] as const) {
       expect(applyPatchToOverrides({}, { gui: { quotaPill: value } }, emptyEnv)).toEqual({ ok: true, next: { gui: { quotaPill: normalized } } });
     }
-    expect(applyPatchToOverrides({}, { gui: { quotaPill: "invalid" as never } }, emptyEnv)).toEqual({ ok: false, code: "invalid_input", message: 'gui.quotaPill must be "auto", "always", or "off".' });
+    expect(applyPatchToOverrides({}, { gui: { quotaPill: "invalid" as never } }, emptyEnv)).toEqual({ ok: false, code: "invalid_input", message: 'gui.quotaPill must be "auto", "always", "off", or a boolean.' });
     for (const [value, expected] of [[true, { gui: { quotaPill: "auto" } }], [false, { gui: { quotaPill: "off" } }], ["always", { gui: { quotaPill: "always" } }], ["bogus", {}]] as const) {
       expect(sanitizeStoredOverrides({ gui: { quotaPill: value } })).toEqual(expected);
     }
@@ -544,7 +544,7 @@ describe("server settings persistence and RPC handlers", () => {
     await withMockPlugin({ options: { quotaBridge: { enabled: false, token: legacyToken } } }, async (legacyHarness) => {
       const snap = await legacyHarness.callRpc("getSettings");
       expect(snap.quotaBridgeToken).toEqual({ configured: true, source: "storage", readOnly: false, masked: "••••••••9876" });
-      expect(snap.legacyOptionsNotice).toBe("Options from opencode.json(c) were imported into Antigravity Settings. You can remove that options block.");
+      expect(snap.legacyOptionsNotice).toBe("Options from opencode.json(c) were imported into Antigravity Settings. Open Antigravity Settings (Command Palette -> Antigravity: Settings) to manage them, and remove that options block from opencode.json(c).");
       expect(JSON.stringify(snap)).not.toContain(legacyToken);
     });
     const envToken = "e".repeat(32) + "abcd";
@@ -646,7 +646,7 @@ describe("server settings persistence and RPC handlers", () => {
         const snap = await harness.callRpc("getSettings");
         expect(snap.effective.authMethod).toBe("");
         expect(snap.overrides.authMethod).toBe("");
-        expect(snap.legacyOptionsNotice).toBe("Options from opencode.json(c) were imported into Antigravity Settings. You can remove that options block.");
+        expect(snap.legacyOptionsNotice).toBe("Options from opencode.json(c) were imported into Antigravity Settings. Open Antigravity Settings (Command Palette -> Antigravity: Settings) to manage them, and remove that options block from opencode.json(c).");
         const status = await harness.callRpc("status", { verbose: true });
         expect(status.summary).toContain("cached-login");
         expect(status.summary).not.toContain("gemini-api-key");
@@ -2404,7 +2404,7 @@ describe("B14 settings mutation stopped recheck", () => {
       releaseGate();
       const result = await updatePromise;
       expectRpcError(result, "storage_failed", "settings_error");
-      expect((result as RpcErrorEnvelope).message).toBe("Plugin is disposing.");
+      expect((result as RpcErrorEnvelope).message).toBe("Antigravity plugin is shutting down. Try again after reload.");
       expect(harness.emittedEvents.filter((event) => event.type === "settings_changed").length).toBe(emittedBefore);
       expect(harness.storageMap.get(SETTINGS_STORAGE_KEY)?.skills).toBe(false);
       await disposePromise;

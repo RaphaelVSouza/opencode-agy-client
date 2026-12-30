@@ -603,7 +603,7 @@ describe("AgySessionBridge reload auto-resume", () => {
       expect(synthetic[0]).toEqual({
         sessionID: "ses_idle",
         text: RELOAD_RESUME_PROMPT,
-        description: "opencode-agy-client reload resume",
+        description: "Antigravity reload resume",
         delivery: "queue",
         resume: true,
       });
@@ -654,8 +654,7 @@ describe("AgySessionBridge reload auto-resume", () => {
       const warnings = reloading.getStartupWarnings();
       expect(warnings).toHaveLength(1);
       expect(warnings[0].category).toBe("reload resume");
-      expect(warnings[0].message).toContain("ses_exhaust");
-      expect(warnings[0].message).toContain("permanent delivery failure");
+      expect(warnings[0].message).toBe("Could not resume interrupted session automatically (permanent delivery failure). Open the session and send a message to continue.");
       expect(storage.data.size).toBe(0);
       expect(reloading.getStatusSummary()).toContain("reload resume");
     }, {
@@ -725,7 +724,7 @@ describe("AgySessionBridge reload auto-resume", () => {
       }),
       (savedAt: number) => ({
         type: "synthetic",
-        description: "opencode-agy-client reload resume",
+        description: "Antigravity reload resume",
         text: "[OpenCode plugin reloaded; continue from where you left off.]",
         time: { created: savedAt + 100 },
       }),
@@ -796,7 +795,7 @@ describe("AgySessionBridge reload auto-resume", () => {
       const reloaded2 = makeBridge({ session: alwaysFailingSession });
       await reloaded2.resumeInterruptedTurns({ retryDelaysMs: [1, 1], jitterMaxMs: 0 });
       expect(getAttempts).toBe(3);
-      expect(reloaded2.getStartupWarnings().some((w) => w.category === "reload resume" && w.message.includes("ses_fail_get"))).toBe(true);
+      expect(reloaded2.getStartupWarnings().some((w) => w.category === "reload resume" && w.message === "Could not inspect interrupted session (DB unavailable). Open the session manually to continue.")).toBe(true);
     }, {
       get: async ({ sessionID }: any) => {
         getAttempts += 1;
@@ -857,7 +856,7 @@ describe("AgySessionBridge reload auto-resume", () => {
       expect(storage.data.size).toBe(0);
       await ownerStopped.disposeAll({ allowHandover: false, reason: "reload" });
       expect(storage.data.size).toBe(0);
-      expect(enqueuedStopped.some((c) => c?.type === "text-delta" && c.delta === "> **Antigravity** · `stopped`\n> Plugin unloaded; this session stopped.")).toBe(true);
+      expect(enqueuedStopped.some((c) => c?.type === "text-delta" && c.delta === "> **Antigravity** · `stopped`\n> Plugin stopped before this turn finished. Restart OpenCode or send a new message to continue.")).toBe(true);
       expect(enqueuedStopped.some((c) => c?.type === "text-delta" && String(c.delta).includes("will resume automatically"))).toBe(false);
 
       const reloadedStopped = makeBridge();
@@ -880,7 +879,7 @@ describe("AgySessionBridge reload auto-resume", () => {
         close() {},
       };
       await ownerSteered.disposeAll({ allowHandover: false, reason: "reload" });
-      expect(enqueuedSteered.some((c) => c?.type === "text-delta" && c.delta === "> **Antigravity** · `reloading`\n> Plugin is reloading; this session will resume automatically.")).toBe(true);
+      expect(enqueuedSteered.some((c) => c?.type === "text-delta" && c.delta === "> **Antigravity** · `reloading`\n> Plugin is reloading. This session will resume automatically.")).toBe(true);
 
       const reloadedSteered = makeBridge();
       await reloadedSteered.resumeInterruptedTurns({ retryDelaysMs: [], jitterMaxMs: 0 });
@@ -1107,7 +1106,7 @@ describe("AgySessionBridge reload auto-resume", () => {
         expect(storage.data.size).toBe(0);
       });
     await resumeCase("shutdown", "ses_native_restart", nativeText, "Continuing after restart");
-    await resumeCase("reload", "ses_reload_restart", RELOAD_RESUME_PROMPT, "opencode-agy-client reload resume");
+    await resumeCase("reload", "ses_reload_restart", RELOAD_RESUME_PROMPT, "Antigravity reload resume");
 
     const dedupSavedAt = Date.now();
     await withReloadHarness("agy-shutdown-resume-text-", async ({ storage, synthetic, makeBridge }) => {
@@ -1155,10 +1154,10 @@ describe("AgySessionBridge reload auto-resume", () => {
       } as any);
       await ensureStarted;
       await owner.disposeAll({ allowHandover: false, reason: "reload" });
-      rejectEnsure(new Error("opencode-agy-client plugin was disposed"));
+      rejectEnsure(new Error("Antigravity plugin was disposed."));
       const prepResult = await prepCall;
       const prepChunks = await readAllChunks(prepResult.stream);
-      expect(prepChunks.some((c) => c?.type === "text-delta" && c.delta === "> **Antigravity** · `reloading`\n> Plugin is reloading; this session will resume automatically.")).toBe(true);
+      expect(prepChunks.some((c) => c?.type === "text-delta" && c.delta === "> **Antigravity** · `reloading`\n> Plugin is reloading. This session will resume automatically.")).toBe(true);
 
       const replacement = makeBridge();
       await replacement.resumeInterruptedTurns({ retryDelaysMs: [], jitterMaxMs: 0 });
@@ -1169,7 +1168,7 @@ describe("AgySessionBridge reload auto-resume", () => {
         headers: { "x-opencode-request-kind": "primary", "x-opencode-session-id": "ses_late_disposed" },
       } as any);
       const lateChunks = await readAllChunks(lateResult.stream);
-      expect(lateChunks.some((c) => c?.type === "text-delta" && c.delta === "> **Antigravity** · `reloading`\n> Plugin is reloading; this session will resume automatically.")).toBe(true);
+      expect(lateChunks.some((c) => c?.type === "text-delta" && c.delta === "> **Antigravity** · `reloading`\n> Plugin is reloading. This session will resume automatically.")).toBe(true);
 
       await delay(50);
       expect(synthetic.map((input) => input.sessionID)).toEqual(["ses_prestream", "ses_late_disposed"]);
@@ -1240,14 +1239,14 @@ describe("AgySessionBridge reload auto-resume", () => {
         {
           type: "assistant",
           time: { created: savedAt + 50 },
-          content: [{ type: "text", text: "> **Antigravity** · `reloading`\n> Plugin is reloading; this session will resume automatically." }],
+          content: [{ type: "text", text: "> **Antigravity** · `reloading`\n> Plugin is reloading. This session will resume automatically." }],
         },
       ],
       ses_reloaded_notice_only: [
         {
           type: "assistant",
           time: { created: savedAt + 50 },
-          content: [{ type: "text", text: "> **Antigravity** · `reloaded`\n> Plugin reloaded. Send a new message to continue." }],
+          content: [{ type: "text", text: "> **Antigravity** · `reloaded`\n> Plugin reloaded while this turn was waiting. Send a new message to continue." }],
         },
       ],
       ses_legacy_reloading_notice_only: [
@@ -2001,14 +2000,14 @@ describe("status formatting and diagnostics", () => {
     const mdVerbose = formatStatusMarkdown(telemetry, { verbose: true });
     expect(mdVerbose).toContain("active runs: 1, running: read");
     expect(mdVerbose).toContain("| Code Mode active | read (running), grep (completed) |");
-    expect(mdVerbose).toContain("| Code Mode recent | ok 42ms (read, grep); err 18ms (fetch) |");
+    expect(mdVerbose).toContain("| Code Mode recent | ok 42ms (read, grep); err 18ms (fetch) err: blocked |");
 
     const plain = formatStatusPlain(telemetry);
     expect(plain).toContain("enabled (3 OpenCode tools, 1 proxied MCP, 1 active run, running: read)");
     const plainVerbose = formatStatusPlain(telemetry, { verbose: true });
     expect(plainVerbose).toContain("Code Mode active");
     expect(plainVerbose).toContain("read (running), grep (completed)");
-    expect(plainVerbose).toContain("ok 42ms (read, grep); err 18ms (fetch)");
+    expect(plainVerbose).toContain("ok 42ms (read, grep); err 18ms (fetch) err: blocked");
   });
 
   test("getLastSeenAgyQuota returns undefined when cache is cold", () => {
@@ -2032,8 +2031,8 @@ describe("status formatting and diagnostics", () => {
           warnings: [],
           cooldowns: [],
         },
-        markdown: 'Setup (`agy`): Antigravity CLI ("agy") was not found. Install agy, sign in with "agy", and add it to PATH, set AGY_BIN, or run "opencode service set env AGY_BIN <path>".',
-        plain: 'Setup [agy]: Antigravity CLI ("agy") was not found. Install agy, sign in with "agy", and add it to PATH, set AGY_BIN, or run "opencode service set env AGY_BIN <path>".',
+        markdown: 'Setup (`agy`): Antigravity CLI ("agy") was not found. Install "agy" and add it to PATH (or set AGY_BIN, or run "opencode service set env AGY_BIN <path>"), then sign in with "agy".',
+        plain: 'Setup [agy]: Antigravity CLI ("agy") was not found. Install "agy" and add it to PATH (or set AGY_BIN, or run "opencode service set env AGY_BIN <path>"), then sign in with "agy".',
         expectHoist: true,
       },
       {
@@ -2100,6 +2099,50 @@ describe("status formatting and diagnostics", () => {
       expect(formatStatusMarkdown(snap)).toContain(`Setup (\`code-mode\`): ${runtimeError}`);
       expect(formatStatusPlain(snap)).toContain(`Setup [code-mode]: ${runtimeError}`);
     });
+  });
+
+  test("formatStatus promotes unavailable skills/worktrees/subagents to Setup Alerts and marks zero-API Worktrees unavailable without a Setup Alert", () => {
+    const unavailableBridges: AgyStatusSnapshot = {
+      ...sampleSnapshot,
+      auth: { ...sampleSnapshot.auth, warning: undefined },
+      warnings: [],
+      cooldowns: [],
+      bridges: {
+        ...sampleSnapshot.bridges,
+        skills: { state: "unavailable", warning: "skills bridge offline" },
+        worktrees: { state: "unavailable", warning: "worktrees bridge offline" },
+        subagents: { state: "unavailable", warning: "subagents bridge offline" },
+      },
+    };
+    const mdUnavailable = formatStatusMarkdown(unavailableBridges);
+    const plainUnavailable = formatStatusPlain(unavailableBridges);
+    expect(mdUnavailable.indexOf("> **Alerts**")).toBeLessThan(mdUnavailable.indexOf("| Runtime | Value |"));
+    expect(plainUnavailable.indexOf("Alerts\n")).toBe(0);
+    for (const [tag, msg] of [
+      ["skills", "skills bridge offline"],
+      ["worktrees", "worktrees bridge offline"],
+      ["subagents", "subagents bridge offline"],
+    ] as const) {
+      expect(mdUnavailable).toContain(`Setup (\`${tag}\`): ${msg}`);
+      expect(plainUnavailable).toContain(`Setup [${tag}]: ${msg}`);
+    }
+
+    const zeroApiWorktrees: AgyStatusSnapshot = {
+      ...sampleSnapshot,
+      auth: { ...sampleSnapshot.auth, warning: undefined },
+      warnings: [],
+      cooldowns: [],
+      bridges: {
+        ...sampleSnapshot.bridges,
+        worktrees: { state: "enabled", tools: [], activeSessions: 0 },
+      },
+    };
+    const mdZero = formatStatusMarkdown(zeroApiWorktrees);
+    const plainZero = formatStatusPlain(zeroApiWorktrees);
+    expect(mdZero).toContain("| Worktrees | unavailable | OpenCode host does not expose worktree APIs |");
+    expect(plainZero).toContain("Worktrees     unavailable (OpenCode host does not expose worktree APIs)");
+    expect(mdZero).not.toContain("Setup (`worktrees`)");
+    expect(plainZero).not.toContain("Setup [worktrees]");
   });
 });
 
@@ -2374,7 +2417,7 @@ describe("Code Mode tool result wire format", () => {
         expect(strOut.endsWith(" [REDACTED] TAIL_MARKER")).toBe(true);
         expect(strOut).not.toContain(headSecret);
         expect(strOut).not.toContain(tailSecret);
-        expect(strOut).toMatch(/\n\.\.\.\[truncated \d+ chars by agy-client at 65536 chars\]\.\.\.\n/);
+        expect(strOut).toMatch(/\n\.\.\.\[truncated \d+ chars at 65536-char limit\]\.\.\.\n/);
 
         const hugeObj = {
           head: `OBJ_HEAD ${headSecret}`,
@@ -2393,7 +2436,7 @@ describe("Code Mode tool result wire format", () => {
         expect(objOut.endsWith('"tail":"[REDACTED] OBJ_TAIL"}')).toBe(true);
         expect(objOut).not.toContain(headSecret);
         expect(objOut).not.toContain(tailSecret);
-        expect(objOut).toMatch(/\n\.\.\.\[truncated \d+ chars by agy-client at 65536 chars\]\.\.\.\n/);
+        expect(objOut).toMatch(/\n\.\.\.\[truncated \d+ chars at 65536-char limit\]\.\.\.\n/);
     });
   });
 });
@@ -2493,6 +2536,27 @@ describe("provider model registration", () => {
         const preservedInput: any = { sessionID: "sess_uncompacted", result: existingResult };
         await compactionHook!(preservedInput);
         expect(preservedInput.result).toBe(existingResult);
+
+        const compactSpy = spyOn(AgySessionBridge.prototype, "compactSession");
+        try {
+          compactSpy.mockResolvedValueOnce({ compacted: false, summary: "", reason: "Quota exhausted." });
+          const reasonInput: any = { sessionID: "sess_reason", result: undefined };
+          await compactionHook!(reasonInput);
+          expect(reasonInput.result).toEqual({
+            summary: "Antigravity could not compact this session: Quota exhausted.",
+            metadata: { "agy-client": { localStatus: true, compactionSkipped: true } },
+          });
+          expect(reasonInput.result.summary).not.toContain("Local compaction was skipped.");
+
+          compactSpy.mockRejectedValueOnce(new Error(`boom ghp_${"A".repeat(20)}`));
+          const rejectedInput: any = { sessionID: "sess_rejected", result: undefined };
+          await compactionHook!(rejectedInput);
+          expect(rejectedInput.result?.metadata).toEqual({ "agy-client": { localStatus: true, compactionSkipped: true } });
+          expect(rejectedInput.result?.summary).toBe("Antigravity could not compact this session: Compaction failed (boom [REDACTED]). Try again or run /agy-refresh.");
+          expect(rejectedInput.result?.summary).not.toContain("Local compaction was skipped.");
+        } finally {
+          compactSpy.mockRestore();
+        }
       } finally {
         await cleanup?.();
       }
@@ -3463,7 +3527,7 @@ describe("quota error classification and bucket cooldown policy", () => {
         expect(burstErr.statusCode).toBe(429);
         expect(burstErr.isRetryable).toBe(false);
         expect(Number(burstErr.responseHeaders?.["retry-after"])).toBeGreaterThanOrEqual(59);
-        expect(burstErr.message).toContain("cooldown 60s");
+        expect(burstErr.message).toContain("Wait 60s before retrying");
         expect(burstErr.message).toContain("15s");
 
         // Unavailable / zero-quota model stays at 60s floor and suggests switching model or API key.
@@ -3505,7 +3569,7 @@ describe("quota error classification and bucket cooldown policy", () => {
         expect(blockedErr.statusCode).toBe(429);
         expect(blockedErr.isRetryable).toBe(false);
         expect(Number(blockedErr.responseHeaders?.["retry-after"])).toBeGreaterThanOrEqual(1);
-        expect(blockedErr.message).toContain("model unavailable or out of quota");
+        expect(blockedErr.message).toContain("model is unavailable or out of quota");
         expect(blockedErr.message).toContain("/connect");
     });
   });
@@ -3574,11 +3638,11 @@ describe("quota error classification and bucket cooldown policy", () => {
         expect(capAllowanceErr.statusCode).toBe(429);
         expect(capAllowanceErr.isRetryable).toBe(false);
         expect(Number(capAllowanceErr.responseHeaders?.["retry-after"])).toBeGreaterThanOrEqual(19_100);
-        expect(capAllowanceErr.message).toContain("resets in 5h 18m");
+        expect(capAllowanceErr.message).toContain("Wait 5h 18m");
 
         // Status surfaces human-readable remaining duration and kind.
-        expect(bridge.getStatusMarkdown("ses_ext")).toContain("Cooldown (`gemini`, allowance): 5h 18m remaining");
-        expect(bridge.getStatusSummary("ses_ext")).toContain("Cooldown [gemini allowance]: 5h 18m remaining");
+        expect(bridge.getStatusMarkdown("ses_ext")).toContain("Cooldown (`Gemini`, allowance): 5h 18m remaining");
+        expect(bridge.getStatusSummary("ses_ext")).toContain("Cooldown [Gemini allowance]: 5h 18m remaining");
 
         // Covered gemini model is blocked by circuit_open with human-readable duration.
         const blocked = await runModelStream(bridge, "gemini-4-neon", "ses_ext", "blocked?");
@@ -3620,7 +3684,7 @@ describe("quota error classification and bucket cooldown policy", () => {
         expect(cappedCooldown.until - beforeCap).toBeGreaterThanOrEqual(COOLDOWN_MAX_MS - 2_000);
         expect(cappedCooldown.until - beforeCap).toBeLessThanOrEqual(COOLDOWN_MAX_MS + 2_000);
         expect(APICallError.isInstance(capCaptured.error)).toBe(true);
-        expect((capCaptured.error as APICallError).message).toContain("cooldown 1d");
+        expect((capCaptured.error as APICallError).message).toContain("Wait 1d");
 
         const cappedBlocked = await runModelStream(bridge, "gemini-4-hydrogen-low", "ses_ext", "still capped?");
         expect(cappedBlocked.text).toBe("");
@@ -4456,6 +4520,41 @@ describe("catalog and health probe", () => {
       expect(second.status).toBe("skipped");
       expect(second.reason).toContain("Terms of Service");
       expect(tosProbeCalls).toBe(1);
+    });
+  });
+
+  test("does not publish needs_auth on transient startup or session-start quota 429 errors", async () => {
+    await withProbeHarness({
+      probeRunner: async () => {
+        throw new Error("RESOURCE_EXHAUSTED (code 429): Quota exceeded for metric requests");
+      },
+    }, async (h) => {
+      await h.bridge.resolveAuth();
+      const outcome = await h.bridge.probeCatalogAndHealth({ force: true });
+      expect(outcome.status).toBe("error");
+      expect(outcome.reason).toContain("RESOURCE_EXHAUSTED");
+      expect(h.publishedStatuses.some((entry) => entry?.status?.status === "needs_auth")).toBe(false);
+    });
+
+    await withProbeHarness({
+      createProc: () => makeFakeAcpProc({
+        newSession: async () => {
+          throw new Error("RESOURCE_EXHAUSTED (code 429): Too many requests");
+        },
+      }),
+    }, async (h) => {
+      await h.bridge.resolveAuth();
+      const internal = h.bridge as unknown as Loose;
+      let caught: unknown;
+      try {
+        await internal.ensureAcpSession(internal.getOrCreateSession("ses_quota_start"), "gemini-4-neon");
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(Error);
+      expect((caught as Error).message).toContain("RESOURCE_EXHAUSTED");
+      expect(h.bridge.getModelBlockReason("gemini-4-neon")).toContain("rate-limit cooldown is active");
+      expect(h.publishedStatuses.some((entry) => entry?.status?.status === "needs_auth")).toBe(false);
     });
   });
 
@@ -5746,9 +5845,9 @@ describe("subagent batch idle-drain flush", () => {
       expect(result.text).toBe([
         "> **Background tasks** · `2 done` · `3 running`",
         ">",
-        `> - \`${task3}\``,
-        `> - \`${task4}\``,
-        `> - \`${task5}\``,
+        `> - explore: Trace auth flow`,
+        `> - explore: Inspect config`,
+        `> - explore: Check tests`,
       ].join("\n"));
       const s = (bridge as any).sessions.get(sessionID);
       expect(s.batchFlushTimer).toBeUndefined();
@@ -6010,9 +6109,9 @@ describe("subagent batch waiting status blockquote", () => {
       lines: [
         header(2, 3),
         ">",
-        "> - `ses_d6454e598ffe37QvTqLesuvW01`",
-        "> - `ses_d6454e598ffe37QvTqLesuvW02`",
-        "> - `ses_d6454e598ffe37QvTqLesuvW03`",
+        "> - explore: Trace auth flow",
+        "> - explore: Inspect config",
+        "> - general: Check tests",
       ],
     },
     {
@@ -6030,7 +6129,7 @@ describe("subagent batch waiting status blockquote", () => {
       projectID: "waiting_escape",
       completedIDs: ["ses_done_1"],
       tasks: [{ sessionID: "ses_escape", agent: "explore", description: "  Fix\t(parens) [b] *e* _u_ `c` $100 \\ <t> #1 ~a~ | !\n  now   " }],
-      lines: [header(1, 1), ">", "> - Fix (parens) \\[b\\] \\*e\\* \\_u\\_ \\`c\\` \\$100 \\\\ \\<t\\> \\#1 \\~a\\~ \\| \\! now"],
+      lines: [header(1, 1), ">", "> - explore: Fix (parens) \\[b\\] \\*e\\* \\_u\\_ \\`c\\` \\$100 \\\\ \\<t\\> \\#1 \\~a\\~ \\| \\!…"],
     },
     {
       name: "truncates plain waiting titles to 60 code points before escaping",
@@ -6042,7 +6141,7 @@ describe("subagent batch waiting status blockquote", () => {
         { sessionID: "ses_trunc_exact", agent: "explore", description: "b".repeat(60) },
         { sessionID: "ses_trunc_emoji", agent: "explore", description: "😀".repeat(61) },
       ],
-      lines: [header(1, 4), ">", `> - ${"a".repeat(59)}…`, `> - ${"x".repeat(58)}\\[…`, `> - ${"b".repeat(60)}`, `> - ${"😀".repeat(59)}…`],
+      lines: [header(1, 4), ">", `> - explore: ${"a".repeat(50)}…`, `> - explore: ${"x".repeat(50)}…`, `> - explore: ${"b".repeat(50)}…`, `> - explore: ${"😀".repeat(50)}…`],
     },
   ])("$name", async ({ projectID, completedIDs, tasks, lines }) => {
     const result = await renderWaiting(projectID, completedIDs, tasks);
@@ -6061,7 +6160,7 @@ describe("subagent batch waiting status blockquote", () => {
     expect(result.text).toBe([
       header(2, 7),
       ">",
-      ...tasks.slice(0, 5).map((task) => `> - \`${task.sessionID}\``),
+      ...tasks.slice(0, 5).map((task) => `> - ${task.agent}: ${task.description}`),
       "> - + 2 more",
     ].join("\n"));
   });
@@ -6078,11 +6177,11 @@ describe("subagent batch waiting status blockquote", () => {
     expect(invalidSessionIDs.text).toBe([
       header(1, 5),
       ">",
-      "> - Missing session id",
-      "> - Short session id",
-      "> - Underscore session id",
-      "> - Overlong session id",
-      "> - Invalid session id",
+      "> - explore: Missing session id",
+      "> - explore: Short session id",
+      "> - explore: Underscore session id",
+      "> - explore: Overlong session id",
+      "> - explore: Invalid session id",
     ].join("\n"));
 
     const agentFallbacks = await renderWaiting("waiting_agent_fallbacks", ["ses_done_1"], [
@@ -6233,14 +6332,14 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
           reasons: [["ses_d6454e598ffe37QvTqLesuvS01", "reload"]],
           messages: [bgBlock('sessionID="ses_d6454e598ffe37QvTqLesuvS01" state="cancelled" description="Fix (parens) [b] *e* _u_ `c` $100 \\ <t #1 ~a~ | !"')],
           expectedFinish: "subagent_background_suppressed",
-          expectedText: "> **Background task** · `resuming`\n> Interrupted by a plugin reload or server restart; resuming automatically.\n>\n> - `ses_d6454e598ffe37QvTqLesuvS01`",
+          expectedText: "> **Background task** · `resuming`\n> Interrupted by a plugin reload or server restart; resuming automatically.\n>\n> - Fix (parens) \\[b\\] \\*e\\* \\_u\\_ \\`c\\` \\$100 \\\\ \\<t \\#1 \\~a\\~ \\| \\!",
         },
         {
           sessionID: "ses_q_active_with_desc",
           reasons: [["ses_d6454e598ffe37QvTqLesuvS02", "active"]],
           messages: [bgBlock('sessionID="ses_d6454e598ffe37QvTqLesuvS02" state="cancelled" description="Inspect config"')],
           expectedFinish: "subagent_background_suppressed",
-          expectedText: "> **Background task** · `running`\n> Still running in the background.\n>\n> - `ses_d6454e598ffe37QvTqLesuvS02`",
+          expectedText: "> **Background task** · `running`\n> Still running in the background.\n>\n> - Inspect config",
         },
         {
           sessionID: "ses_q_cancelled_with_desc",
@@ -6250,7 +6349,7 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
             bgBlock('sessionID="ses_d6454e598ffe37QvTqLesuvS04" state="cancelled" description="Fix (parens) [b]"'),
           ],
           expectedFinish: "subagent_background_suppressed",
-          expectedText: "> **Background tasks** · `cancelled`\n> Cancelled earlier.\n>\n> - `ses_d6454e598ffe37QvTqLesuvS03`\n> - `ses_d6454e598ffe37QvTqLesuvS04`",
+          expectedText: "> **Background tasks** · `cancelled`\n> Cancelled earlier.\n>\n> - Trace auth flow\n> - Fix (parens) \\[b\\]",
         },
         {
           sessionID: "ses_q_cancelled_dedupe",
@@ -6260,14 +6359,14 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
             bgBlock('sessionID="ses_d6454e598ffe37QvTqLesuvS05" state="cancelled" description="Second ignored"'),
           ],
           expectedFinish: "subagent_background_suppressed",
-          expectedText: "> **Background task** · `cancelled`\n> Cancelled earlier.\n>\n> - `ses_d6454e598ffe37QvTqLesuvS05`",
+          expectedText: "> **Background task** · `cancelled`\n> Cancelled earlier.\n>\n> - Only once",
         },
         {
           sessionID: "ses_q_duplicate_with_desc",
           settled: ["ses_d6454e598ffe37QvTqLesuvS06"],
           messages: [bgBlock('sessionID="ses_d6454e598ffe37QvTqLesuvS06" state="completed" description="Already done"')],
           expectedFinish: "subagent_background_suppressed",
-          expectedText: "> **Background task** · `already shown`\n> Update was already shown above.\n>\n> - `ses_d6454e598ffe37QvTqLesuvS06`",
+          expectedText: "> **Background task** · `already shown`\n> Update was already shown above.\n>\n> - Already done",
         },
         {
           sessionID: "ses_q_without_description",
@@ -6539,7 +6638,7 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
       return result;
     };
 
-    const notice = "> **Antigravity** · `reloading`\n> Plugin is reloading; this session will resume automatically.";
+    const notice = "> **Antigravity** · `reloading`\n> Plugin is reloading. This session will resume automatically.";
 
     const emptyResolved = await runCase({});
     expect(emptyResolved.rawFinish).toBe("plugin_disposed");
@@ -6825,7 +6924,7 @@ describe("subagent restored context and suppressed background counts", () => {
       expect(finish?.finishReason?.unified).toBe("stop");
       expect(finish?.usage?.totalTokens ?? 0).toBe(0);
       expect(firstText).toContain("> **Background task** · `1 running`");
-      expect(firstText).toContain(`\`${childID}\``);
+      expect(firstText).toContain("> - explore: Trace auth flow");
       expect(state.ensureCalls).toBe(0);
       expect(sentPrompts.length).toBe(0);
       const liveSession = (bridge as any).sessions.get(parentID);
@@ -8081,7 +8180,7 @@ describe("OpenCode v2 permission rejection continuation", () => {
         expect(syntheticCalls[0].sessionID).toBe(sessionID);
         expect(syntheticCalls[0].delivery).toBe("queue");
         expect(syntheticCalls[0].resume).toBe(true);
-        expect(syntheticCalls[0].description).toBe("opencode-agy-client permission policy recovery");
+        expect(syntheticCalls[0].description).toBe("Antigravity permission policy recovery");
         expect(syntheticCalls[0].text).toContain("[OpenCode permission notice]");
         expect(syntheticCalls[0].text).toContain("denied edit");
         expect(syntheticCalls[0].text).toContain("Permission denied: edit");
@@ -8121,7 +8220,7 @@ describe("OpenCode v2 permission rejection continuation", () => {
       expect(r1.rawFinish).toBe("end_turn");
       expect(r1.text).toBe("Permission request was declined; continuing automatically with another approach.");
       expect(syntheticCalls).toHaveLength(1);
-      expect(syntheticCalls[0].description).toBe("opencode-agy-client permission feedback");
+      expect(syntheticCalls[0].description).toBe("Antigravity permission feedback");
       expect(syntheticCalls[0].text).toContain("The user rejected permission for action edit");
       expect(syntheticCalls[0].text).toContain("Use staging");
       expect(syntheticCalls[0].text).toContain("without performing the rejected action");
@@ -8279,11 +8378,11 @@ propTest(
       if (configuredNorm && pbtAuthKnownSet.has(configuredNorm)) {
         expected = { method: configuredNorm, source: "option" };
       } else {
-        if (configuredTrim) warning = `Unknown sign-in method "${configuredTrim}". Using saved Antigravity login.`;
+        if (configuredTrim) warning = `Unknown sign-in method "${configuredTrim}" in Antigravity Settings (supported: oauth-personal, gemini-api-key, agent-platform). Using saved Antigravity login.`;
         if (envNorm && pbtAuthKnownSet.has(envNorm)) {
           expected = { method: envNorm, source: "environment", ...(warning ? { warning } : {}) };
         } else {
-          if (envVal) warning ??= `Unknown sign-in method "${envVal}". Using saved Antigravity login.`;
+          if (envVal) warning ??= `Unknown sign-in method "${envVal}" in ANTIGRAVITY_ACP_AUTH_METHOD (supported: oauth-personal, gemini-api-key, agent-platform). Using saved Antigravity login.`;
           expected = { source: "cached-login", ...(warning ? { warning } : {}) };
         }
       }
@@ -8543,7 +8642,7 @@ propTest(
         expect(out).toBe(text);
       } else {
         expect(out.length).toBeLessThanOrEqual(65_536);
-        const m = /\n\.\.\.\[truncated (\d+) chars by agy-client at 65536 chars\]\.\.\.\n/.exec(out);
+        const m = /\n\.\.\.\[truncated (\d+) chars at 65536-char limit\]\.\.\.\n/.exec(out);
         expect(m).not.toBeNull();
         const omitted = Number(m![1]);
         const head = out.slice(0, m!.index);
@@ -8918,7 +9017,7 @@ describe("parallel permissions and restart resume safety", () => {
       expect(replies).toHaveLength(1);
       expect(replies[0]!.requestID).toBe(pendingRequests[0]!.id);
       expect(replies[0]!.decision).toBe("reject");
-      expect(replies[0]!.message).toBe("Permission request timed out");
+      expect(replies[0]!.message).toBe("Permission request timed out. Send your message again to retry.");
       expect((bridge as any).pendingPermissions.size).toBe(1);
 
       let secondSettled = false;
@@ -9293,7 +9392,7 @@ describe("pre-cap scrubbing margin and head/tail retention", () => {
     expect(formatted).toContain("[REDACTED]");
     expect(formatted).not.toContain("PRIVATE KEY");
     expect(formatted).not.toContain("testkeymaterial");
-    expect(formatted).toMatch(/\n\.\.\.\[truncated \d+ chars by agy-client at 65536 chars\]\.\.\.\n/);
+    expect(formatted).toMatch(/\n\.\.\.\[truncated \d+ chars at 65536-char limit\]\.\.\.\n/);
   });
 
   test("formatCodeModeToolOutput emits compact JSON and skips pretty JSON stringify on payloads already exceeding TOOL_OUTPUT_MAX_CHARS", () => {
@@ -10618,7 +10717,9 @@ describe("core parity regressions", () => {
       },
     }), async (bridge) => {
       const res = await bridge.compactSession("ses_compact_cd_arg", { modelID: "gemini-4-neon" });
-      expect(res).toEqual({ compacted: false, summary: "" });
+      expect(res.compacted).toBe(false);
+      expect(res.summary).toBe("");
+      expect(res.reason).toMatch(/^Antigravity Gemini quota cooldown is active \((?:9m \d+s|10m) left\) \(RESOURCE_EXHAUSTED \(code 429\)\)\. Switch to another model group or switch accounts with \/connect\.$/);
       expect(spawnCount).toBe(0);
       expect(promptCount).toBe(0);
     });
@@ -10650,7 +10751,9 @@ describe("core parity regressions", () => {
       createProc: makeResumeProc("acp_compact_cd_resume", () => { promptCount += 1; }),
     }), async (bridge) => {
       const blockedRes = await bridge.compactSession("ses_compact_cd_resume");
-      expect(blockedRes).toEqual({ compacted: false, summary: "" });
+      expect(blockedRes.compacted).toBe(false);
+      expect(blockedRes.summary).toBe("");
+      expect(blockedRes.reason).toMatch(/^Antigravity Gemini quota cooldown is active \((?:9m \d+s|10m) left\) \(RESOURCE_EXHAUSTED \(code 429\)\)\. Switch to another model group or switch accounts with \/connect\.$/);
       expect(promptCount).toBe(0);
     });
 
@@ -10848,7 +10951,7 @@ describe("core parity regressions", () => {
       expect(secondProcPrompts).toBe(0);
       expect(summary.unifiedFinish).toBe("stop");
       expect(summary.rawFinish).toBe("model_select_failed");
-      expect(summary.text).toContain("Failed to select Antigravity model");
+      expect(summary.text).toContain("Could not select Antigravity model");
       expect(summary.text).toContain("model unavailable on revival");
       const sess = (bridge as Loose).sessions.get("ses_revival_model_fail");
       expect(sess?.activeTurn).toBeUndefined();
@@ -11354,7 +11457,7 @@ describe("session bridge regression fixes (#3 #7 #17 #18 #19)", () => {
         await bridge.waitForCatalogProbe();
         await bridge.checkGlobalBlockState();
         expect(b.lastAuthIdentity).toBe("conn:acct-a:oauth-personal");
-        expect(bridge.getModelBlockReason("gemini-4-neon")).toContain("gemini");
+        expect(bridge.getModelBlockReason("gemini-4-neon")).toContain("Antigravity Gemini rate-limit cooldown is active");
         expect((await storage.get("opencode-agy-client:cooldowns:v1") as { gemini?: unknown } | undefined)?.gemini).toBeDefined();
     });
   });
@@ -12298,7 +12401,7 @@ describe("session bridge regression fixes (#3 #7 #17 #18 #19)", () => {
       expect(await pendingPerm).toEqual({ outcome: "cancelled" });
       expect(syntheticCalls.some((call) => call?.sessionID === "ses_core_procexit" && call?.text === "[opencode-agy-client:batch-flush]")).toBe(true);
       for (let i = 0; i < 20 && replies.length === 0; i += 1) await new Promise((resolve) => setTimeout(resolve, 1));
-      expect(replies).toEqual([{ sessionID: "ses_core_procexit", requestID: "req-owned", decision: "reject", message: "Antigravity process exited" }]);
+      expect(replies).toEqual([{ sessionID: "ses_core_procexit", requestID: "req-owned", decision: "reject", message: "Antigravity stopped unexpectedly. Send your message again to continue." }]);
     });
   });
 
