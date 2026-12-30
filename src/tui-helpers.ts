@@ -187,20 +187,19 @@ export function hasOpencodeQuotaPlugin(plugins: unknown): boolean {
   });
 }
 
-export const shouldShowQuotaIndicator = (mode: "auto" | boolean, quotaPluginActive: boolean): boolean =>
-  mode === "auto" ? !quotaPluginActive : mode;
-
-function parseResetTiming(entry: QuotaEntryLike, nowMs: number): { readonly iso?: string; readonly resetMs: number; readonly diffMin: number } {
-  const iso = optStr(entry.resetTimeIso);
-  const resetMs = iso ? Date.parse(iso) : Number.NaN;
+export const shouldShowQuotaIndicator = (mode: "auto" | boolean, quotaPluginActive: boolean): boolean => (mode === "auto" ? !quotaPluginActive : mode);
+export interface QuotaPaceAssessment { readonly level: QuotaBadgeLevel; readonly mode: "pace" | "static"; readonly expectedPct?: number; readonly delta?: number; readonly summary: string; readonly tooltip: string; }
+export interface QuotaRowTiming { readonly iso?: string; readonly resetMs: number; readonly diffMin: number; readonly level: QuotaBadgeLevel; readonly pace: QuotaPaceAssessment; readonly badgeReset: string; readonly resetCell: string; readonly sidebarResetCell: string; }
+const parseResetTiming = (entry: QuotaEntryLike | undefined, nowMs: number) => {
+  const iso = optStr(entry?.resetTimeIso), resetMs = iso ? Date.parse(iso) : Number.NaN;
   return { ...(iso !== undefined ? { iso } : {}), resetMs, diffMin: Math.floor((resetMs - nowMs) / 60_000) };
-}
-
+};
+const formatBadgeResetFromTiming = (t: { readonly resetMs: number; readonly diffMin: number }, roundedPct: number): string =>
+  roundedPct >= 100 || !Number.isFinite(t.resetMs) ? "" : t.diffMin <= 0 ? " · now" : ` · ${formatDurationMinutes(t.diffMin)}`;
+const formatResetCellFromTiming = (t: { readonly iso?: string; readonly resetMs: number; readonly diffMin: number }, roundedPct: number, prefix = "resets in"): string =>
+  t.iso === undefined ? (roundedPct >= 100 ? "full" : "") : !Number.isFinite(t.resetMs) ? t.iso : t.diffMin <= 0 ? "resetting" : `${prefix} ${formatDurationMinutes(t.diffMin, " ")}`;
 export function formatBadgeReset(entry: QuotaEntryLike, roundedPct: number, nowMs: number): string {
-  if (roundedPct >= 100) return "";
-  const t = parseResetTiming(entry, nowMs);
-  if (!Number.isFinite(t.resetMs)) return "";
-  return t.diffMin <= 0 ? " · now" : ` · ${formatDurationMinutes(t.diffMin)}`;
+  return formatBadgeResetFromTiming(parseResetTiming(entry, nowMs), roundedPct);
 }
 
 export type QuotaModelClass = "claude-gpt" | "gemini" | "other";
@@ -210,48 +209,25 @@ export function classifyQuotaModel(modelID?: string): QuotaModelClass {
   return id.includes("claude") || id.includes("gpt") ? "claude-gpt" : id.includes("gemini") || id.includes("orchestrator") ? "gemini" : "other";
 }
 
-export function selectLowestQuotaEntry(
-  entries: readonly QuotaEntryLike[],
-  classKey: QuotaModelClass,
-  normalized?: ReturnType<typeof normalizeQuotaEntries>,
-): ReturnType<typeof normalizeQuotaEntries>[number] | undefined {
-  const pattern = classKey === "claude-gpt" ? /claude|gpt/i : classKey === "gemini" ? /gemini/i : undefined;
-  const all = normalized ?? normalizeQuotaEntries(entries);
-  let selected = all;
-  if (pattern) {
-    const filtered = all.filter((item) => pattern.test(`${item.entry.label ?? ""} ${item.entry.name ?? ""}`));
-    if (filtered.length > 0) selected = filtered;
-  }
-  return selected.reduce<ReturnType<typeof normalizeQuotaEntries>[number] | undefined>(
-    (best, cur) => (!best || cur.remaining < best.remaining ? cur : best), undefined,
-  );
+export function selectLowestQuotaEntry(entries: readonly QuotaEntryLike[], classKey: QuotaModelClass, normalized?: ReturnType<typeof normalizeQuotaEntries>): ReturnType<typeof normalizeQuotaEntries>[number] | undefined {
+  const pattern = classKey === "claude-gpt" ? /claude|gpt/i : classKey === "gemini" ? /gemini/i : undefined, all = normalized ?? normalizeQuotaEntries(entries);
+  const filtered = pattern ? all.filter((item) => pattern.test(`${item.entry.label ?? ""} ${item.entry.name ?? ""}`)) : [];
+  return (filtered.length > 0 ? filtered : all).reduce<ReturnType<typeof normalizeQuotaEntries>[number] | undefined>((best, cur) => (!best || cur.remaining < best.remaining ? cur : best), undefined);
 }
-
-function resolveQuotaWindow(entry?: QuotaEntryLike): { readonly windowMs: number } | undefined {
+const resolveQuotaWindow = (entry?: QuotaEntryLike): { readonly windowMs: number } | undefined => {
   const text = `${entry?.label ?? ""} ${entry?.name ?? ""}`;
   if (/\b5\s*h(?:our)?s?\b|five\s*hour/i.test(text)) return { windowMs: 5 * 60 * 60 * 1000 };
-  if (/\bweek(?:ly)?\b|\b7\s*d(?:ays?)?\b/i.test(text)) return { windowMs: 7 * 24 * 60 * 60 * 1000 };
-  return undefined;
-}
+  return /\bweek(?:ly)?\b|\b7\s*d(?:ays?)?\b/i.test(text) ? { windowMs: 7 * 24 * 60 * 60 * 1000 } : undefined;
+};
 
-interface QuotaPaceAssessment {
-  readonly level: QuotaBadgeLevel;
-  readonly mode: "pace" | "static";
-  readonly expectedPct?: number;
-  readonly delta?: number;
-  readonly summary: string;
-  readonly tooltip: string;
-}
-
-export function describeQuotaPace(pct: number, entry?: QuotaEntryLike, nowMs = Date.now()): QuotaPaceAssessment {
+export function describeQuotaPace(pct: number, entry?: QuotaEntryLike, nowMs = Date.now(), timing = parseResetTiming(entry, nowMs)): QuotaPaceAssessment {
   const label = entry?.label?.trim() || entry?.name?.trim() || "Quota";
   let level: QuotaBadgeLevel = pct <= 15 ? "low" : pct <= 35 ? "warn" : "ok";
   let mode: QuotaPaceAssessment["mode"] = "static";
   let expectedPct: number | undefined, delta: number | undefined;
   let summary = "", tooltip = "";
   const win = entry ? resolveQuotaWindow(entry) : undefined;
-  const iso = entry ? optStr(entry.resetTimeIso) : undefined;
-  const resetMs = iso ? Date.parse(iso) : Number.NaN;
+  const resetMs = timing.resetMs;
   const head = `${label}: ${pct}% left`;
   if (win && Number.isFinite(resetMs)) {
     mode = "pace";
@@ -287,14 +263,14 @@ export function describeQuotaPace(pct: number, entry?: QuotaEntryLike, nowMs = D
   return { level, mode, ...(expectedPct !== undefined ? { expectedPct } : {}), ...(delta !== undefined ? { delta } : {}), summary, tooltip };
 }
 
-export function quotaLevel(pct: number, entry?: QuotaEntryLike, nowMs = Date.now()): QuotaBadgeLevel {
-  return describeQuotaPace(pct, entry, nowMs).level;
+export function quotaLevel(pct: number, entry?: QuotaEntryLike, nowMs = Date.now()): QuotaBadgeLevel { return describeQuotaPace(pct, entry, nowMs).level; }
+/** Parses reset timing and computes pace/levels once for a single quota entry. */
+export function assessQuotaRow(entry: QuotaEntryLike | undefined, roundedPct: number, nowMs: number): QuotaRowTiming {
+  const timing = parseResetTiming(entry, nowMs), pace = describeQuotaPace(roundedPct, entry, nowMs, timing);
+  return { ...timing, level: pace.level, pace, badgeReset: formatBadgeResetFromTiming(timing, roundedPct), resetCell: formatResetCellFromTiming(timing, roundedPct), sidebarResetCell: formatResetCellFromTiming(timing, roundedPct, "in") };
 }
 
-const buildBarCells = (pct: number, cells: number) => {
-  const n = Math.max(0, Math.min(cells, Math.round((pct / 100) * cells)));
-  return { filled: "█".repeat(n), empty: "░".repeat(cells - n) };
-};
+const buildBarCells = (pct: number, cells: number) => { const n = Math.max(0, Math.min(cells, Math.round((pct / 100) * cells))); return { filled: "█".repeat(n), empty: "░".repeat(cells - n) }; };
 
 export function normalizeQuotaEntries(entries: readonly QuotaEntryLike[] | undefined) {
   if (!Array.isArray(entries)) return [];
@@ -302,9 +278,7 @@ export function normalizeQuotaEntries(entries: readonly QuotaEntryLike[] | undef
   for (let index = 0; index < entries.length; index += 1) {
     const entry = entries[index];
     if (!entry || typeof entry.percentRemaining !== "number" || !Number.isFinite(entry.percentRemaining)) continue;
-    const remaining = Math.min(100, Math.max(0, entry.percentRemaining));
-    const name = entry.name?.trim();
-    const label = entry.label?.trim() || name || "Quota";
+    const remaining = Math.min(100, Math.max(0, entry.percentRemaining)), name = entry.name?.trim(), label = entry.label?.trim() || name || "Quota";
     out.push({ index, key: `${name || label}#${index}`, label, pct: Math.round(remaining), remaining, entry });
   }
   return out;
@@ -315,57 +289,41 @@ export function resolveActiveBlockForBadge(alertInput: { readonly block?: AgyBlo
   const block = alertInput.block;
   if (block?.kind === "tos_disabled") return { kind: "tos_disabled" };
   if (block?.kind === "cooldown") return isBlockActive(block, nowMs) ? { kind: "cooldown", ...(block.untilMs !== undefined ? { untilMs: block.untilMs } : {}) } : undefined;
-  const raw = typeof alertInput.alert === "string" ? normalizeSingleLine(alertInput.alert) : "";
-  const severity = raw ? classifyAlertText(raw) : "other";
+  const raw = typeof alertInput.alert === "string" ? normalizeSingleLine(alertInput.alert) : "", severity = raw ? classifyAlertText(raw) : "other";
   return severity === "other" ? undefined : { kind: severity };
 }
 
 export function formatQuotaBadge(
-  entries: readonly QuotaEntryLike[],
-  modelID?: string,
-  nowMs = Date.now(),
+  entries: readonly QuotaEntryLike[], modelID?: string, nowMs = Date.now(),
   alertInput?: { readonly block?: AgyBlockState; readonly alert?: string },
   options?: { readonly activeBlock?: ReturnType<typeof resolveActiveBlockForBadge>; readonly normalizedEntries?: ReturnType<typeof normalizeQuotaEntries> },
 ): QuotaBadgeView | undefined {
-  const active = options && Object.prototype.hasOwnProperty.call(options, "activeBlock")
-    ? options.activeBlock
-    : resolveActiveBlockForBadge(alertInput, nowMs);
-  if (active) {
-    return active.kind === "tos_disabled"
-      ? { prefix: "AGY", filled: "", empty: "", pctText: " disabled", resetText: "", level: "low", isAlert: true }
-      : { prefix: "AGY", filled: "", empty: "", pctText: " paused", resetText: formatCompactCooldown(active.untilMs, nowMs), level: "warn", isAlert: true };
-  }
+  const active = options && Object.prototype.hasOwnProperty.call(options, "activeBlock") ? options.activeBlock : resolveActiveBlockForBadge(alertInput, nowMs);
+  if (active) return active.kind === "tos_disabled"
+    ? { prefix: "AGY", filled: "", empty: "", pctText: " disabled", resetText: "", level: "low", isAlert: true }
+    : { prefix: "AGY", filled: "", empty: "", pctText: " paused", resetText: formatCompactCooldown(active.untilMs, nowMs), level: "warn", isAlert: true };
   const lowest = selectLowestQuotaEntry(Array.isArray(entries) ? entries : [], classifyQuotaModel(modelID), options?.normalizedEntries);
-  return lowest
-    ? { prefix: "AGY ", ...buildBarCells(lowest.pct, 5), pctText: ` ${lowest.pct}%`, resetText: formatBadgeReset(lowest.entry, lowest.pct, nowMs), level: quotaLevel(lowest.pct, lowest.entry, nowMs) }
-    : undefined;
+  if (!lowest) return undefined;
+  const row = assessQuotaRow(lowest.entry, lowest.pct, nowMs);
+  return { prefix: "AGY ", ...buildBarCells(lowest.pct, 5), pctText: ` ${lowest.pct}%`, resetText: row.badgeReset, level: row.level };
 }
 
 /** Compacts a quota badge for narrow terminals: shed the reset suffix below 64 columns and the prefix below 44. */
 export function compactQuotaBadgeForWidth<T extends QuotaBadgeView>(badge: T, terminalWidth: number | undefined): T {
   if (!badge || typeof terminalWidth !== "number" || !Number.isFinite(terminalWidth) || terminalWidth >= 64) return badge;
-  if (terminalWidth < 44) return { ...badge, prefix: "", resetText: "" };
-  return { ...badge, resetText: "" };
-}
-
-function formatResetCell(entry: QuotaEntryLike, roundedPct: number, nowMs: number, prefix = "resets in"): string {
-  const t = parseResetTiming(entry, nowMs);
-  if (t.iso === undefined) return roundedPct >= 100 ? "full" : "";
-  if (!Number.isFinite(t.resetMs)) return t.iso;
-  return t.diffMin <= 0 ? "resetting" : `${prefix} ${formatDurationMinutes(t.diffMin, " ")}`;
+  return terminalWidth < 44 ? { ...badge, prefix: "", resetText: "" } : { ...badge, resetText: "" };
 }
 
 export const formatDialogCloseTitle = (title: string): string => title.trim() ? `Close ${title.trim().toLowerCase()}` : "Close dialog";
 
 export function formatQuotaDialogMessage(entries: readonly QuotaEntryLike[], fallbackText?: string, nowMs = Date.now()): string {
   const rows = normalizeQuotaEntries(entries).map((item) => {
-    const { filled, empty } = buildBarCells(item.pct, 10);
-    return { label: item.label, bar: `${filled}${empty}`, pct: `${item.pct}%`, reset: formatResetCell(item.entry, item.pct, nowMs), pace: describeQuotaPace(item.pct, item.entry, nowMs).summary };
+    const { filled, empty } = buildBarCells(item.pct, 10), row = assessQuotaRow(item.entry, item.pct, nowMs);
+    return { label: item.label, bar: `${filled}${empty}`, pct: `${item.pct}%`, reset: row.resetCell, pace: row.pace.summary };
   });
   if (rows.length === 0) return fallbackText?.trim() || "No Antigravity quota data available.";
   const width = Math.max(...rows.map((r) => r.label.length));
-  const tableLines = rows.map((r) => `${r.label.padEnd(width)}  ${r.bar}  ${r.pct.padStart(4)}${r.reset ? `  ${r.reset}` : ""}${r.pace && r.pace !== r.reset ? `  ·  ${r.pace}` : ""}`);
-  return tableLines.join("\n");
+  return rows.map((r) => `${r.label.padEnd(width)}  ${r.bar}  ${r.pct.padStart(4)}${r.reset ? `  ${r.reset}` : ""}${r.pace && r.pace !== r.reset ? `  ·  ${r.pace}` : ""}`).join("\n");
 }
 
 export function truncateText(text: string, maxLength = 160): string {
@@ -379,24 +337,19 @@ export function truncateText(text: string, maxLength = 160): string {
 }
 
 export function formatSidebarAlert(rawAlert?: string, block?: AgyBlockState, nowMs = Date.now()): QuotaSidebarAlert | undefined {
-  if (block?.kind === "tos_disabled") {
-    const line = normalizeSingleLine(block.message ?? "") || normalizeSingleLine(rawAlert ?? "") || TOS_DISABLED_MESSAGE;
-    return line ? { level: "low", text: truncateText(line) } : undefined;
-  }
+  const raw = typeof rawAlert === "string" ? normalizeSingleLine(rawAlert) : "";
+  if (block?.kind === "tos_disabled") { const line = normalizeSingleLine(block.message ?? "") || raw || TOS_DISABLED_MESSAGE; return line ? { level: "low", text: truncateText(line) } : undefined; }
   if (block?.kind === "cooldown") {
     if (!isBlockActive(block, nowMs)) return undefined;
-    const line = normalizeSingleLine(block.message ?? "") || normalizeSingleLine(rawAlert ?? "") || "Antigravity cooldown active.";
+    const line = normalizeSingleLine(block.message ?? "") || raw || "Antigravity cooldown active.";
     return line ? { level: "warn", text: truncateText(line) } : undefined;
   }
-  const line = typeof rawAlert === "string" ? normalizeSingleLine(rawAlert) : "";
-  return line ? { level: classifyAlertText(line) === "cooldown" ? "warn" : "low", text: truncateText(line) } : undefined;
+  return raw ? { level: classifyAlertText(raw) === "cooldown" ? "warn" : "low", text: truncateText(raw) } : undefined;
 }
 
 export function formatQuotaSidebar(entries: readonly QuotaEntryLike[], options?: { readonly alert?: string; readonly block?: AgyBlockState; readonly nowMs?: number }): QuotaSidebarView | undefined {
   const nowMs = options?.nowMs ?? Date.now();
-  const rows: QuotaSidebarRow[] = normalizeQuotaEntries(entries).map((item) => ({
-    key: item.key, label: item.label, ...buildBarCells(item.pct, 24), pct: item.pct, pctText: `${item.pct}%`, resetText: formatResetCell(item.entry, item.pct, nowMs, "in"), level: quotaLevel(item.pct, item.entry, nowMs),
-  }));
+  const rows: QuotaSidebarRow[] = normalizeQuotaEntries(entries).map((item) => { const row = assessQuotaRow(item.entry, item.pct, nowMs); return { key: item.key, label: item.label, ...buildBarCells(item.pct, 24), pct: item.pct, pctText: `${item.pct}%`, resetText: row.sidebarResetCell, level: row.level }; });
   const alert = formatSidebarAlert(options?.alert, options?.block, nowMs);
   return rows.length > 0 || alert ? { title: "Antigravity Quota", rows, ...(alert ? { alert } : {}) } : undefined;
 }
@@ -404,19 +357,8 @@ export function formatQuotaSidebar(entries: readonly QuotaEntryLike[], options?:
 type ComposerTopBannerKind = "blocked" | "refresh" | "update";
 type ComposerTopBannerLevel = "warn" | "low" | "info";
 
-export interface ComposerTopBannerView {
-  readonly kind: ComposerTopBannerKind;
-  readonly text: string;
-  readonly level: ComposerTopBannerLevel;
-}
-
-interface ComposerTopBannerInput {
-  readonly blocked?: boolean;
-  readonly requiresRefresh?: boolean;
-  readonly updateAvailable?: boolean;
-  readonly alertText?: string;
-  readonly level?: "warn" | "low";
-}
+export interface ComposerTopBannerView { readonly kind: ComposerTopBannerKind; readonly text: string; readonly level: ComposerTopBannerLevel; }
+interface ComposerTopBannerInput { readonly blocked?: boolean; readonly requiresRefresh?: boolean; readonly updateAvailable?: boolean; readonly alertText?: string; readonly level?: "warn" | "low"; }
 
 const COMPOSER_BANNER_MAX_LENGTH = 160;
 
@@ -806,15 +748,15 @@ const resolveQuotaBridgePortState = (info: AgyQuotaBridgePortInfo) =>
   info.readOnly ? ("env" as const) : info.source === "storage" ? ("stored" as const) : ("auto" as const);
 
 function formatQuotaBridgeStatusDescription(field: "token" | "port", state: "env" | "stored" | "auto", surface: "tui" | "gui", detail: { readonly masked?: string; readonly configured?: boolean; readonly port?: number } = {}): string {
-  const gui = surface === "gui";
+  const gui = surface === "gui", lock = (envVar: string, extra: string) => `Read-only. Set by ${envVar}${extra}. Remove that variable to edit it here.`;
   if (field === "token") {
-    const masked = gui && detail.masked ? ` (${detail.masked})` : "";
-    if (state === "env") return gui ? `Read-only. Set by ${QUOTA_BRIDGE_TOKEN_ENV}${masked}. Remove that variable to edit it here.` : `Read-only. Set by ${QUOTA_BRIDGE_TOKEN_ENV}. Remove that variable to edit it here.`;
-    if (state === "stored" && (!gui || detail.configured === true)) return gui ? `Using a saved token${masked}. Enter ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH}+ characters to replace it, or click Clear.` : `Using a saved token. Press Enter to replace it (${QUOTA_BRIDGE_TOKEN_MIN_LENGTH}+ characters) or clear it below.`;
-    return gui ? `Using a temporary session token. Enter ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH}+ characters to set a fixed token.` : `Using a temporary session token. Press Enter to set a fixed token (${QUOTA_BRIDGE_TOKEN_MIN_LENGTH}+ characters).`;
+    const masked = gui && detail.masked ? ` (${detail.masked})` : "", min = QUOTA_BRIDGE_TOKEN_MIN_LENGTH;
+    if (state === "env") return lock(QUOTA_BRIDGE_TOKEN_ENV, masked);
+    if (state === "stored" && (!gui || detail.configured === true)) return gui ? `Using a saved token${masked}. Enter ${min}+ characters to replace it, or click Clear.` : `Using a saved token. Press Enter to replace it (${min}+ characters) or clear it below.`;
+    return gui ? `Using a temporary session token. Enter ${min}+ characters to set a fixed token.` : `Using a temporary session token. Press Enter to set a fixed token (${min}+ characters).`;
   }
   const shownPort = typeof detail.port === "number" && detail.port > 0 ? String(detail.port) : "Auto";
-  if (state === "env") return gui ? `Read-only. Set by ${QUOTA_BRIDGE_PORT_ENV} (${shownPort}). Remove that variable to edit it here.` : `Read-only. Set by ${QUOTA_BRIDGE_PORT_ENV}. Remove that variable to edit it here.`;
+  if (state === "env") return lock(QUOTA_BRIDGE_PORT_ENV, gui ? ` (${shownPort})` : "");
   if (state === "stored") return gui ? `Using fixed localhost port ${shownPort}. Enter 1 to 65535 to change it, or save an empty box for an automatic port.` : "Using a saved port. Press Enter to change it (1 to 65535), or submit empty for an automatic port.";
   return gui ? "Using an automatic localhost port. Enter 1 to 65535 to set a fixed port." : "Using an automatic localhost port. Press Enter to set a fixed port (1 to 65535).";
 }
@@ -909,7 +851,7 @@ interface RuneSettingsControlSpec<Id extends string = string> {
   readonly read: (e: AgyEffectiveSettings) => any; readonly readSelect?: (e: AgyEffectiveSettings) => string; readonly patch: (next: any) => AgyUpdateSettingsInput; readonly patchSelect?: (value: string) => AgyUpdateSettingsInput; readonly toastMessage?: (next: boolean) => string;
 }
 interface AgySettingsControlSpec extends RuneSettingsControlSpec {
-  readonly rowId: SettingsRowId; readonly tuiLabel: string; readonly keywords: string; readonly searchDesc?: string; readonly overridden: (o: AgySettingsOverrides) => boolean; readonly formatTuiValue?: (e: AgyEffectiveSettings) => string;
+  readonly rowId: SettingsRowId; readonly tuiLabel: string; readonly searchDesc?: string; readonly overridden: (o: AgySettingsOverrides) => boolean; readonly formatTuiValue?: (e: AgyEffectiveSettings) => string;
 }
 
 export function describeAgyControlValue(spec: Pick<AgySettingsControlSpec, "kind" | "options" | "readSelect" | "description">, effective: AgyEffectiveSettings): string {
@@ -947,25 +889,25 @@ export const RUNE_SETTINGS_CONTROL_ROWS = [
 ] as const satisfies readonly RuneSettingsControlSpec[];
 
 type RuneSettingsControlId = (typeof RUNE_SETTINGS_CONTROL_ROWS)[number]["id"];
-type TuiControlMeta = { readonly rowId: SettingsRowId; readonly keywords: string; readonly searchDesc?: string; readonly formatTuiValue?: (e: AgyEffectiveSettings) => string };
+type TuiControlMeta = { readonly rowId: SettingsRowId; readonly searchDesc?: string; readonly formatTuiValue?: (e: AgyEffectiveSettings) => string };
 const TUI_CONTROL_META: Record<RuneSettingsControlId, TuiControlMeta> = {
-  "agy-gui-quota-pill": { rowId: "gui.quotaPill", keywords: "antigravity agy gui desktop quota pill composer badge auto always off", formatTuiValue: (e) => formatGuiQuotaPillLabel(e.gui.quotaPill) },
-  "agy-gui-commands": { rowId: "gui.commands", keywords: "antigravity agy gui desktop commands palette" },
-  "agy-tui-quota-indicator": { rowId: "tui.quotaIndicator", keywords: "antigravity agy tui quota indicator footer badge auto", formatTuiValue: (e) => formatQuotaIndicatorLabel(e.tui.quotaIndicator) },
-  "agy-tui-sidebar": { rowId: "tui.sidebar", keywords: "antigravity agy tui sidebar quota panel" },
-  "agy-tui-commands": { rowId: "tui.commands", keywords: "antigravity agy tui commands palette" },
-  "agy-updates-auto-check": { rowId: "updates.autoCheck", keywords: "antigravity agy updates auto check 24h npm" },
-  "agy-bridge-code-mode": { rowId: "codeMode.enabled", keywords: "antigravity agy bridge codemode code mode mcp servers allow deny", searchDesc: "Allow Antigravity to run Code Mode scripts with OpenCode tools" },
-  "agy-bridge-skills": { rowId: "skills", keywords: "antigravity agy bridge skills opencode-skill mcp" },
-  "agy-bridge-worktrees": { rowId: "worktrees", keywords: "antigravity agy bridge worktrees git opencode-worktree mcp" },
-  "agy-bridge-auth-method": { rowId: "authMethod", keywords: "antigravity agy auth authentication oauth gemini-api-key agent-platform", formatTuiValue: (e) => formatAuthMethodLabel(e.authMethod) },
-  "agy-mcp-forward-enabled": { rowId: "mcpForward.enabled", keywords: "antigravity agy mcpForward mcp forwarding allow deny acp" },
-  "agy-quota-bridge-enabled": { rowId: "quotaBridge.enabled", keywords: "antigravity agy quotaBridge quota bridge http opencode-quota" },
+  "agy-gui-quota-pill": { rowId: "gui.quotaPill", formatTuiValue: (e) => formatGuiQuotaPillLabel(e.gui.quotaPill) },
+  "agy-gui-commands": { rowId: "gui.commands" },
+  "agy-tui-quota-indicator": { rowId: "tui.quotaIndicator", formatTuiValue: (e) => formatQuotaIndicatorLabel(e.tui.quotaIndicator) },
+  "agy-tui-sidebar": { rowId: "tui.sidebar" },
+  "agy-tui-commands": { rowId: "tui.commands" },
+  "agy-updates-auto-check": { rowId: "updates.autoCheck" },
+  "agy-bridge-code-mode": { rowId: "codeMode.enabled", searchDesc: "Allow Antigravity to run Code Mode scripts with OpenCode tools" },
+  "agy-bridge-skills": { rowId: "skills" },
+  "agy-bridge-worktrees": { rowId: "worktrees" },
+  "agy-bridge-auth-method": { rowId: "authMethod", formatTuiValue: (e) => formatAuthMethodLabel(e.authMethod) },
+  "agy-mcp-forward-enabled": { rowId: "mcpForward.enabled" },
+  "agy-quota-bridge-enabled": { rowId: "quotaBridge.enabled" },
 };
 
 export const AGY_SETTINGS_CONTROL_ROWS: readonly AgySettingsControlSpec[] = /* @__PURE__ */ RUNE_SETTINGS_CONTROL_ROWS.map((row) => {
   const meta = TUI_CONTROL_META[row.id];
-  return { ...row, rowId: meta.rowId, tuiLabel: row.title, keywords: meta.keywords, overridden: (o: AgySettingsOverrides) => getRowValue(o, meta.rowId) !== undefined, ...(meta.searchDesc !== undefined ? { searchDesc: meta.searchDesc } : {}), ...(meta.formatTuiValue ? { formatTuiValue: meta.formatTuiValue } : {}) };
+  return { ...row, rowId: meta.rowId, tuiLabel: row.title, overridden: (o: AgySettingsOverrides) => getRowValue(o, meta.rowId) !== undefined, ...(meta.searchDesc !== undefined ? { searchDesc: meta.searchDesc } : {}), ...(meta.formatTuiValue ? { formatTuiValue: meta.formatTuiValue } : {}) };
 });
 
 let cachedControlByRowId: Map<SettingsRowId, AgySettingsControlSpec> | undefined;

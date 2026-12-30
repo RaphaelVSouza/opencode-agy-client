@@ -5,9 +5,9 @@
 import { type AgyAvailableMcpServer, type AgyGuiQuotaPillSetting, type AgyQuotaBridgePortInfo, type AgyQuotaBridgeTokenInfo } from "./rpc.js";
 import { AGY_RPC_ID } from "./rpc-events.js";
 import {
+  assessQuotaRow,
   buildMcpServerRowModels,
   classifyQuotaModel,
-  formatBadgeReset,
   formatCompactCooldown,
   formatQuotaBadge,
   formatQuotaBridgePortFieldStatus,
@@ -15,7 +15,6 @@ import {
   formatSidebarAlert,
   normalizeGuiQuotaPillSetting,
   normalizeQuotaEntries,
-  quotaLevel,
   resolveActiveBlockForBadge,
   selectLowestQuotaEntry,
   type AgyBlockState,
@@ -123,8 +122,9 @@ export function buildModelQuotaBadges(
     else {
       const lowest = selectLowestQuotaEntry(safeEntries, classKey, normalizedEntries);
       if (lowest) {
-        const label = `${lowest.pct}%${formatBadgeReset(lowest.entry, lowest.pct, effectiveNowMs)}`.trim();
-        if (label) result = { label, critical: quotaLevel(lowest.pct, lowest.entry, effectiveNowMs) === "low" };
+        const row = assessQuotaRow(lowest.entry, lowest.pct, effectiveNowMs);
+        const label = `${lowest.pct}%${row.badgeReset}`.trim();
+        if (label) result = { label, critical: row.level === "low" };
       }
     }
     classCache.set(classKey, result);

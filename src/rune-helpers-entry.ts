@@ -52,7 +52,7 @@ export {
   formatQuotaBridgeTokenDescription as describeQuotaBridgeToken,
 } from "./gui-helpers.js";
 import { computeComposerPillCapsule, type GuiComposerPillCapsuleInput, type GuiComposerPillInput } from "./gui-helpers.js";
-import { describeQuotaPace, extractHttpPluginErrorMessage, formatCompactCooldown, formatDurationMinutes, isRecord, normalizeQuotaEntries, type QuotaBadgeLevel } from "./tui-helpers.js";
+import { assessQuotaRow, extractHttpPluginErrorMessage, formatCompactCooldown, formatDurationMinutes, isRecord, normalizeQuotaEntries, type QuotaBadgeLevel } from "./tui-helpers.js";
 export { isRecord };
 
 export const defaultUtcOffsetSeconds = (ms: number): number => -new Date(ms).getTimezoneOffset() * 60;
@@ -154,13 +154,12 @@ export function buildComposerPillView(input: Omit<GuiComposerPillInput, "actions
   const infoRows = [
     ...(sidebarAlert ? [{ id: "alert", label: sidebarAlert.text, icon: sidebarAlert.level === "low" ? "circle-exclamation" : "warning", tone: sidebarAlert.level === "low" ? ("danger" as const) : ("warning" as const), ...(alertDetail ? { detail: alertDetail } : {}), kind: "info" as const }] : []),
     ...normalizedEntries.map((item) => {
-      const entry = item.entry, percent = item.pct;
-      const pace = entry ? describeQuotaPace(percent, entry, nowMs) : undefined, paceText = pace ? formatPillPaceText(pace.summary) : undefined;
-      const resetTimeIso = entry && percent < 100 && typeof entry.resetTimeIso === "string" ? entry.resetTimeIso : undefined;
-      const resetMs = resetTimeIso !== undefined ? Date.parse(resetTimeIso) : Number.NaN, remaining = resetTimeIso !== undefined ? formatCompactDuration(resetMs, nowMs) : undefined, hasValidReset = resetTimeIso !== undefined && Number.isFinite(resetMs);
-      const resetBrief = hasValidReset ? formatResetBrief(resetMs, nowMs, getOffset(resetMs), nowOffset, input.formatDate) : undefined;
+      const percent = item.pct, row = assessQuotaRow(item.entry, percent, nowMs), pace = row.pace;
+      const paceText = formatPillPaceText(pace.summary);
+      const resetMs = row.resetMs, remaining = percent < 100 ? formatCompactDuration(resetMs, nowMs) : undefined;
+      const resetBrief = percent < 100 && Number.isFinite(resetMs) ? formatResetBrief(resetMs, nowMs, getOffset(resetMs), nowOffset, input.formatDate) : undefined;
       const percentText = callFormatter(input.formatPercent, percent);
-      return { id: `bucket-${item.index}`, label: item.label, percent, ...(percentText !== undefined ? { percentText } : {}), color: quotaLevelToRuneColor(pace?.level ?? "ok"), kind: "info" as const, ...(pace ? { tooltip: pace.tooltip } : {}), ...(paceText && pace ? { paceText, paceLevel: pace.level } : {}), ...(remaining ? { remaining } : {}), ...(resetBrief ? { resetBrief } : {}) };
+      return { id: `bucket-${item.index}`, label: item.label, percent, ...(percentText !== undefined ? { percentText } : {}), color: quotaLevelToRuneColor(pace.level), kind: "info" as const, ...(pace ? { tooltip: pace.tooltip } : {}), ...(paceText && pace ? { paceText, paceLevel: pace.level } : {}), ...(remaining ? { remaining } : {}), ...(resetBrief ? { resetBrief } : {}) };
     }),
   ];
   const actionRows = input.actions ? [

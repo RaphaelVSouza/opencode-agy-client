@@ -2013,7 +2013,7 @@ describe("shared pure UI state helpers", () => {
 
   test("RUNE_SETTINGS_CONTROL_ROWS omits TUI-only fields while TUI controls stay intact", () => {
     expect(RUNE_SETTINGS_CONTROL_ROWS.length).toBeGreaterThan(0);
-    const tuiOnlyKeys = ["keywords", "searchDesc", "rowId", "overridden", "formatTuiValue", "tuiLabel"];
+    const tuiOnlyKeys = ["searchDesc", "rowId", "overridden", "formatTuiValue", "tuiLabel"];
     for (const row of RUNE_SETTINGS_CONTROL_ROWS) {
       for (const key of tuiOnlyKeys) expect(key in row).toBe(false);
       const tuiSpec = AGY_SETTINGS_CONTROL_ROWS.find((c) => c.id === row.id);

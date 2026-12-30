@@ -355,13 +355,16 @@ export default Plugin.define({
       void fetchQuota();
     }
 
+    const fetchServerSnapshot = (rpcOpts: ReturnType<typeof currentRpcOptions>) =>
+      Promise.all([rpc.status({}, rpcOpts).catch(() => undefined) as Promise<any>, rpc.getSettings({}, rpcOpts).catch(() => undefined)]);
+
     async function syncAfterReconnect(): Promise<void> {
       if (reconnectSyncInFlight || disposed) return;
       reconnectSyncInFlight = true;
       const startBlockStateVersion = blockStateVersion;
       try {
         const rpcOpts = currentRpcOptions(currentSessionID());
-        const [status, latestRaw] = await Promise.all([rpc.status({}, rpcOpts).catch(() => undefined), rpc.getSettings({}, rpcOpts).catch(() => undefined)]);
+        const [status, latestRaw] = await fetchServerSnapshot(rpcOpts);
         if (disposed) return;
         const latestSettings = parseSettingsSnapshot(latestRaw);
         if (latestSettings) applySettingsSnapshot(latestSettings);
@@ -901,10 +904,7 @@ export default Plugin.define({
       const quotaPluginPromise = tuiOpts().quotaIndicator !== false ? ensureQuotaPluginChecked() : Promise.resolve();
       const rpcOpts = currentRpcOptions();
       try {
-        const [status, settingsRaw] = await Promise.all([
-          rpc.status({}, rpcOpts).catch(() => undefined) as Promise<any>,
-          rpc.getSettings({}, rpcOpts).catch(() => undefined),
-        ]);
+        const [status, settingsRaw] = await fetchServerSnapshot(rpcOpts);
         if (disposed || seq !== hydrationSeq) return;
         const settings = parseSettingsSnapshot(settingsRaw);
         const settingsAdvanced = settingsVersion !== startSettingsVersion;
@@ -926,7 +926,7 @@ export default Plugin.define({
       } finally {
         if (!disposed && seq === hydrationSeq) {
           setHydrated(true);
-          if (!reconnectSyncInFlight) scheduleQuotaPoll();
+          if (!reconnectSyncInFlight && reconnectDebounceTimer === undefined) scheduleQuotaPoll();
         }
       }
       await quotaPluginPromise;
