@@ -67,7 +67,7 @@ function sortedSecretsFor(secrets) {
 export const PEM_TRIGGER_RE = /-----BEGIN/i;
 export const SECRET_ENV_KEY_RE = /(?:key|token|secret|pass|pwd|auth|credential|cookie|private|bearer|session)/i;
 const AUTH_HEADER_NAMES = "authorization|proxy-authorization|x-api-key|cookie|set-cookie";
-const SECRET_KEY_NAMES = "password|passwd|pwd|token|secret|api[-_]key|apikey|access[-_]key|private[-_]key|client[-_]secret|accessToken|clientSecret|privateKey|refreshToken|authToken|secretKey|accessKey|[A-Z0-9_-]+[-_](?:KEY|TOKEN|SECRET|PASSWORD)";
+const SECRET_KEY_NAMES = "password|passwd|pwd|pass|token|secret|api[-_]key|apikey|access[-_]key|private[-_]key|client[-_]secret|accessToken|clientSecret|privateKey|refreshToken|authToken|secretKey|accessKey|[A-Z0-9_-]+[-_](?:KEY|TOKEN|SECRET|PASSWORD|PASS)";
 const BEARER_TRIGGER_RE = /\bBearer\s/i;
 const AUTH_HEADER_TRIGGER_RE = new RegExp(String.raw`\b(?:${AUTH_HEADER_NAMES})\s*:`, "i");
 const KEY_VALUE_TRIGGER_RE = new RegExp(String.raw`\b(?:${SECRET_KEY_NAMES})["']?\s*[:=]`, "i");
@@ -93,7 +93,7 @@ const NON_PUNCT_TRIGGER_RE = new RegExp(`-----[Bb][Ee][Gg][Ii][Nn]|\\b[Bb][Ee][A
 const URL_USERINFO_PRECHECK_RE = /\/\/[^\s/?#@]+@/;
 const QUERY_PARAM_ASSIGN_RE = /[?&](?:[A-Za-z0-9_.+~-]|%[0-9A-Fa-f]{2}|[\x5B\x5D])+=/;
 const AUTH_HEADER_HINT_RE = /authorization|cookie|x-api-key/i;
-const KEY_VALUE_HINT_RE = /password|passwd|pwd|token|secret|[-_]key|apikey|accessToken|clientSecret|privateKey|refreshToken|authToken|secretKey|accessKey/i;
+const KEY_VALUE_HINT_RE = /password|passwd|pwd|pass|token|secret|[-_]key|apikey|accessToken|clientSecret|privateKey|refreshToken|authToken|secretKey|accessKey/i;
 
 /**
  * Returns precomputed scrub trigger flags when `text` might contain a secret, or undefined for clean text.
@@ -341,12 +341,7 @@ const SENSITIVE_EXTENSIONS = new Set([".jks", ".kdbx", ".key", ".keystore", ".mo
 
 export const ANSI_ESCAPE_RE = /\u001b\][^\u0007]*(?:\u0007|\u001b\\)|\u001b\[[0-?]*[ -/]*[@-~]|\u001b[@-_]/g;
 export const CONTROL_CHAR_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g;
-export const SENSITIVE_GLOB_NAMES = [
-  ".env", ".envrc", ".git", ".git-credentials", ".htpasswd", ".my.cnf", ".netrc", ".npmrc", ".pgpass", ".pypirc", ".vault-token",
-  ".agy", ".antigravity", ".aws", ".azure", ".docker", ".gemini", ".gnupg", ".kube", ".secrets", ".ssh",
-  "application_default_credentials", "auth", "credential", "credentials", "gcloud", "id_dsa", "id_ecdsa", "id_ed25519", "id_rsa",
-  "known_hosts", "ntuser.dat", "oauth_creds", "secret", "secrets", "service-account", "service_account", "token",
-];
+export const SENSITIVE_GLOB_NAMES = Object.freeze([...new Set([...SENSITIVE_DIRECTORIES, ...[...SENSITIVE_BASENAMES].map((name) => name.replace(/\.json$/, "")), ".git", "secret", "token"])]);
 
 export function isPathInsideRoot(root, candidate) {
   const relative = path.relative(root, candidate);

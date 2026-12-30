@@ -197,6 +197,37 @@ describe("createNdjsonLineParser byte limits", () => {
     expect(received).toEqual(["ok"]);
     expect(overflows).toBe(2);
   });
+
+  test("discards oversized line remainders until the next newline", () => {
+    const received: string[] = [];
+    let overflows = 0;
+    const parser = createNdjsonLineParser((line) => received.push(line), {
+      maxBytes: 10,
+      onOverflow: () => {
+        overflows += 1;
+      },
+    });
+    parser.push(Buffer.from("12345678901", "utf8"));
+    expect(overflows).toBe(1);
+    parser.push(Buffer.from("2345678901", "utf8"));
+    parser.push(Buffer.from("\nok\n", "utf8"));
+    expect(received).toEqual(["ok"]);
+    expect(overflows).toBe(1);
+  });
+
+  test("emits an unterminated trailing line on non-raw flush", () => {
+    const received: string[] = [];
+    const parser = createNdjsonLineParser((line) => received.push(line));
+    parser.push(Buffer.from("  {\"partial\":true}  ", "utf8"));
+    parser.flush();
+    expect(received).toEqual(['{"partial":true}']);
+
+    const discarded: string[] = [];
+    const bounded = createNdjsonLineParser((line) => discarded.push(line), { maxBytes: 5 });
+    bounded.push(Buffer.from("123456", "utf8"));
+    bounded.flush();
+    expect(discarded).toEqual([]);
+  });
 });
 
 const handoffWord = gen.constantFrom(

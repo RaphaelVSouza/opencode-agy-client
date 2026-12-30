@@ -196,6 +196,13 @@ function assertObjectWithKeys(raw: unknown, label: string, allowed: readonly str
   return args;
 }
 
+const optBoolArg = (raw: unknown, label: string): boolean => { if (raw !== undefined && typeof raw !== "boolean") throw new TypeError(`${label} must be a boolean`); return raw === true; };
+const openCodeUnavailable = (label: string): Error => new Error(`tools.opencode.${label} is unavailable in this OpenCode host`);
+function scrubToolCallMetrics(source: { readonly durationMs?: unknown; readonly error?: unknown }, secrets: readonly string[]): { readonly durationMs?: number; readonly error?: string } {
+  const durationMs = isFiniteNum(source.durationMs) ? Math.max(0, Math.round(source.durationMs)) : undefined, error = typeof source.error === "string" && source.error ? formatError(source.error, secrets) : undefined;
+  return { ...(durationMs !== undefined ? { durationMs } : {}), ...(error ? { error } : {}) };
+}
+
 const normalizeToolInputSchema = (raw: unknown): Record<string, unknown> => {
   const schema: Record<string, unknown> = isPlainRecord(raw) && (typeof raw.type === "string" || (raw.type === undefined && isPlainRecord(raw.properties))) ? { ...raw } : { type: "object", properties: {} };
   if (schema.type === undefined) schema.type = "object";
@@ -547,6 +554,7 @@ async function resolveStdioSpawn(command: string, args: readonly string[], preRe
 }
 
 const TRANSIENT_MCP_ERROR_CODES = new Set(["EPIPE", "ECONNRESET", "ECONNABORTED", "ETIMEDOUT", "EAI_AGAIN", "ECONNREFUSED", "ENETUNREACH", "ERR_STREAM_PREMATURE_CLOSE"]);
+const PERMANENT_MCP_ERROR_CODES = new Set(["ENOENT", "EACCES", "EPERM"]);
 
 export function isTransientMcpError(error: unknown): boolean {
   const record = error && typeof error === "object" ? (error as { readonly code?: unknown; readonly message?: unknown }) : undefined;
@@ -554,6 +562,8 @@ export function isTransientMcpError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : typeof error === "string" ? error : typeof record?.message === "string" ? record.message : "";
   const numericCode = typeof code === "number" && Number.isFinite(code) ? code : typeof code === "string" && /^\d+$/.test(code) ? Number(code) : undefined;
   if (numericCode !== undefined) return numericCode === 408 || numericCode === 429 || (numericCode >= 500 && numericCode <= 599 && numericCode !== 501);
+  if (typeof code === "string" && PERMANENT_MCP_ERROR_CODES.has(code.toUpperCase())) return false;
+  if (/\b(?:ENOENT|EACCES|EPERM)\b|command not found|not recognized as an internal or external command/i.test(message)) return false;
   if (typeof code === "string" && code && TRANSIENT_MCP_ERROR_CODES.has(code.toUpperCase())) return true;
   if (/was aborted|\baborted\b|cancelled|canceled/i.test(message)) return false;
   const httpStatus = /(?:\bHTTP(?:\/\d+(?:\.\d+)?)?[\s:]+)?(?<!\d)(408|429|5\d{2})(?!\d)/i.exec(message)?.[1];
@@ -720,44 +730,39 @@ class StdioMcpProxyClient {
 
   invalidateTools(): void { this.toolsStale = true; this.toolsGeneration += 1; }
 
+  private requestError(method: string, detail: string): Error { return new Error(`MCP request ${this.target.name}.${method} ${detail}`); }
+
   private async delayWithSignal(ms: number, method: string, signal?: AbortSignal): Promise<void> {
-    if (ms <= 0) return;
-    if (signal?.aborted) throw new Error(`MCP request ${this.target.name}.${method} was aborted`);
+    if (ms <= 0) return; if (signal?.aborted) throw this.requestError(method, "was aborted");
     await new Promise<void>((resolve, reject) => {
       let timer: ReturnType<typeof setTimeout> | undefined;
-      const onAbort = () => { if (timer) clearTimeout(timer); reject(new Error(`MCP request ${this.target.name}.${method} was aborted`)); };
+      const onAbort = () => { if (timer) clearTimeout(timer); reject(this.requestError(method, "was aborted")); };
       timer = setTimeout(() => { signal?.removeEventListener("abort", onAbort); resolve(); }, ms);
       signal?.addEventListener("abort", onAbort, { once: true });
     });
   }
 
   private async requestReadOnlyWithRetry(method: "tools/list", params: unknown, timeoutMs: number, signal?: AbortSignal): Promise<unknown> {
-    const startedAt = Date.now();
-    let lastError: unknown;
+    const startedAt = Date.now(); let lastError: unknown;
     for (let attempt = 0; attempt < 3; attempt += 1) {
-      if (signal?.aborted) throw new Error(`MCP request ${this.target.name}.${method} was aborted`);
+      if (signal?.aborted) throw this.requestError(method, "was aborted");
       const remaining = timeoutMs - (Date.now() - startedAt);
-      if (remaining <= 0) throw lastError instanceof Error ? lastError : new Error(`MCP request ${this.target.name}.${method} timed out after ${timeoutMs}ms`);
-      try {
-        return await this.request(method, params, remaining, signal);
-      } catch (error) {
+      if (remaining <= 0) throw lastError instanceof Error ? lastError : this.requestError(method, `timed out after ${timeoutMs}ms`);
+      try { return await this.request(method, params, remaining, signal); } catch (error) {
         lastError = error;
         if (signal?.aborted || attempt >= 2 || !isTransientMcpError(error)) throw error;
-        const elapsed = Date.now() - startedAt;
-        const backoff = Math.min(250 * 2 ** attempt, Math.max(0, timeoutMs - elapsed));
+        const elapsed = Date.now() - startedAt, backoff = Math.min(250 * 2 ** attempt, Math.max(0, timeoutMs - elapsed));
         await this.delayWithSignal(backoff, method, signal);
       }
     }
-    throw lastError instanceof Error ? lastError : new Error(`MCP request ${this.target.name}.${method} failed`);
+    throw lastError instanceof Error ? lastError : this.requestError(method, "failed");
   }
 
   private async fetchAllTools(timeoutMs: number, signal?: AbortSignal): Promise<{ readonly tools: unknown[] }> {
-    const tools: unknown[] = [], seenCursors = new Set<string>(), deadline = Date.now() + timeoutMs;
-    let cursor: string | undefined;
+    const tools: unknown[] = [], seenCursors = new Set<string>(), deadline = Date.now() + timeoutMs; let cursor: string | undefined;
     for (let page = 0; page < 50; page += 1) {
-      if (signal?.aborted) throw new Error(`MCP request ${this.target.name}.tools/list was aborted`);
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) throw new Error(`MCP request ${this.target.name}.tools/list timed out after ${timeoutMs}ms`);
+      if (signal?.aborted) throw this.requestError("tools/list", "was aborted");
+      const remaining = deadline - Date.now(); if (remaining <= 0) throw this.requestError("tools/list", `timed out after ${timeoutMs}ms`);
       const res = (await this.requestReadOnlyWithRetry("tools/list", cursor === undefined ? {} : { cursor }, remaining, signal)) as { readonly tools?: unknown; readonly nextCursor?: unknown } | undefined;
       if (Array.isArray(res?.tools)) tools.push(...res.tools);
       const nextCursor = typeof res?.nextCursor === "string" && res.nextCursor.length > 0 ? res.nextCursor : undefined;
@@ -790,21 +795,13 @@ class StdioMcpProxyClient {
 
   private request(method: string, params: unknown, timeoutMs: number, signal?: AbortSignal): Promise<unknown> {
     if (this.closed || !this.proc.stdin.writable) return Promise.reject(new Error(`MCP server "${this.target.name}" is closed`));
-    if (signal?.aborted) return Promise.reject(new Error(`MCP request ${this.target.name}.${method} was aborted`));
+    if (signal?.aborted) return Promise.reject(this.requestError(method, "was aborted"));
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
-      const onAbort = () => {
-        const e = this.takePending(id);
-        if (!e) return;
-        this.writeJson({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: id, reason: "Request aborted" } });
-        e.reject(new Error(`MCP request ${this.target.name}.${method} was aborted`));
-      };
+      const onAbort = () => { const e = this.takePending(id); if (!e) return; this.writeJson({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: id, reason: "Request aborted" } }); e.reject(this.requestError(method, "was aborted")); };
       const cleanup = () => signal?.removeEventListener("abort", onAbort);
       const failWrite = (err: unknown) => this.takePending(id)?.reject(new Error(scrubSecrets(`${this.target.name} stdin write failed: ${err instanceof Error ? err.message : String(err)}`, this.envSecrets)));
-      const timer = setTimeout(() => {
-        const e = this.takePending(id);
-        if (e) reject(new Error(`MCP request ${this.target.name}.${method} timed out after ${timeoutMs}ms`));
-      }, timeoutMs);
+      const timer = setTimeout(() => { const e = this.takePending(id); if (e) reject(this.requestError(method, `timed out after ${timeoutMs}ms`)); }, timeoutMs);
       timer.unref?.(); this.pending.set(id, { resolve, reject, timer, cleanup });
       signal?.addEventListener("abort", onAbort, { once: true });
       try { this.proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`, (err) => { if (err) failWrite(err); }); } catch (err) { failWrite(err); }
@@ -983,8 +980,7 @@ export class CodeModeHost {
   private reaperTimer?: ReturnType<typeof setInterval>; private lastResolvedNodeBinary?: string; private disposePromise?: Promise<void>;
   private websearchStateInitialized = false; private websearchEnabled = false; private websearchProviders: Array<{ readonly id: string; readonly name: string }> = []; private websearchRefreshSeq = 0; private websearchRefreshPromise?: Promise<boolean>;
   private readonly openCodeVirtualToolsCache = new LastKeyCache<McpToolRecord[]>();
-  private waitToolDefinitionCache?: { readonly definition: CodeModeToolDefinitionRecord };
-  private cancelToolDefinitionCache?: { readonly definition: CodeModeToolDefinitionRecord };
+  private readonly toolDefinitionCache = new Map<"wait" | "cancel", CodeModeToolDefinitionRecord>();
   private readonly derivedCatalogCache = new LastKeyCache<{ instructionBlock?: string; toolDefinition?: CodeModeToolDefinitionRecord }>();
   private readonly searchCatalogIdentityIds = new WeakMap<object, number>();
   private searchCatalogIdentitySeq = 0;
@@ -1286,20 +1282,16 @@ export class CodeModeHost {
     return (entry.toolDefinition = definition);
   };
 
-  private buildCancelToolDefinition = (): CodeModeToolDefinitionRecord => {
-    if (this.cancelToolDefinitionCache) return this.cancelToolDefinitionCache.definition;
-    const definition = {
+  private cachedToolDefinition(key: "wait" | "cancel", build: () => CodeModeToolDefinitionRecord): CodeModeToolDefinitionRecord { const cached = this.toolDefinitionCache.get(key); if (cached) return cached; const definition = build(); this.toolDefinitionCache.set(key, definition); return definition; }
+
+  private buildCancelToolDefinition = (): CodeModeToolDefinitionRecord => this.cachedToolDefinition("cancel", () => ({
     name: CODE_MODE_CANCEL_TOOL_NAME, title: "Cancel Code Mode Job",
     description: "Cancel an active background Code Mode job belonging to this session. Terminates the job and suppresses its background completion notice.",
     inputSchema: { $schema: "https://json-schema.org/draft/2020-12/schema", ...mcpObjectSchema({ jobId: strProp("Background Code Mode job ID returned by execute, for example cm-1.") }, ["jobId"]) },
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
-    };
-    return (this.cancelToolDefinitionCache = { definition }).definition;
-  };
+  }));
 
-  private buildWaitToolDefinition = (): CodeModeToolDefinitionRecord => {
-    if (this.waitToolDefinitionCache) return this.waitToolDefinitionCache.definition;
-    const definition = {
+  private buildWaitToolDefinition = (): CodeModeToolDefinitionRecord => this.cachedToolDefinition("wait", () => ({
     name: CODE_MODE_WAIT_TOOL_NAME, title: "Wait for Code Mode Job",
     description: "Wait for a background Code Mode job belonging to this session to finish and return its result in-turn without a duplicate <background-result> notification. Omit jobId to wait for the next active background Code Mode job in this session.",
     inputSchema: { $schema: "https://json-schema.org/draft/2020-12/schema", ...mcpObjectSchema({
@@ -1307,14 +1299,12 @@ export class CodeModeHost {
       timeoutMs: intProp(1, CODE_MODE_MAX_WAIT_MS, "Maximum wait time in milliseconds (default 120000, max 270000)."),
     }) },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: false },
-    };
-    return (this.waitToolDefinitionCache = { definition }).definition;
-  };
+  }));
 
   private formatCompletedJobResult(completed: CompletedCodeModeJob, cachedSecrets?: readonly string[]) {
-    if (completed.cancelled) return this.formatToolResult({ status: "cancelled", jobId: completed.jobId, message: "Code Mode background job was cancelled", ...(completed.notified ? { alreadyNotified: true } : {}) }, false, cachedSecrets);
-    if (completed.ok) return this.formatToolResult({ status: "completed", jobId: completed.jobId, output: completed.value, ...(completed.notified ? { alreadyNotified: true } : {}) }, false, cachedSecrets);
-    return this.formatToolResult({ status: "failed", jobId: completed.jobId, ...this.buildExecutionErrorPayload(completed.error, cachedSecrets), ...(completed.notified ? { alreadyNotified: true } : {}) }, true, cachedSecrets);
+    const { jobId } = completed, extra = completed.notified ? { alreadyNotified: true } : {}; if (completed.cancelled) return this.formatToolResult({ status: "cancelled", jobId, message: "Code Mode background job was cancelled", ...extra }, false, cachedSecrets);
+    if (completed.ok) return this.formatToolResult({ status: "completed", jobId, output: completed.value, ...extra }, false, cachedSecrets);
+    return this.formatToolResult({ status: "failed", jobId, ...this.buildExecutionErrorPayload(completed.error, cachedSecrets), ...extra }, true, cachedSecrets);
   }
 
   private waitForBackgroundJob(cap: SessionCapability, targetJobId: string | undefined, timeoutMs: number, abortSignal: AbortSignal): Promise<CompletedCodeModeJob | undefined> {
@@ -1614,19 +1604,26 @@ export class CodeModeHost {
     return tiers;
   }
 
+  private async listOpenCodeCached(label: string, api: { readonly list?: (input: any) => any } | undefined, cache: Map<string, { expiresAt: number; promise: Promise<unknown> }>, cwd: string, rawArgs: unknown, keys: readonly string[] = []): Promise<{ readonly data: unknown; readonly args: Record<string, unknown> }> {
+    if (typeof api?.list !== "function") throw openCodeUnavailable(label);
+    const args = assertObjectWithKeys(rawArgs, label, keys);
+    return { data: await this.getCachedOpenCodeList(cache, cwd, async () => unwrapOpenCodeApiData(await api!.list!({ location: { directory: cwd } }))), args };
+  }
+
+  private openCodeScrub(): { readonly secrets: readonly string[]; readonly text: (value: unknown) => string } {
+    const secrets = this.collectProxiedEnvSecrets(), text = (value: unknown) => scrubSecrets(typeof value === "string" ? value : "", secrets);
+    return { secrets, text };
+  }
+
   private async executeOpenCodeModels(cwd: string, rawArgs: unknown): Promise<Record<string, unknown>> {
-    const modelApi = this.openCodeCtx?.model;
-    if (typeof modelApi?.list !== "function") throw new Error("tools.opencode.models is unavailable in this OpenCode host");
+    const modelApi = this.openCodeCtx?.model; if (typeof modelApi?.list !== "function") throw openCodeUnavailable("models");
     const args = assertObjectWithKeys(rawArgs, "models", ["query", "provider", "type", "all", "limit", "offset"]);
     const optStr = (k: string) => { if (args[k] !== undefined && typeof args[k] !== "string") throw new TypeError(`${k} must be a string`); return typeof args[k] === "string" ? args[k].trim().toLowerCase() : ""; };
     const query = optStr("query"), providerFilter = optStr("provider");
     if (args.type !== undefined && (typeof args.type !== "string" || !(ALLOWED_MODEL_TYPES as readonly string[]).includes(args.type))) throw new TypeError(`type must be one of ${ALLOWED_MODEL_TYPES.map((t) => `"${t}"`).join(", ")}`);
-    if (args.all !== undefined && typeof args.all !== "boolean") throw new TypeError("all must be a boolean");
-    const modelType = (args.type as string | undefined) ?? "chat", includeAll = args.all === true, limit = optIntArg(args.limit, "limit", 20, 1, 100, true);
-    if (args.offset !== undefined && (typeof args.offset !== "number" || !Number.isInteger(args.offset) || args.offset < 0)) throw new TypeError("offset must be a non-negative integer");
-    const offset = (args.offset as number | undefined) ?? 0;
-    const providerApi = this.openCodeCtx?.provider;
-    const { modelsData, providersData } = await this.getCachedOpenCodeList(this.openCodeModelsListCache, `${cwd}\0${modelType}`, async () => {
+    const modelType = (args.type as string | undefined) ?? "chat", includeAll = optBoolArg(args.all, "all"), limit = optIntArg(args.limit, "limit", 20, 1, 100, true);
+    if (args.offset !== undefined && (typeof args.offset !== "number" || !Number.isInteger(args.offset) || args.offset < 0)) throw new TypeError("offset must be a non-negative integer"); const offset = (args.offset as number | undefined) ?? 0;
+    const providerApi = this.openCodeCtx?.provider, { modelsData, providersData } = await this.getCachedOpenCodeList(this.openCodeModelsListCache, `${cwd}\0${modelType}`, async () => {
       const [modelsRes, providersRes] = await Promise.all([
         modelApi.list({ location: { directory: cwd }, types: [modelType] }),
         typeof providerApi?.list === "function" ? Promise.resolve(providerApi.list({ location: { directory: cwd } })).catch(() => undefined) : undefined,
@@ -1639,12 +1636,9 @@ export class CodeModeHost {
     const queryTokens = query ? query.split(/\s+/).filter(Boolean) : [], normalized: Item[] = [];
     for (const e of modelsData as any[]) {
       if (!e || typeof e !== "object" || e.enabled === false || (typeof e.type === "string" ? e.type : "chat") !== modelType) continue;
-      const providerID = nonEmptyStr(e.providerID), modelID = nonEmptyStr(e.id) ?? nonEmptyStr(e.modelID);
-      if (!providerID || !modelID) continue;
-      const status: Item["status"] = MODEL_STATUSES.includes(e.status) ? e.status : "active";
-      if (!includeAll && queryTokens.length === 0 && status === "deprecated") continue;
-      const providerName = providerNames.get(providerID) ?? providerID, fullId = `${providerID}/${modelID}`, name = nonEmptyStr(e.name) ?? modelID;
-      const providerIdLc = providerID.toLowerCase(), providerNameLc = providerName.toLowerCase();
+      const providerID = nonEmptyStr(e.providerID), modelID = nonEmptyStr(e.id) ?? nonEmptyStr(e.modelID); if (!providerID || !modelID) continue;
+      const status: Item["status"] = MODEL_STATUSES.includes(e.status) ? e.status : "active"; if (!includeAll && queryTokens.length === 0 && status === "deprecated") continue;
+      const providerName = providerNames.get(providerID) ?? providerID, fullId = `${providerID}/${modelID}`, name = nonEmptyStr(e.name) ?? modelID, providerIdLc = providerID.toLowerCase(), providerNameLc = providerName.toLowerCase();
       if (providerFilter && !providerIdLc.includes(providerFilter) && !providerNameLc.includes(providerFilter)) continue;
       if (queryTokens.length > 0) {
         const searchText = `${fullId.toLowerCase()} ${name.toLowerCase()} ${providerIdLc} ${providerNameLc}`;
@@ -1656,11 +1650,7 @@ export class CodeModeHost {
     let candidates = normalized;
     if (!includeAll && queryTokens.length === 0) {
       const newest = new Map<string, number>();
-      for (const item of normalized) {
-        if (!item.family) continue;
-        const k = `${item.providerID}\0${item.family}`;
-        newest.set(k, Math.max(newest.get(k) ?? item.released, item.released));
-      }
+      for (const item of normalized) if (item.family) { const k = `${item.providerID}\0${item.family}`; newest.set(k, Math.max(newest.get(k) ?? item.released, item.released)); }
       candidates = normalized.filter((item) => !item.family || item.released === newest.get(`${item.providerID}\0${item.family}`));
     }
     const groupProviders = <T>(items: Item[], mapModel: (m: Item) => T) => {
@@ -1678,15 +1668,13 @@ export class CodeModeHost {
 
   private async executeOpenCodeWorktreeList(rawArgs: unknown): Promise<Record<string, unknown>> {
     const projectID = nonEmptyStr(this.openCodeCtx?.projectID), worktree = this.openCodeCtx?.worktree;
-    if (typeof worktree?.list !== "function" || !projectID) throw new Error("tools.opencode.worktree_list is unavailable in this OpenCode host");
-    assertObjectWithKeys(rawArgs, "worktree_list", []);
-    if (typeof worktree.refresh === "function") await Promise.resolve(worktree.refresh({ projectID })).catch(() => {});
+    if (typeof worktree?.list !== "function" || !projectID) throw openCodeUnavailable("worktree_list");
+    assertObjectWithKeys(rawArgs, "worktree_list", []); if (typeof worktree.refresh === "function") await Promise.resolve(worktree.refresh({ projectID })).catch(() => {});
     return { worktrees: normalizeRecordedWorktrees(await worktree.list({ projectID })) };
   }
 
   private async executeOpenCodeModelDefault(cwd: string, rawArgs: unknown): Promise<Record<string, unknown>> {
-    if (typeof this.openCodeCtx?.model?.default !== "function") throw new Error("tools.opencode.model_default is unavailable in this OpenCode host");
-    assertObjectWithKeys(rawArgs, "model_default", []);
+    if (typeof this.openCodeCtx?.model?.default !== "function") throw openCodeUnavailable("model_default"); assertObjectWithKeys(rawArgs, "model_default", []);
     const raw = unwrapOpenCodeApiData(await this.openCodeCtx.model.default({ location: { directory: cwd } }));
     if (!isPlainRecord(raw)) return { model: null };
     const providerID = nonEmptyStr(raw.providerID), modelID = nonEmptyStr(raw.modelID) ?? nonEmptyStr(raw.id);
@@ -1697,76 +1685,57 @@ export class CodeModeHost {
   }
 
   private async executeOpenCodeVcs(cwd: string, rawArgs: unknown): Promise<Record<string, unknown>> {
-    if (!isPlainRecord(rawArgs)) throw new TypeError("vcs input must be an object");
-    const action = rawArgs.action, available = this.getVcsActions(), vcs = this.openCodeCtx?.vcs;
+    if (!isPlainRecord(rawArgs)) throw new TypeError("vcs input must be an object"); const action = rawArgs.action, available = this.getVcsActions(), vcs = this.openCodeCtx?.vcs;
     if (typeof action !== "string" || !available.includes(action as VcsAction)) throw new TypeError(available.length > 0 ? `action must be one of ${available.map((a) => `"${a}"`).join(", ")}` : "tools.opencode.vcs is unavailable in this OpenCode host");
-    if (!vcs) throw new Error("tools.opencode.vcs is unavailable in this OpenCode host");
+    if (!vcs) throw openCodeUnavailable("vcs");
     const allowed = action === "branches" ? ["action", "search", "limit"] : action === "diff" ? ["action", "mode", "base", "context", "untracked"] : ["action"];
-    const args = assertObjectWithKeys(rawArgs, "vcs", allowed), secrets = this.collectProxiedEnvSecrets(), text = (value: unknown) => scrubSecrets(typeof value === "string" ? value : "", secrets);
+    const args = assertObjectWithKeys(rawArgs, "vcs", allowed), { secrets, text } = this.openCodeScrub();
     const unavailable = (): never => { throw new Error(`tools.opencode.vcs action "${action}" is unavailable in this OpenCode host`); };
     if (action === "get") {
       if (typeof vcs.get !== "function") unavailable();
-      const data = unwrapOpenCodeApiData(await vcs.get({ location: { directory: cwd } })), info = isPlainRecord(data) ? data : {};
-      const provider = nonEmptyStr(info.provider), branch = isPlainRecord(info.branch) ? info.branch : {};
-      const current = nonEmptyStr(branch.current), defaultBranch = nonEmptyStr(branch.default);
-      return { ...(provider ? { provider: scrubSecrets(provider, secrets) } : {}), branch: { ...(current ? { current: scrubSecrets(current, secrets) } : {}), ...(defaultBranch ? { default: scrubSecrets(defaultBranch, secrets) } : {}) } };
+      const data = unwrapOpenCodeApiData(await vcs.get({ location: { directory: cwd } })), info = isPlainRecord(data) ? data : {}, provider = nonEmptyStr(info.provider), branch = isPlainRecord(info.branch) ? info.branch : {}, current = nonEmptyStr(branch.current), defaultBranch = nonEmptyStr(branch.default);
+      return { ...(provider ? { provider: text(provider) } : {}), branch: { ...(current ? { current: text(current) } : {}), ...(defaultBranch ? { default: text(defaultBranch) } : {}) } };
     }
     if (action === "base") {
-      if (typeof vcs.base !== "function") unavailable();
-      const data = unwrapOpenCodeApiData(await vcs.base({ location: { directory: cwd } }));
+      if (typeof vcs.base !== "function") unavailable(); const data = unwrapOpenCodeApiData(await vcs.base({ location: { directory: cwd } }));
       return isPlainRecord(data) ? { base: { name: text(data.name), ref: text(data.ref), source: text(data.source) } } : { base: null };
     }
     if (action === "status") {
-      if (typeof vcs.status !== "function") unavailable();
-      const data = unwrapOpenCodeApiData(await vcs.status({ location: { directory: cwd } })), files: Array<Record<string, unknown>> = [];
+      if (typeof vcs.status !== "function") unavailable(); const data = unwrapOpenCodeApiData(await vcs.status({ location: { directory: cwd } })), files: Array<Record<string, unknown>> = [];
       for (const item of Array.isArray(data) ? data : []) if (isPlainRecord(item)) files.push({ file: text(item.file), additions: isFiniteNum(item.additions) ? item.additions : 0, deletions: isFiniteNum(item.deletions) ? item.deletions : 0, status: text(item.status) });
       return { files };
     }
     if (action === "branches") {
       const branchApi = vcs.branch;
-      if (!branchApi || typeof branchApi.list !== "function") unavailable();
-      if (args.search !== undefined && typeof args.search !== "string") throw new TypeError("search must be a string");
-      const search = typeof args.search === "string" ? args.search.trim() : "", limit = optIntArg(args.limit, "limit", 100, 1, 500, true);
-      const data = unwrapOpenCodeApiData(await branchApi.list({ location: { directory: cwd }, ...(search ? { search } : {}), limit }));
-      return { branches: (Array.isArray(data) ? data : []).filter((branch): branch is string => typeof branch === "string").map((branch) => scrubSecrets(branch, secrets)).slice(0, limit) };
+      if (!branchApi || typeof branchApi.list !== "function") unavailable(); if (args.search !== undefined && typeof args.search !== "string") throw new TypeError("search must be a string");
+      const search = typeof args.search === "string" ? args.search.trim() : "", limit = optIntArg(args.limit, "limit", 100, 1, 500, true), data = unwrapOpenCodeApiData(await branchApi.list({ location: { directory: cwd }, ...(search ? { search } : {}), limit }));
+      return { branches: (Array.isArray(data) ? data : []).filter((branch): branch is string => typeof branch === "string").map((branch) => text(branch)).slice(0, limit) };
     }
     if (action === "diff") {
-      if (typeof vcs.diff !== "function") unavailable();
-      const mode = args.mode === undefined ? "working" : args.mode;
+      if (typeof vcs.diff !== "function") unavailable(); const mode = args.mode === undefined ? "working" : args.mode;
       if (mode !== "working" && mode !== "branch" && mode !== "committed") throw new TypeError('mode must be one of "working", "branch", or "committed"');
-      if (args.base !== undefined && typeof args.base !== "string") throw new TypeError("base must be a string");
-      const base = typeof args.base === "string" ? args.base.trim() : "", rawContext = args.context;
+      if (args.base !== undefined && typeof args.base !== "string") throw new TypeError("base must be a string"); const base = typeof args.base === "string" ? args.base.trim() : "", rawContext = args.context;
       if (rawContext !== undefined && (typeof rawContext !== "number" || !Number.isInteger(rawContext) || rawContext < 0 || rawContext > 20)) throw new TypeError("context must be an integer between 0 and 20");
-      if (args.untracked !== undefined && args.untracked !== "files" && args.untracked !== "folders") throw new TypeError('untracked must be "files" or "folders"');
-      const context = rawContext !== undefined ? optIntArg(rawContext, "context", 0, 0, 20, true) : undefined, untracked = args.untracked as "files" | "folders" | undefined;
+      if (args.untracked !== undefined && args.untracked !== "files" && args.untracked !== "folders") throw new TypeError('untracked must be "files" or "folders"'); const context = rawContext !== undefined ? optIntArg(rawContext, "context", 0, 0, 20, true) : undefined, untracked = args.untracked as "files" | "folders" | undefined;
       const data = unwrapOpenCodeApiData(await vcs.diff({ location: { directory: cwd }, mode, ...(base ? { base } : {}), ...(context !== undefined ? { context } : {}), ...(untracked ? { untracked } : {}) }));
       return { mode, diffs: scrubDeepValue(Array.isArray(data) ? data : [], secrets) };
     }
   }
 
   private async executeOpenCodeReferences(cwd: string, rawArgs: unknown): Promise<Record<string, unknown>> {
-    const referenceApi = this.openCodeCtx?.reference;
-    if (typeof referenceApi?.list !== "function") throw new Error("tools.opencode.references is unavailable in this OpenCode host");
-    const args = assertObjectWithKeys(rawArgs, "references", ["includeHidden"]);
-    if (args.includeHidden !== undefined && typeof args.includeHidden !== "boolean") throw new TypeError("includeHidden must be a boolean");
-    const includeHidden = args.includeHidden === true, secrets = this.collectProxiedEnvSecrets();
-    const data = await this.getCachedOpenCodeList(this.openCodeReferencesListCache, cwd, async () => unwrapOpenCodeApiData(await referenceApi.list!({ location: { directory: cwd } })));
+    const { data, args } = await this.listOpenCodeCached("references", this.openCodeCtx?.reference, this.openCodeReferencesListCache, cwd, rawArgs, ["includeHidden"]);
+    const includeHidden = optBoolArg(args.includeHidden, "includeHidden"), { secrets, text } = this.openCodeScrub();
     const references: Array<Record<string, unknown>> = [];
     for (const item of Array.isArray(data) ? data : []) {
       if (!isPlainRecord(item) || (item.hidden === true && !includeHidden)) continue;
       const description = nonEmptyStr(item.description), source = item.source !== undefined ? scrubDeepValue(item.source, secrets) : undefined;
-      references.push({ name: scrubSecrets(typeof item.name === "string" ? item.name : "", secrets), path: scrubSecrets(typeof item.path === "string" ? item.path : "", secrets),
-        ...(description ? { description: scrubSecrets(description, secrets) } : {}), ...(source !== undefined ? { source } : {}) });
+      references.push({ name: text(item.name), path: text(item.path), ...(description ? { description: text(description) } : {}), ...(source !== undefined ? { source } : {}) });
     }
     return { references };
   }
 
   private async executeOpenCodeSkills(cwd: string, rawArgs: unknown): Promise<Record<string, unknown>> {
-    const skillApi = this.openCodeCtx?.skill;
-    if (typeof skillApi?.list !== "function") throw new Error("tools.opencode.skills is unavailable in this OpenCode host");
-    assertObjectWithKeys(rawArgs, "skills", []);
-    const secrets = this.collectProxiedEnvSecrets();
-    const data = await this.getCachedOpenCodeList(this.openCodeSkillsListCache, cwd, async () => unwrapOpenCodeApiData(await skillApi.list!({ location: { directory: cwd } })));
+    const { data } = await this.listOpenCodeCached("skills", this.openCodeCtx?.skill, this.openCodeSkillsListCache, cwd, rawArgs), { text } = this.openCodeScrub();
     const skills: Array<Record<string, unknown>> = [];
     for (const item of Array.isArray(data) ? data : []) {
       if (!isPlainRecord(item) || item.autoinvoke === false) continue;
@@ -1774,31 +1743,25 @@ export class CodeModeHost {
       const id = nonEmptyStr(item.id), name = nonEmptyStr(item.name);
       if (!id || !name) continue;
       const description = nonEmptyStr(item.description);
-      skills.push({ id: scrubSecrets(id, secrets), name: scrubSecrets(name, secrets), ...(description ? { description: scrubSecrets(description, secrets) } : {}) });
+      skills.push({ id: text(id), name: text(name), ...(description ? { description: text(description) } : {}) });
     }
     return { skills };
   }
 
   private async executeOpenCodeAgents(cwd: string, rawArgs: unknown): Promise<Record<string, unknown>> {
-    const agentApi = this.openCodeCtx?.agent;
-    if (typeof agentApi?.list !== "function") throw new Error("tools.opencode.agents is unavailable in this OpenCode host");
-    const args = assertObjectWithKeys(rawArgs, "agents", ["includeHidden"]);
-    if (args.includeHidden !== undefined && typeof args.includeHidden !== "boolean") throw new TypeError("includeHidden must be a boolean");
-    const includeHidden = args.includeHidden === true, secrets = this.collectProxiedEnvSecrets();
-    const data = await this.getCachedOpenCodeList(this.openCodeAgentsListCache, cwd, async () => unwrapOpenCodeApiData(await agentApi.list!({ location: { directory: cwd } })));
+    const { data, args } = await this.listOpenCodeCached("agents", this.openCodeCtx?.agent, this.openCodeAgentsListCache, cwd, rawArgs, ["includeHidden"]);
+    const includeHidden = optBoolArg(args.includeHidden, "includeHidden"), { text } = this.openCodeScrub();
     const agents: Array<Record<string, unknown>> = [];
     for (const item of Array.isArray(data) ? data : []) {
       if (!isPlainRecord(item) || (item.hidden === true && !includeHidden)) continue;
-      const id = nonEmptyStr(item.id);
-      if (!id) continue;
+      const id = nonEmptyStr(item.id); if (!id) continue;
       const name = nonEmptyStr(item.name) ?? id, description = nonEmptyStr(item.description);
       let model: Record<string, unknown> | undefined;
       if (isPlainRecord(item.model)) {
         const providerID = nonEmptyStr(item.model.providerID), modelId = nonEmptyStr(item.model.id), variant = nonEmptyStr(item.model.variant);
-        if (providerID && modelId) model = { providerID: scrubSecrets(providerID, secrets), id: scrubSecrets(modelId, secrets), ...(variant ? { variant: scrubSecrets(variant, secrets) } : {}) };
+        if (providerID && modelId) model = { providerID: text(providerID), id: text(modelId), ...(variant ? { variant: text(variant) } : {}) };
       }
-      agents.push({ id: scrubSecrets(id, secrets), name: scrubSecrets(name, secrets), mode: scrubSecrets(typeof item.mode === "string" ? item.mode : "", secrets),
-        ...(description ? { description: scrubSecrets(description, secrets) } : {}), ...(model ? { model } : {}) });
+      agents.push({ id: text(id), name: text(name), mode: text(item.mode), ...(description ? { description: text(description) } : {}), ...(model ? { model } : {}) });
     }
     return { agents };
   }
@@ -1902,6 +1865,7 @@ export class CodeModeHost {
       }
     }
     if (serverFilter && !includeBuiltin && !includeOpenCode && selected.length === 0) throw new Error("Unknown or disallowed MCP server: " + serverFilter);
+    const filterSubPrefix = (tools: readonly McpToolRecord[]): readonly McpToolRecord[] => (!toolSubPrefix ? tools : tools.filter((tool) => tool.name.startsWith(toolSubPrefix)));
     const resolved: Array<{ readonly server: string; readonly tools: readonly McpToolRecord[]; readonly identity: object; readonly stale?: true }> = [
       ...(includeBuiltin ? [{ server: BUILTIN_NAMESPACE, tools: CodeModeHost.BUILTIN_TOOL_RECORDS, identity: CodeModeHost.BUILTIN_TOOL_RECORDS }] : []), ...(includeOpenCode ? [{ server: OPENCODE_NAMESPACE, tools: openCodeTools, identity: openCodeTools }] : []),
     ];
@@ -1914,26 +1878,26 @@ export class CodeModeHost {
           const refreshed = await searchStep(() => this.ensureStdioToolAnnotations(t, deadlineMs));
           if (refreshed) effectiveMatch = (await searchStep(() => this.getRegisteredMcpToolsForTarget(t, secrets))) ?? effectiveMatch;
         }
-        const filtered = effectiveMatch.tools.filter((tool) => (!readOnlyOnly || effectiveMatch.readOnlyNames.has(tool.name)) && (!toolSubPrefix || tool.name.startsWith(toolSubPrefix)));
+        const filtered = filterSubPrefix(effectiveMatch.tools.filter((tool) => !readOnlyOnly || effectiveMatch.readOnlyNames.has(tool.name)));
         return { server: t.name, tools: filtered, identity: effectiveMatch };
       }
       if (t.type === "registered") throw new Error(`Registered MCP server "${t.name}" is not connected or has no registered tools in OpenCode`);
       if (t.type === "remote") throw new Error(`Remote MCP server "${t.name}" is not connected or has no registered tools in OpenCode`);
       try {
         const existing = this.proxiedClients.get(t.name), cachedCatalog = this.proxiedCatalogCache.get(t.name);
-        if (!existing && !serverFilter && cachedCatalog && cachedCatalog.tools.length > 0) return { server: t.name, tools: cachedCatalog.tools, identity: cachedCatalog.tools };
+        if (!existing && !serverFilter && cachedCatalog && cachedCatalog.tools.length > 0) return { server: t.name, tools: filterSubPrefix(cachedCatalog.tools), identity: cachedCatalog.tools };
         throwIfSearchAborted();
         const c = existing ?? (await searchStep(() => this.proxiedSearchConnectLimit(() => { throwIfSearchAborted(); return this.getOrConnectProxiedClient(t); })));
         await searchStep(() => c.ensureToolsFresh(Math.max(1_000, deadlineMs - Date.now())));
         this.cacheProxiedCatalog(t, c.tools);
-        return { server: t.name, tools: c.tools, identity: c.tools };
+        return { server: t.name, tools: filterSubPrefix(c.tools), identity: c.tools };
       } catch (error) {
         throwIfSearchAborted();
         const cached = this.proxiedCatalogCache.get(t.name);
         const cachedTools = cached?.tools;
         const clientTools = this.proxiedClients.get(t.name)?.tools;
         const fallback = cachedTools && cachedTools.length > 0 ? cachedTools : clientTools && clientTools.length > 0 ? clientTools : undefined;
-        if (fallback) return { server: t.name, tools: fallback, identity: fallback, stale: true as const };
+        if (fallback) return { server: t.name, tools: filterSubPrefix(fallback), identity: fallback, stale: true as const };
         throw error;
       }
     }));
@@ -2260,11 +2224,9 @@ export class CodeModeHost {
     const out: CodeModeToolCallRecord[] = [];
     for (const item of raw.slice(0, 64)) {
       if (!isPlainRecord(item)) continue;
-      const toolName = nonEmptyStr(item.tool);
-      if (!toolName) continue;
+      const toolName = nonEmptyStr(item.tool); if (!toolName) continue;
       const status: CodeModeToolCallRecord["status"] = item.status === "running" || item.status === "completed" || item.status === "error" || item.status === "aborted" ? item.status : "completed";
-      const durationMs = isFiniteNum(item.durationMs) ? Math.max(0, Math.round(item.durationMs)) : undefined, errorText = typeof item.error === "string" && item.error ? formatError(item.error, secrets) : undefined;
-      out.push({ tool: scrubSecrets(toolName, secrets).slice(0, 200), status, input: sanitizeSummaryObject(item.input, secrets, 50, 0), ...(durationMs !== undefined ? { durationMs } : {}), ...(errorText ? { error: errorText } : {}) });
+      out.push({ tool: scrubSecrets(toolName, secrets).slice(0, 200), status, input: sanitizeSummaryObject(item.input, secrets, 50, 0), ...scrubToolCallMetrics(item, secrets) });
     }
     return out;
   }
@@ -2275,19 +2237,10 @@ export class CodeModeHost {
     const secrets = cachedSecrets ?? this.collectProxiedEnvSecrets(), previous = executionCalls.get(callId);
     const rawTool = typeof msg.tool === "string" && msg.tool.trim() ? msg.tool : previous?.tool ?? "unknown", toolName = scrubSecrets(rawTool, secrets).slice(0, 200);
     const input = isPlainRecord(msg.input) ? sanitizeSummaryObject(msg.input, secrets, 50, 0) : previous?.input ?? {};
-    if (msg.event === "start") {
-      const record: CodeModeLiveToolCallRecord = { tool: toolName, status: "running", input };
-      executionCalls.set(callId, record);
-      return record;
-    }
-    if (msg.event === "end") {
-      const status: "running" | "completed" | "error" = msg.status === "error" ? "error" : msg.status === "running" ? "running" : "completed";
-      const durationMs = isFiniteNum(msg.durationMs) ? Math.max(0, Math.round(msg.durationMs)) : undefined, errorText = typeof msg.error === "string" && msg.error ? formatError(msg.error, secrets) : undefined;
-      const record: CodeModeLiveToolCallRecord = { tool: toolName, status, input, ...(durationMs !== undefined ? { durationMs } : {}), ...(errorText ? { error: errorText } : {}) };
-      executionCalls.set(callId, record);
-      return record;
-    }
-    return undefined;
+    if (msg.event !== "start" && msg.event !== "end") return undefined;
+    const status: CodeModeLiveToolCallRecord["status"] = msg.event === "start" ? "running" : msg.status === "error" ? "error" : msg.status === "running" ? "running" : "completed";
+    const record: CodeModeLiveToolCallRecord = { tool: toolName, status, input, ...(msg.event === "end" ? scrubToolCallMetrics(msg, secrets) : {}) };
+    executionCalls.set(callId, record); return record;
   }
 
   private buildExecutionErrorPayload(error: unknown, cachedSecrets?: readonly string[]): Record<string, unknown> {
@@ -2339,28 +2292,20 @@ export class CodeModeHost {
     });
   }
 
-  private disposeWarmSlot(slot: WarmWorkerSlot): ChildProcessWithoutNullStreams {
-    clearTimeout(slot.timer); slot.detach();
-    return slot.child;
-  }
+  private disposeWarmSlot(slot: WarmWorkerSlot): ChildProcessWithoutNullStreams { clearTimeout(slot.timer); slot.detach(); return slot.child; }
+  private canUseWarmPool(key: string): boolean { return !this.server.disposed && this.limits.enabled && this.hasActiveCapabilityForWorkspace(key); }
+  private isWarmChildHealthy(child: ChildProcessWithoutNullStreams, requireWritable = false): boolean { return !child.killed && child.exitCode === null && child.signalCode === null && !child.stdin.destroyed && (!requireWritable || child.stdin.writable); }
+  private discardWarmSlot(slot: WarmWorkerSlot): void { void this.terminateWorker(this.disposeWarmSlot(slot)); }
 
   private raiseWarmDepth(key: string, depth: number): void {
     const pool = this.warmWorkers.get(key);
     if (pool) pool.targetDepth = Math.min(MAX_BURST_WARM_DEPTH, Math.max(pool.targetDepth, depth));
-    else if (!this.server.disposed && this.limits.enabled && this.hasActiveCapabilityForWorkspace(key)) this.ensureWarmPool(key, depth);
+    else if (this.canUseWarmPool(key)) this.ensureWarmPool(key, depth);
   }
 
-  private touchWarmWorkerPool(key: string, pool: WarmWorkspacePool): void {
-    if (this.warmWorkers.get(key) === pool) {
-      this.warmWorkers.delete(key);
-      this.warmWorkers.set(key, pool);
-    }
-  }
+  private touchWarmWorkerPool(key: string, pool: WarmWorkspacePool): void { if (this.warmWorkers.get(key) === pool) { this.warmWorkers.delete(key); this.warmWorkers.set(key, pool); } }
 
-  private armWarmWorkerTimer(key: string, slot: WarmWorkerSlot): void {
-    clearTimeout(slot.timer);
-    slot.timer = this.createWarmWorkerTimer(key, slot.child);
-  }
+  private armWarmWorkerTimer(key: string, slot: WarmWorkerSlot): void { clearTimeout(slot.timer); slot.timer = this.createWarmWorkerTimer(key, slot.child); }
 
   private refreshWarmWorkerPool(key: string, pool: WarmWorkspacePool): void {
     this.touchWarmWorkerPool(key, pool);
@@ -2368,47 +2313,35 @@ export class CodeModeHost {
   }
 
   private refreshActiveWarmWorkerPools(): void {
-    for (const [key, pool] of [...this.warmWorkers]) {
-      if (pool.slots.length > 0 && this.hasActiveCapabilityForWorkspace(key)) this.refreshWarmWorkerPool(key, pool);
-    }
+    for (const [key, pool] of [...this.warmWorkers]) if (pool.slots.length > 0 && this.hasActiveCapabilityForWorkspace(key)) this.refreshWarmWorkerPool(key, pool);
   }
 
   private createWarmWorkerTimer(key: string, child: ChildProcessWithoutNullStreams): ReturnType<typeof setTimeout> {
     const timer = setTimeout(() => {
       const pool = this.warmWorkers.get(key), target = pool?.slots.find((s) => s.child === child);
-      if (!pool || !target) return;
-      this.removeWarmSlot(key, target); void this.terminateWorker(child);
+      if (pool && target) { this.removeWarmSlot(key, target); void this.terminateWorker(child); }
     }, WARM_WORKER_IDLE_MS);
-    timer.unref?.();
-    return timer;
+    timer.unref?.(); return timer;
   }
 
   private removeWarmSlot(key: string, slot: WarmWorkerSlot): void {
-    const pool = this.warmWorkers.get(key);
-    if (!pool) return;
+    const pool = this.warmWorkers.get(key); if (!pool) return;
     const idx = pool.slots.indexOf(slot); if (idx !== -1) pool.slots.splice(idx, 1);
     this.disposeWarmSlot(slot);
-    if (pool.slots.length === 0 && (this.activeWorkspaceExecutions.get(key) ?? 0) === 0) { this.warmWorkers.delete(key); }
+    if (pool.slots.length === 0 && (this.activeWorkspaceExecutions.get(key) ?? 0) === 0) this.warmWorkers.delete(key);
   }
 
   private evictWarmWorker(key: string): ChildProcessWithoutNullStreams[] {
-    const pool = this.warmWorkers.get(key);
-    if (!pool) return [];
-    this.warmWorkers.delete(key);
-    return pool.slots.splice(0).map((slot) => this.disposeWarmSlot(slot));
+    const pool = this.warmWorkers.get(key); if (!pool) return [];
+    this.warmWorkers.delete(key); return pool.slots.splice(0).map((slot) => this.disposeWarmSlot(slot));
   }
 
-  private evictAllWarmWorkers(): ChildProcessWithoutNullStreams[] {
-    return [...this.warmWorkers.keys()].flatMap((key) => this.evictWarmWorker(key));
-  }
+  private evictAllWarmWorkers(): ChildProcessWithoutNullStreams[] { return [...this.warmWorkers.keys()].flatMap((key) => this.evictWarmWorker(key)); }
 
   private ensureWarmPool(key: string, targetDepth: number): WarmWorkspacePool {
     let pool = this.warmWorkers.get(key);
     if (!pool) {
-      if (this.warmWorkers.size >= MAX_WARM_WORKERS) {
-        const oldest = this.warmWorkers.keys().next().value as string | undefined;
-        if (oldest !== undefined) this.terminateWorkers(this.evictWarmWorker(oldest));
-      }
+      if (this.warmWorkers.size >= MAX_WARM_WORKERS) { const oldest = this.warmWorkers.keys().next().value as string | undefined; if (oldest !== undefined) this.terminateWorkers(this.evictWarmWorker(oldest)); }
       pool = { slots: [], targetDepth }; this.warmWorkers.set(key, pool);
     }
     return pool;
@@ -2427,20 +2360,14 @@ export class CodeModeHost {
     void this.trackTermination(new Promise<void>((resolve) => {
       let settled = false;
       const onExit = () => { if (settled) return; settled = true; clearTimeout(graceTimer); child.off("exit", onExit); resolve(); };
-      const graceTimer = setTimeout(() => {
-        if (settled) return;
-        settled = true; child.off("exit", onExit);
-        void terminateProcessTree(child, 0).catch(() => {}).finally(resolve);
-      }, graceMs);
+      const graceTimer = setTimeout(() => { if (settled) return; settled = true; child.off("exit", onExit); void terminateProcessTree(child, 0).catch(() => {}).finally(resolve); }, graceMs);
       graceTimer.unref?.();
       if (child.exitCode !== null || child.signalCode !== null) onExit(); else child.once("exit", onExit);
     }));
   }
 
   private hasActiveCapabilityForWorkspace(workspaceKey: string): boolean {
-    for (const c of this.server.capabilities.values()) {
-      if (normalizePathKey(path.resolve(c.cwd)) === workspaceKey) return true;
-    }
+    for (const c of this.server.capabilities.values()) if (normalizePathKey(path.resolve(c.cwd)) === workspaceKey) return true;
     return false;
   }
 
@@ -2452,13 +2379,12 @@ export class CodeModeHost {
       if (active > 0) pool.targetDepth = Math.min(MAX_BURST_WARM_DEPTH, Math.max(pool.targetDepth, burstTarget));
       for (let i = pool.slots.length - 1; i >= 0; i -= 1) {
         const slot = pool.slots[i]!;
-        if (slot.nodeBinary === nodeBinary && !slot.child.killed && slot.child.exitCode === null && slot.child.signalCode === null && !slot.child.stdin.destroyed) continue;
-        pool.slots.splice(i, 1); void this.terminateWorker(this.disposeWarmSlot(slot));
+        if (slot.nodeBinary === nodeBinary && this.isWarmChildHealthy(slot.child)) continue;
+        pool.slots.splice(i, 1); this.discardWarmSlot(slot);
       }
       if (pool.slots.length > 0) {
         const chosen = pool.slots.reduce((a, b) => b.spawnedAt < a.spawnedAt || (b.spawnedAt === a.spawnedAt && b.spawnSeq < a.spawnSeq) ? b : a);
-        pool.slots.splice(pool.slots.indexOf(chosen), 1); this.disposeWarmSlot(chosen);
-        return { child: chosen.child, spawnedAt: chosen.spawnedAt, spawnSeq: chosen.spawnSeq };
+        pool.slots.splice(pool.slots.indexOf(chosen), 1); this.disposeWarmSlot(chosen); return { child: chosen.child, spawnedAt: chosen.spawnedAt, spawnSeq: chosen.spawnSeq };
       }
     }
     if (active > 0 && !pool) this.raiseWarmDepth(key, burstTarget);
@@ -2466,9 +2392,7 @@ export class CodeModeHost {
   }
 
   private returnWarmWorker(workspaceRoot: string, nodeBinary: string, child: ChildProcessWithoutNullStreams, spawnedAt: number, spawnSeq = ++this.warmWorkerSpawnSeq): boolean {
-    const key = normalizePathKey(workspaceRoot);
-    if (this.server.disposed || !this.limits.enabled || !this.hasActiveCapabilityForWorkspace(key)) return false;
-    if (child.killed || child.exitCode !== null || child.signalCode !== null || child.stdin.destroyed || !child.stdin.writable) return false;
+    const key = normalizePathKey(workspaceRoot); if (!this.canUseWarmPool(key) || !this.isWarmChildHealthy(child, true)) return false;
     const pool = this.ensureWarmPool(key, 1);
     if (pool.slots.length >= pool.targetDepth) return false;
     this.registerWarmSlot(key, pool, child, nodeBinary, spawnedAt, spawnSeq); this.touchWarmWorkerPool(key, pool);
@@ -2476,12 +2400,10 @@ export class CodeModeHost {
   }
 
   private scheduleWarmWorker(workspaceRoot: string, nodeBinary: string, targetDepth?: number): void {
-    const key = normalizePathKey(workspaceRoot);
-    if (this.server.disposed || !this.limits.enabled || !this.hasActiveCapabilityForWorkspace(key)) return;
+    const key = normalizePathKey(workspaceRoot); if (!this.canUseWarmPool(key)) return;
     const existed = this.warmWorkers.has(key), pool = this.ensureWarmPool(key, Math.min(MAX_BURST_WARM_DEPTH, targetDepth ?? 1));
     if (existed) { if (targetDepth !== undefined) pool.targetDepth = Math.min(MAX_BURST_WARM_DEPTH, Math.max(pool.targetDepth, targetDepth)); if (pool.slots.length > 0) this.refreshWarmWorkerPool(key, pool); }
-    const inFlight = this.activeWorkspaceExecutions.get(key) ?? 0;
-    if (inFlight > 1) return;
+    const inFlight = this.activeWorkspaceExecutions.get(key) ?? 0; if (inFlight > 1) return;
     while (pool.slots.length + inFlight < pool.targetDepth) {
       let child: ChildProcessWithoutNullStreams;
       try { child = this.spawnWorkerProcess(nodeBinary, workspaceRoot); } catch { break; }
@@ -2490,11 +2412,10 @@ export class CodeModeHost {
   }
 
   private shrinkWarmPool(key: string): void {
-    const pool = this.warmWorkers.get(key);
-    if (!pool) return;
-    if (!this.server.disposed && this.limits.enabled && this.hasActiveCapabilityForWorkspace(key)) {
+    const pool = this.warmWorkers.get(key); if (!pool) return;
+    if (this.canUseWarmPool(key)) {
       pool.targetDepth = Math.min(MAX_WARM_DEPTH, Math.max(1, pool.targetDepth));
-      while (pool.slots.length > pool.targetDepth) void this.terminateWorker(this.disposeWarmSlot(pool.slots.pop()!));
+      while (pool.slots.length > pool.targetDepth) this.discardWarmSlot(pool.slots.pop()!);
     } else if (pool.slots.length === 0) { pool.targetDepth = 1; this.warmWorkers.delete(key); }
   }
 

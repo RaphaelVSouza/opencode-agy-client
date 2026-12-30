@@ -4435,6 +4435,17 @@ describe("namespace-less bare MCP plugin tools", () => {
     },
     { extra: { mcpServerNames: ["mcp"], bareMcpToolNames: [] }, ok: false },
   );
+
+  workerTest(
+    "MCP server names take precedence over bare plugin tools on collision",
+    "return await tools.mcp({});",
+    ({ worker, done }) => {
+      expect(typeof done.error).toBe("string");
+      expect(done.error).toContain("is an MCP namespace");
+      expect(worker.messages.some((message) => message.type === "mcp_call")).toBe(false);
+    },
+    { extra: { mcpServerNames: ["mcp"], bareMcpToolNames: ["mcp"] }, ok: false },
+  );
 });
 
 describe("Code Mode PEM redaction across read windows and grep paths", () => {
@@ -4771,6 +4782,25 @@ describe("Bugs 32-33: grep window/PEM redaction and htmlToMarkdown nesting", () 
           expect(grep.matches[0].text).toBe("token=[REDACTED]");
         }
         expect(JSON.stringify(result)).not.toContain("LEAKME");
+      },
+    },
+    {
+      name: "keeps long-line grep windows centered on the match after secret scrubbing shrinks the line",
+      files: {
+        "shifted-secret.txt": "token=" + "a".repeat(800) + " " + "x".repeat(1200) + "needle" + "y".repeat(1200) + "\n",
+      },
+      code: [
+        'const line = await tools.grep({ pattern: "needle", path: "shifted-secret.txt" });',
+        'const multi = await tools.grep({ pattern: "needle", path: "shifted-secret.txt", multiline: true });',
+        "return { line, multi };",
+      ].join("\n"),
+      check: (result) => {
+        for (const grep of [result.line, result.multi]) {
+          expect(grep.matches).toHaveLength(1);
+          expect(grep.matches[0].text).toContain("needle");
+          expect(grep.matches[0].text).not.toContain("aaaa");
+          expect(grep.matches[0].text.length).toBeLessThanOrEqual(1006);
+        }
       },
     },
     {

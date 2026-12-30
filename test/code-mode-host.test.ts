@@ -2245,6 +2245,8 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
     ["http 503 text", new Error("HTTP 503 Service Unavailable"), true],
     ["http 501 text", new Error("HTTP 501 Not Implemented"), false],
     ["aborted", new Error("MCP request fake.tools/list was aborted"), false],
+    ["wrapped spawn ENOENT", new Error("fake process error: spawn missing-server ENOENT"), false],
+    ["wrapped spawn EACCES", new Error("fake process error: spawn blocked-server EACCES"), false],
   ];
   test.each(transientErrorCases)("isTransientMcpError handles %s", (_label, error, expected) => {
     expect(isTransientMcpError(error)).toBe(expected);
@@ -3358,6 +3360,27 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       tool: { list: async () => registeredTools },
       permission: { assert: async (input: any) => { permissionCalls.push(input); } },
     }, isReadOnlySession: () => readOnlySession });
+  });
+
+  test("toolSubPrefix filters stdio and cached catalog search results", async () => {
+    const cwd = process.cwd();
+    const entries: Array<readonly [string, any]> = [["browser", { type: "local", enabled: true, command: [process.execPath, "-e", "0"] }]];
+    await withHost(async (host) => {
+      // SAFETY: test stubs private stdio client connection and inspects cached search results.
+      const hostAny = host as any;
+      const deadline = Date.now() + 5_000;
+      const tools = [
+        { name: "tabs.open", description: "Open a tab", inputSchema: { type: "object", properties: {} } },
+        { name: "files.list", description: "List files", inputSchema: { type: "object", properties: {} } },
+      ];
+      hostAny.getOrConnectProxiedClient = async () => ({ tools, ensureToolsFresh: async () => {} });
+      const live = await hostAny.handleProxiedSearch({ server: "browser.tabs" }, deadline) as Array<Record<string, any>>;
+      expect(live.map((item) => ({ server: item.server, tool: item.tool }))).toEqual([{ server: "browser", tool: "tabs.open" }]);
+      hostAny.getOrConnectProxiedClient = async () => { throw new Error("offline"); };
+      const cached = await hostAny.handleProxiedSearch({ server: "browser.files" }, deadline) as Array<Record<string, any>>;
+      expect(cached.map((item) => ({ server: item.server, tool: item.tool }))).toEqual([{ server: "browser", tool: "files.list" }]);
+      expect(cached[0]!.stale).toBe(true);
+    }, { cwd, options: { enabled: true, mcpAllow: ["browser"] }, servers: () => entries, ctx: { tool: { list: async () => [] } } });
   });
 });
 

@@ -577,7 +577,7 @@ async function recoverCanonicalPath(root, absoluteLexical, options) {
 
 async function listSafeEntryNames(dirAbsolute, boundary, external) {
   const dirents = await fs.readdir(dirAbsolute, { withFileTypes: true });
-  const kept = await Promise.all(dirents.map(async (dirent) => {
+  const kept = await mapWithBoundedConcurrency(dirents, WALK_CONCURRENCY, async (dirent) => {
     const entryAbsolute = path.join(dirAbsolute, dirent.name);
     const isSensitive = (target) => external ? isSensitiveExternalPath(target) : isSensitiveRelativePath(path.relative(boundary, target), SENSITIVE_PATH_OPTIONS);
     if (isSensitive(entryAbsolute)) return undefined;
@@ -586,7 +586,7 @@ async function listSafeEntryNames(dirAbsolute, boundary, external) {
       if (!real || !isPathInsideRoot(boundary, real) || isSensitive(real)) return undefined;
     }
     return dirent.name;
-  }));
+  });
   return kept.filter((name) => typeof name === "string").sort((a, b) => a.localeCompare(b));
 }
 
@@ -619,6 +619,10 @@ async function buildMissingReadError(root, requested, absoluteLexical, options) 
   return new Error(message);
 }
 
+function readPaginationWindow(total, offset, limit) {
+  const tail = offset < 0 || (offset > total && total > 0), startOffset = offset < 0 ? Math.max(1, total + offset + 1) : tail ? Math.max(1, total - limit + 1) : offset, startIdx = startOffset - 1;
+  return { startOffset, tail, startIdx, endIdx: Math.min(total, startIdx + limit) };
+}
 export function scanReadLineWindow(text, offset, limit) {
   const reqStartIdx = offset - 1;
   const reqWinStart = Math.max(0, reqStartIdx - 64);
@@ -638,11 +642,7 @@ export function scanReadLineWindow(text, offset, limit) {
     }
     nlCount += 1;
   }
-  const totalLines = nlCount + 1;
-  let startOffset = offset, tail = false;
-  if (offset < 0) { startOffset = Math.max(1, totalLines + offset + 1); tail = true; }
-  else if (offset > totalLines && totalLines > 0) { startOffset = Math.max(1, totalLines - limit + 1); tail = true; }
-  const startIdx = startOffset - 1, endIdx = Math.min(totalLines, startIdx + limit);
+  const totalLines = nlCount + 1; const { startOffset, tail, startIdx, endIdx } = readPaginationWindow(totalLines, offset, limit);
   const windowed = totalLines > limit + 128;
   const winStart = windowed ? Math.max(0, startIdx - 64) : 0;
   const winEnd = windowed ? Math.min(totalLines, endIdx + 64) : totalLines;
@@ -668,12 +668,8 @@ async function readTool(input, root, limits, checkExternalPath) {
   const stat = resolved.stat ?? await fs.stat(absolute);
   const displayPath = formatDisplayPath(root, absolute, isExternal);
   if (stat.isDirectory()) {
-    const names = await listSafeEntryNames(absolute, boundary, isExternal);
-    let startOffset = offset, tail = false;
-    if (offset < 0) { startOffset = Math.max(1, names.length + offset + 1); tail = true; }
-    else if (offset > names.length && names.length > 0) { startOffset = Math.max(1, names.length - limit + 1); tail = true; }
-    const selected = names.slice(startOffset - 1, startOffset - 1 + limit);
-    const truncated = startOffset - 1 + selected.length < names.length;
+    const names = await listSafeEntryNames(absolute, boundary, isExternal), { startOffset, tail, startIdx, endIdx } = readPaginationWindow(names.length, offset, limit);
+    const selected = names.slice(startIdx, endIdx), truncated = startIdx + selected.length < names.length;
     return { path: displayPath, entries: selected, totalEntries: names.length, truncated, ...(tail ? { tail: true } : {}), ...(truncated ? { next: startOffset + selected.length } : {}) };
   }
   if (!stat.isFile()) throw new Error(`Path is not a file: ${displayPath}`);
@@ -755,7 +751,9 @@ function windowLongLine(line, matchIndex) {
 
 function scrubbedGrepLine(line, matchIndex) {
   const scrubbed = scrubSecrets(line);
-  return line.length > GREP_LONG_LINE_LIMIT ? windowLongLine(scrubbed, matchIndex) : scrubbed;
+  if (line.length <= GREP_LONG_LINE_LIMIT) return scrubbed;
+  const scrubbedIndex = matchIndex !== undefined && scrubbed.length !== line.length && scrubbed.length > GREP_LONG_LINE_LIMIT ? scrubSecrets(line.slice(0, matchIndex)).length : matchIndex;
+  return windowLongLine(scrubbed, scrubbedIndex);
 }
 
 async function grepTool(input, root, limits, checkExternalPath) {
@@ -1611,8 +1609,8 @@ async function runCodeMode(options, hostBridge, onToolEvent) {
     resolve: (p) => {
       if (p.length === 1 && p[0] === "search" && !searchOwnedByProxied) return searchTool;
       if (p.length === 1 && Object.hasOwn(builtinTools, p[0]) && !(p[0] === "search" && searchOwnedByProxied)) return builtinTools[p[0]];
-      if (p.length === 1 && bareToolSet.has(p[0])) return Host.fn(async ([args], call) => runStep("__mcp_call", { server: "opencode-plugin-tools", tool: p[0], args: args ?? {} }, call?.signal), { type: "async" });
       if (p.length === 1 && mcpServerSet.has(p[0])) return Host.fail("UnknownTool", "tools." + p[0] + " is an MCP namespace; call tools." + p[0] + ".<tool>(args) or await search({ server: \"" + p[0] + "\" })", ["search({ server: \"" + p[0] + "\" })"]);
+      if (p.length === 1 && bareToolSet.has(p[0])) return Host.fn(async ([args], call) => runStep("__mcp_call", { server: "opencode-plugin-tools", tool: p[0], args: args ?? {} }, call?.signal), { type: "async" });
       if (p.length >= 2 && p.length <= 4 && mcpServerSet.has(p[0])) {
         const toolPath = p.slice(1).join(".");
         return Host.fn(async ([args], call) => runStep("__mcp_call", { server: p[0], tool: toolPath, args: args ?? {} }, call?.signal), { type: "async" });

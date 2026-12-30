@@ -119,39 +119,30 @@ export function realpathCanonical(value: string): Promise<string> {
   return cachedRealpathNativeAsync(value);
 }
 
-function canonicalAncestors(resolved: string): ReadonlyArray<{ readonly candidate: string; readonly missing: readonly string[] }> {
-  const candidates: Array<{ readonly candidate: string; readonly missing: readonly string[] }> = [];
+function* canonicalAncestors(resolved: string): Generator<{ readonly candidate: string; readonly missing: readonly string[] }> {
   const missing: string[] = [];
-  for (let cur: string | undefined = resolved; cur !== undefined; cur = stepParent(cur, missing)) {
-    candidates.push({ candidate: cur, missing: [...missing] });
-  }
-  return candidates;
+  for (let cur: string | undefined = resolved; cur !== undefined; cur = stepParent(cur, missing)) yield { candidate: cur, missing: [...missing] };
 }
 
 const joinMissingSegments = (real: string, missing: readonly string[]): string =>
   missing.length === 0 ? real : path.join(real, ...missing);
 
-/** Resolves symlinks while preserving missing trailing path segments under the nearest existing ancestor. */
-export function canonicalizePath(value: string): string {
-  const resolved = path.resolve(value);
+function canonicalizeResolved(resolved: string, realpath: (candidate: string) => string): string {
   for (const { candidate, missing } of canonicalAncestors(resolved)) {
-    try {
-      return joinMissingSegments(fs.realpathSync.native(candidate), missing);
-    } catch (err) {
-      if (!isEnoent(err)) return resolved;
-    }
+    try { return joinMissingSegments(realpath(candidate), missing); } catch (err) { if (!isEnoent(err)) return resolved; }
   }
   return resolved;
+}
+
+/** Resolves symlinks while preserving missing trailing path segments under the nearest existing ancestor. */
+export function canonicalizePath(value: string): string {
+  return canonicalizeResolved(path.resolve(value), (candidate) => fs.realpathSync.native(candidate));
 }
 
 export async function canonicalizePathAsync(value: string): Promise<string> {
   const resolved = path.resolve(value);
   for (const { candidate, missing } of canonicalAncestors(resolved)) {
-    try {
-      return joinMissingSegments(await realpathCanonical(candidate), missing);
-    } catch (err) {
-      if (!isEnoent(err)) return resolved;
-    }
+    try { return joinMissingSegments(await realpathCanonical(candidate), missing); } catch (err) { if (!isEnoent(err)) return resolved; }
   }
   return resolved;
 }
@@ -653,19 +644,36 @@ export function createNdjsonLineParser(
   options?: { readonly maxBytes?: number; readonly onOverflow?: () => void; readonly raw?: boolean; readonly maxLineChars?: number },
 ): { push(chunk: Buffer): void; flush(): void } {
   const decoder = new StringDecoder("utf8"), maxBytes = options?.maxBytes, raw = options?.raw === true, maxChars = options?.maxLineChars;
-  let chunks: string[] = [], pendingBytes = 0, pendingChars = 0;
+  let chunks: string[] = [], pendingBytes = 0, pendingChars = 0, discarding = false;
   const utf8Bytes = (s: string) => Buffer.byteLength(s, "utf8");
   const exceedsMax = (s: string, limit: number) => s.length > limit || !fitsUtf8Bytes(s, limit);
   const reset = () => { chunks = []; pendingBytes = 0; pendingChars = 0; };
   const capTail = (s: string) => (maxChars !== undefined && s.length > maxChars ? s.slice(-maxChars) : s);
-  const append = (s: string, accumulate = true) => {
+  const overflow = () => { reset(); discarding = true; options?.onOverflow?.(); };
+  const append = (s: string) => {
+    if (!s) return;
     chunks.push(s);
-    if (raw) {
-      pendingChars = accumulate ? pendingChars + s.length : s.length;
-      if (maxChars !== undefined && pendingChars > maxChars) { const joined = capTail(chunks.join("")); chunks = joined ? [joined] : []; pendingChars = joined.length; if (maxBytes !== undefined) pendingBytes = utf8Bytes(joined); }
-      else if (maxBytes !== undefined) pendingBytes = accumulate ? pendingBytes + utf8Bytes(s) : utf8Bytes(s);
-    } else if (maxBytes !== undefined) pendingBytes = accumulate ? pendingBytes + utf8Bytes(s) : utf8Bytes(s);
-    if (maxBytes !== undefined && pendingBytes > maxBytes) { reset(); options?.onOverflow?.(); }
+    if (maxBytes !== undefined) pendingBytes += utf8Bytes(s);
+    if (raw && maxChars !== undefined) {
+      pendingChars += s.length;
+      let excess = pendingChars - maxChars;
+      while (excess > 0 && chunks.length > 0) {
+        const first = chunks[0]!;
+        if (first.length <= excess) {
+          chunks.shift();
+          pendingChars -= first.length;
+          excess -= first.length;
+          if (maxBytes !== undefined) pendingBytes -= utf8Bytes(first);
+        } else {
+          const cut = first.slice(0, excess);
+          chunks[0] = first.slice(excess);
+          pendingChars -= excess;
+          excess = 0;
+          if (maxBytes !== undefined) pendingBytes -= utf8Bytes(cut);
+        }
+      }
+    }
+    if (maxBytes !== undefined && pendingBytes > maxBytes) overflow();
   };
   const writeLine = (rawLine: string): boolean => {
     const line = raw ? capTail(rawLine.replace(/\r$/, "")) : rawLine.trim();
@@ -678,22 +686,37 @@ export function createNdjsonLineParser(
     push(chunk: Buffer) {
       const decoded = decoder.write(chunk);
       if (decoded.length === 0) return;
-      let cursor = 0, nl = decoded.indexOf("\n");
-      if (nl === -1) return append(decoded);
-      while (nl !== -1) {
+      let cursor = 0;
+      while (cursor < decoded.length) {
+        const nl = decoded.indexOf("\n", cursor);
+        if (nl === -1) {
+          if (!discarding) append(decoded.slice(cursor));
+          return;
+        }
         const segment = decoded.slice(cursor, nl);
         cursor = nl + 1;
+        if (discarding) { discarding = false; reset(); continue; }
         const rawLine = chunks.length > 0 ? (chunks.push(segment), chunks.join("")) : segment;
         reset();
         if (!writeLine(rawLine)) return;
-        nl = decoded.indexOf("\n", cursor);
       }
-      if (cursor < decoded.length) append(decoded.slice(cursor), false);
     },
     flush() {
       const rest = decoder.end();
-      if (raw) { const line = chunks.join("") + rest; reset(); if (line.length > 0) onLine(line); return; }
-      if (rest) append(rest, false);
+      if (raw) {
+        if (rest && !discarding) append(rest);
+        if (discarding) { discarding = false; reset(); return; }
+        const line = chunks.join("");
+        reset();
+        if (line.length > 0) onLine(line);
+        return;
+      }
+      if (rest) append(rest);
+      if (discarding) { discarding = false; reset(); return; }
+      if (chunks.length === 0) return;
+      const line = chunks.join("");
+      reset();
+      writeLine(line);
     },
   };
 }

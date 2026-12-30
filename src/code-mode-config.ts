@@ -189,22 +189,18 @@ function finishRuntimeProbe(binaryPath: string, cacheKey: string | undefined, st
 const statOrUndefinedSync = (p: string): fs.Stats | undefined => { try { return fs.statSync(p); } catch { return undefined; } };
 const statOrUndefinedAsync = async (p: string): Promise<fs.Stats | undefined> => { try { return await fs.promises.stat(p); } catch { return undefined; } };
 
+const RUNTIME_VERSION_OPTIONS = { encoding: "utf8" as const, timeout: 3_000, windowsHide: true, shell: false };
+
 /** Probes a Node.js or Bun executable for Code Mode minimum version compatibility. */
 function probeCodeModeRuntime(binaryPath: string): CodeModeRuntimeProbeResult {
-  const { key, cached } = lookupRuntimeProbe(binaryPath, statOrUndefinedSync(binaryPath));
-  if (cached) return cached;
-  const res = spawnSync(binaryPath, ["--version"], { encoding: "utf8", timeout: 3_000, windowsHide: true, shell: false });
-  return finishRuntimeProbe(binaryPath, key, res.stdout, res.status === 0);
+  const { key, cached } = lookupRuntimeProbe(binaryPath, statOrUndefinedSync(binaryPath)); if (cached) return cached;
+  const res = spawnSync(binaryPath, ["--version"], RUNTIME_VERSION_OPTIONS); return finishRuntimeProbe(binaryPath, key, res.stdout, res.status === 0);
 }
 
 /** Asynchronously probes a Node.js or Bun executable for Code Mode minimum version compatibility. */
 async function probeCodeModeRuntimeAsync(binaryPath: string): Promise<CodeModeRuntimeProbeResult> {
-  const { key, cached } = lookupRuntimeProbe(binaryPath, await statOrUndefinedAsync(binaryPath));
-  if (cached) return cached;
-  const outcome = await new Promise<{ readonly stdout: unknown; readonly ok: boolean }>((resolve) => {
-    execFile(binaryPath, ["--version"], { encoding: "utf8", timeout: 3_000, windowsHide: true, shell: false, maxBuffer: 64 * 1024 }, (error, stdout) => resolve({ stdout, ok: !error }));
-  });
-  return finishRuntimeProbe(binaryPath, key, outcome.stdout, outcome.ok);
+  const { key, cached } = lookupRuntimeProbe(binaryPath, await statOrUndefinedAsync(binaryPath)); if (cached) return cached;
+  const outcome = await new Promise<{ readonly stdout: unknown; readonly ok: boolean }>((resolve) => execFile(binaryPath, ["--version"], { ...RUNTIME_VERSION_OPTIONS, maxBuffer: 64 * 1024 }, (error, stdout) => resolve({ stdout, ok: !error }))); return finishRuntimeProbe(binaryPath, key, outcome.stdout, outcome.ok);
 }
 
 function runtimeDiagnosticCacheKey(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string {
@@ -315,37 +311,24 @@ function* runtimeDiagnosticSteps(
 const runRuntimeDiagnosticSteps = (steps: ReturnType<typeof runtimeDiagnosticSteps>): CodeModeRuntimeDiagnostic => { let step = steps.next(); while (!step.done) step = steps.next(step.value as boolean | CodeModeRuntimeProbeResult); return step.value; };
 const runRuntimeDiagnosticStepsAsync = async (steps: ReturnType<typeof runtimeDiagnosticSteps>): Promise<CodeModeRuntimeDiagnostic> => { let step = steps.next(); while (!step.done) step = steps.next((await step.value) as boolean | CodeModeRuntimeProbeResult); return step.value; };
 
-export function resolveCodeModeRuntimeDiagnostic(
-  env: NodeJS.ProcessEnv = process.env,
-  platform: NodeJS.Platform = process.platform,
-  probeFn: (binaryPath: string) => CodeModeRuntimeProbeResult = probeCodeModeRuntime,
-): CodeModeRuntimeDiagnostic {
-  const cacheKey = runtimeDiagnosticCacheKey(env, platform);
-  const live = getLiveDiagnosticEntry(probeFn, cacheKey);
-  if (live) {
-    const foundPath = live.entry.diagnostic.path;
-    const cached = foundPath ? validateDiagnosticStat(live.cache, cacheKey, live.entry, statOrUndefinedSync(foundPath)) : { ...live.entry.diagnostic };
-    if (cached !== undefined) return cached;
-  }
+function liveDiagnosticCacheHit(live: { readonly cache: Map<string, CachedCodeModeRuntimeDiagnostic>; readonly entry: CachedCodeModeRuntimeDiagnostic } | undefined, cacheKey: string, stat: fs.Stats | undefined): CodeModeRuntimeDiagnostic | undefined {
+  if (!live) return undefined;
+  return live.entry.diagnostic.path ? validateDiagnosticStat(live.cache, cacheKey, live.entry, stat) : { ...live.entry.diagnostic };
+}
 
+export function resolveCodeModeRuntimeDiagnostic(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform, probeFn: (binaryPath: string) => CodeModeRuntimeProbeResult = probeCodeModeRuntime): CodeModeRuntimeDiagnostic {
+  const cacheKey = runtimeDiagnosticCacheKey(env, platform), live = getLiveDiagnosticEntry(probeFn, cacheKey);
+  const cached = liveDiagnosticCacheHit(live, cacheKey, live && live.entry.diagnostic.path ? statOrUndefinedSync(live.entry.diagnostic.path) : undefined);
+  if (cached !== undefined) return cached;
   const diagnostic = runRuntimeDiagnosticSteps(runtimeDiagnosticSteps(env, platform, platform === "win32", isExecutableFile, probeFn));
   return finishRuntimeDiagnostic(probeFn, cacheKey, diagnostic, diagnostic.path ? statOrUndefinedSync(diagnostic.path) : undefined);
 }
 
 /** Asynchronously resolves a compatible Node.js 24+ or Bun 1.4+ executable with diagnostic details. */
-export async function resolveCodeModeRuntimeDiagnosticAsync(
-  env: NodeJS.ProcessEnv = process.env,
-  platform: NodeJS.Platform = process.platform,
-  probeFn: (binaryPath: string) => Promise<CodeModeRuntimeProbeResult> = probeCodeModeRuntimeAsync,
-): Promise<CodeModeRuntimeDiagnostic> {
-  const cacheKey = runtimeDiagnosticCacheKey(env, platform);
-  const live = getLiveDiagnosticEntry(probeFn, cacheKey);
-  if (live) {
-    const foundPath = live.entry.diagnostic.path;
-    const cached = foundPath ? validateDiagnosticStat(live.cache, cacheKey, live.entry, await statOrUndefinedAsync(foundPath)) : { ...live.entry.diagnostic };
-    if (cached !== undefined) return cached;
-  }
-
+export async function resolveCodeModeRuntimeDiagnosticAsync(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform, probeFn: (binaryPath: string) => Promise<CodeModeRuntimeProbeResult> = probeCodeModeRuntimeAsync): Promise<CodeModeRuntimeDiagnostic> {
+  const cacheKey = runtimeDiagnosticCacheKey(env, platform), live = getLiveDiagnosticEntry(probeFn, cacheKey);
+  const cached = liveDiagnosticCacheHit(live, cacheKey, live && live.entry.diagnostic.path ? await statOrUndefinedAsync(live.entry.diagnostic.path) : undefined);
+  if (cached !== undefined) return cached;
   const diagnostic = await runRuntimeDiagnosticStepsAsync(runtimeDiagnosticSteps(env, platform, platform === "win32", isExecutableFileAsync, probeFn));
   return finishRuntimeDiagnostic(probeFn, cacheKey, diagnostic, diagnostic.path ? await statOrUndefinedAsync(diagnostic.path) : undefined);
 }
