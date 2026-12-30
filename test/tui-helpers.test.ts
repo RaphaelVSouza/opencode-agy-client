@@ -442,7 +442,7 @@ describe("structured RPC events and block state helpers", () => {
     const cleared = nextBlockAlertState({ block: tos, alert: tos.message }, { kind: "state_changed", block: { kind: "none" } }, now);
     expect(cleared).toEqual(expect.objectContaining({
       block: { kind: "none" }, alert: "", wasBlocked: true, isBlocked: false, resumed: true,
-      notice: { transition: "unblocked", title: "Antigravity resumed", message: "Antigravity quota checks are active again." },
+      notice: { transition: "unblocked", title: "Antigravity resumed", message: "Antigravity requests and quota checks are active again." },
     }));
   });
 
@@ -450,9 +450,9 @@ describe("structured RPC events and block state helpers", () => {
     const now = 1_700_000_000_000;
     const cooldown: AgyBlockState = { kind: "cooldown", untilMs: now + 60_000, message: "cooldown active" };
     const tos: AgyBlockState = { kind: "tos_disabled", message: "disabled for ToS" };
-    const blockedCooldown = { transition: "blocked", title: "Antigravity paused", message: "Antigravity quota is paused during cooldown." };
-    const blockedTos = { transition: "blocked", title: "Antigravity paused", message: "Google disabled Antigravity on this account for a Terms of Service violation." };
-    const unblocked = { transition: "unblocked", title: "Antigravity resumed", message: "Antigravity quota checks are active again." };
+    const blockedCooldown = { transition: "blocked", title: "Antigravity paused", message: "Antigravity requests and quota checks are paused during cooldown." };
+    const blockedTos = { transition: "blocked", title: "Antigravity paused", message: "Google disabled Antigravity on this account for a Terms of Service violation. Switch accounts with /connect or check /agy-status." };
+    const unblocked = { transition: "unblocked", title: "Antigravity resumed", message: "Antigravity requests and quota checks are active again." };
     expect(formatBlockTransitionNotice(undefined, { kind: "none" }, now)).toBeUndefined();
     expect(formatBlockTransitionNotice(undefined, cooldown, now)).toEqual(blockedCooldown);
     expect(formatBlockTransitionNotice(undefined, tos, now)).toEqual(blockedTos);
@@ -842,7 +842,7 @@ describe("TUI settings helpers", () => {
     for (const nonDecimalPort of ["0x10", "1e3", "+80"]) {
       expect(validateQuotaBridgePortInput(nonDecimalPort)).toEqual({
         ok: false,
-        message: "Enter a whole number from 1 to 65535, or leave empty for automatic.",
+        message: "Enter a whole number from 1 to 65535, or leave empty (or 0) for automatic.",
       });
     }
 
@@ -857,11 +857,11 @@ describe("TUI settings helpers", () => {
     });
     expect(validateQuotaBridgeTokenInput(`  ${validSecret}  `)).toEqual({
       ok: false,
-      message: "Remove spaces at the start or end of the token.",
+      message: "Remove spaces or whitespace at the start or end of the token.",
     });
     expect(validateQuotaBridgeTokenInput(" ".repeat(QUOTA_BRIDGE_TOKEN_MIN_LENGTH))).toEqual({
       ok: false,
-      message: "Remove spaces at the start or end of the token.",
+      message: "Remove spaces or whitespace at the start or end of the token.",
     });
 
     expect(
@@ -882,8 +882,8 @@ describe("TUI settings helpers", () => {
   });
 
   test("formatSettingsError falls back safely for invalid_input and storage_failed without a message", () => {
-    expect(formatSettingsError({ data: { code: "invalid_input" } })).toBe("Invalid setting value.");
-    expect(formatSettingsError({ data: { code: "storage_failed" } })).toBe("Failed to save Antigravity settings.");
+    expect(formatSettingsError({ data: { code: "invalid_input" } })).toBe("Invalid setting value. Check the field format and try again.");
+    expect(formatSettingsError({ data: { code: "storage_failed" } })).toBe("Could not save Antigravity settings. Check that the OpenCode server is running and try again.");
   });
 
   test("parseSettingsSnapshot defaults mcpForward.enabled to the built-in default when the section is absent", () => {
@@ -1290,7 +1290,7 @@ propTest(
     expect(dialog).not.toContain("NaN");
     expect(dialog).not.toContain("Infinity");
     if (validCount === 0) {
-      expect(dialog).toBe(fallbackText.trim() || "No Antigravity quota data available.");
+      expect(dialog).toBe(fallbackText.trim() || "No Antigravity quota data available. Run /agy-status to verify your sign-in.");
     } else {
       const lines = dialog.split("\n");
       expect(lines).toHaveLength(validCount);
@@ -1453,7 +1453,8 @@ describe("buildComposerTopBanner", () => {
     expect(banner?.text).toContain("Line one");
     expect(banner?.text).not.toContain("\n");
     expect(banner!.text.length).toBeLessThanOrEqual(160);
-    expect(banner!.text.endsWith("…")).toBe(true);
+    expect(banner!.text).toContain("…");
+    expect(banner!.text.endsWith(" Click for status.")).toBe(true);
   });
 });
 
@@ -1670,7 +1671,7 @@ describe("TUI options and sidebar formatting", () => {
     expect(formatRpcError({ data: { message: "quota paused" } })).toBe("quota paused");
     expect(formatRpcError({ message: "direct error" })).toBe("direct error");
     expect(formatRpcError("raw text")).toBe("raw text");
-    expect(formatRpcError(null)).toBe("Antigravity request failed.");
+    expect(formatRpcError(null)).toBe("Antigravity request failed. Check that the OpenCode server is running and try again.");
   });
 });
 
@@ -1785,7 +1786,7 @@ propTest(
       entries: gen.array(pbtValidQuotaEntryGen, { minLength: 0, maxLength: 4 }),
     }),
     ({ summary, markdown, block, text, entries }) => {
-      const expectedSummary = typeof summary === "string" && summary.trim() ? summary.trim() : "No Antigravity status summary returned.";
+      const expectedSummary = typeof summary === "string" && summary.trim() ? summary.trim() : "Antigravity did not return a status summary. Run /agy-status again or check the OpenCode server.";
       const statusInput: Record<string, unknown> = { summary, ...(markdown !== undefined ? { markdown } : {}), ...(block !== undefined ? { block } : {}) };
       const expectedStatus: Record<string, unknown> = { summary: expectedSummary };
       if (typeof markdown === "string" && markdown.trim()) expectedStatus.markdown = markdown;
@@ -1922,7 +1923,7 @@ propTest(
     } else if (/^\d+$/.test(trimmed) && Number.isInteger(Number(trimmed)) && Number(trimmed) >= 1 && Number(trimmed) <= 65_535) {
       expect(result).toEqual({ ok: true, port: Number(trimmed) });
     } else {
-      expect(result).toEqual({ ok: false, message: "Enter a whole number from 1 to 65535, or leave empty for automatic." });
+      expect(result).toEqual({ ok: false, message: "Enter a whole number from 1 to 65535, or leave empty (or 0) for automatic." });
     }
   }).example(["0"]).example(["007"]).example(["65536"]).example([" 42 "]),
 );
@@ -1943,7 +1944,7 @@ propTest(
   property(pbtTokenInputGen, (raw) => {
     const result = validateQuotaBridgeTokenInput(raw);
     if (raw !== raw.trim()) {
-      expect(result).toEqual({ ok: false, message: "Remove spaces at the start or end of the token." });
+      expect(result).toEqual({ ok: false, message: "Remove spaces or whitespace at the start or end of the token." });
     } else if (raw.length >= QUOTA_BRIDGE_TOKEN_MIN_LENGTH) {
       expect(result).toEqual({ ok: true, token: raw });
     } else {
@@ -2034,7 +2035,7 @@ describe("shared pure UI state helpers", () => {
   });
 
   test("validateQuotaBridgeTokenInput handles unknown non-string values and extractHttpPluginErrorMessage unwraps payloads", () => {
-    const msg = `Quota bridge token must be at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters.`;
+    const msg = "Quota bridge token must be text, or leave empty to clear.";
     for (const bad of [undefined, null, 123, {}, []]) expect(validateQuotaBridgeTokenInput(bad)).toEqual({ ok: false, message: msg });
     expect(extractHttpPluginErrorMessage({ json: { message: "json msg", data: { message: "nested" } }, text: "text msg", error: "err" })).toBe("json msg");
     expect(extractHttpPluginErrorMessage({ json: { data: { message: "nested" } }, text: "text msg" })).toBe("nested");
@@ -2118,8 +2119,8 @@ describe("shared pure UI state helpers", () => {
   const b40SidebarCases: Array<[string, string, AgyBlockState | undefined, ReturnType<typeof formatSidebarAlert>]> = [
     ["empty rawAlert with tos_disabled block", "", { kind: "tos_disabled" }, { level: "low", text: TOS_DISABLED_MESSAGE }],
     ["whitespace rawAlert with tos_disabled block", "  \n ", { kind: "tos_disabled" }, { level: "low", text: TOS_DISABLED_MESSAGE }],
-    ["empty rawAlert with active cooldown block", "", { kind: "cooldown", untilMs: b40Now + 60_000 }, { level: "warn", text: "Antigravity cooldown active." }],
-    ["whitespace rawAlert with active cooldown block", " \t ", { kind: "cooldown", untilMs: b40Now + 60_000 }, { level: "warn", text: "Antigravity cooldown active." }],
+    ["empty rawAlert with active cooldown block", "", { kind: "cooldown", untilMs: b40Now + 60_000 }, { level: "warn", text: "Antigravity cooldown is active. Open /agy-status for remaining time." }],
+    ["whitespace rawAlert with active cooldown block", " \t ", { kind: "cooldown", untilMs: b40Now + 60_000 }, { level: "warn", text: "Antigravity cooldown is active. Open /agy-status for remaining time." }],
     ["empty rawAlert without block", "", undefined, undefined],
   ];
   test.each(b40SidebarCases)("B40 formatSidebarAlert: %s", (_name, rawAlert, block, expected) => {

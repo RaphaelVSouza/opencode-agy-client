@@ -558,7 +558,7 @@ const runeHost = host<RuneApp, Act, RuneReply, RuneSnap>({
         field.props.editor.SetText(nextValue);
         const tree = page.render(app.h.view);
         const texts = collectNodes(tree).filter((node) => node.type === "text").map((node) => node.props.text);
-        const portInvalidVisible = texts.includes("Enter a whole number from 1 to 65535, or leave empty for automatic.");
+        const portInvalidVisible = texts.includes("Enter a whole number from 1 to 65535, or leave empty (or 0) for automatic.");
         await flushMicrotasks(20);
         return { op, before, after: snap(app), portInvalidVisible, editorValue: nextValue };
       }

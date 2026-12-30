@@ -4,7 +4,7 @@ import { For, Show, createEffect, createMemo, createRoot, createSignal } from "s
 import { AgyRpc, type AgyBlockState, type AgySettingsSnapshot, type AgyUpdateSettingsInput } from "./rpc.js";
 import { AGY_RPC_ID } from "./rpc-events.js";
 import {
-  AGY_COMMAND_DESCRIPTORS, AUTO_UPDATE_COMMAND_TITLES, AUTO_UPDATE_TOAST_MESSAGES, QUOTA_BRIDGE_PORT_ENV, QUOTA_BRIDGE_TOKEN_ENV, QUOTA_REFRESH_INTERVAL_MS, SESSION_RESET_TOAST_MESSAGE,
+  AGY_COMMAND_DESCRIPTORS, AUTO_UPDATE_COMMAND_TITLES, AUTO_UPDATE_TOAST_MESSAGES, QUOTA_BRIDGE_PORT_ENV, QUOTA_BRIDGE_TOKEN_ENV, QUOTA_BRIDGE_TOKEN_MIN_LENGTH, QUOTA_REFRESH_INTERVAL_MS, SESSION_RESET_TOAST_MESSAGE,
   applySettingsToTuiOptions, areUtilityCommandsEnabled, blockStatesEqual, buildComposerTopBanner, buildMcpServerPickerItems, buildSettingsMenuRows, compactQuotaBadgeForWidth, createQuotaSequenceGuard,
   extractBlockStateFromRpcError, filterSelectOptions, formatDialogCloseTitle, formatQuotaBadge, formatQuotaDialogMessage, formatQuotaSidebar, formatSidebarAlert,
   formatRpcError, formatSettingsError, formatUpdateAvailableMessage, getAgyControlByRowId, hasAnySettingsOverride, hasOpencodeQuotaPlugin,
@@ -467,7 +467,7 @@ export default Plugin.define({
             copied = false;
           }
         }
-        setCopyFeedback(copied ? "Copied" : "Copy unavailable");
+        setCopyFeedback(copied ? "Copied" : "Clipboard copy unavailable in this terminal.");
         clearCopyTimer();
         copyTimer = setTimeout(() => { copyTimer = undefined; setCopyFeedback(""); }, 2000);
         (copyTimer as unknown as { unref?: () => void }).unref?.();
@@ -539,7 +539,7 @@ export default Plugin.define({
 
     async function runRefresh(): Promise<void> {
       const sessionID = currentSessionID();
-      if (!sessionID) { toast(undefined, "Open a session first before you refresh it.", "warning"); return; }
+      if (!sessionID) { toast(undefined, "Open a session before you refresh it.", "warning"); return; }
       try {
         await rpc.reset({ sessionID }, currentRpcOptions(sessionID));
         if (disposed) return;
@@ -547,7 +547,7 @@ export default Plugin.define({
         toast(undefined, "Session refreshed. OpenCode keeps your chat history. Your next message starts a new Antigravity session.", "success", undefined, sessionID);
       } catch (err) {
         if (disposed) return;
-        toast(undefined, formatRpcError(err), "error", undefined, sessionID);
+        toast("Antigravity", formatRpcError(err), "error", undefined, sessionID);
       }
     }
 
@@ -571,8 +571,8 @@ export default Plugin.define({
             notifyAttention("Antigravity Update Available", message, "done");
           },
           confirmInstall: async (v) => (await context.ui.dialog.confirm({ title: "Antigravity Update Available", message: `${formatUpdateAvailableMessage(v)}\n\nInstall now? OpenCode downloads the update and reloads the plugin.`, label: { confirm: "Install update", cancel: "Later" } })) === true,
-          showUpdating: () => toast("Antigravity Update", "Updating Antigravity plugin...", "info"),
-          showUpdated: () => toast("Antigravity Update", "Antigravity plugin updated. Reopen TUI windows to load TUI changes.", "success"),
+          showUpdating: () => toast("Antigravity Updates", "Updating Antigravity plugin...", "info"),
+          showUpdated: () => toast("Antigravity Updates", "Antigravity plugin updated. Reopen TUI windows to load TUI changes.", "success"),
           showError: (m) => toast("Antigravity Updates", m, "error"),
         },
         options,
@@ -584,7 +584,7 @@ export default Plugin.define({
         const res = parseSettingsChangedEvent(await rpc.updateSettings(patch, currentRpcOptions()));
         if (disposed || !res) return false;
         applySettingsSnapshot(res, { requiresRefresh: res.requiresRefresh, changedKeys: res.changedKeys });
-        const msg = note ?? (res.requiresRefresh ? "Saved. Refresh active sessions to apply changes now." : undefined);
+        const msg = note ?? (res.requiresRefresh ? "Saved. Run /agy-refresh to apply changes to this session now." : undefined);
         if (msg) toast("Antigravity Settings", msg, "info");
         return true;
       } catch (err) {
@@ -604,7 +604,7 @@ export default Plugin.define({
         if (!snap) return;
         const { allow, deny } = listsFor(snap);
         const items = buildMcpServerPickerItems(snap.availableMcpServers, allow, deny, scope);
-        if (items.length === 0) { toast(meta.title, "No OpenCode MCP servers found.", "info"); return; }
+        if (items.length === 0) { toast(meta.title, "No OpenCode MCP servers found. Add MCP servers in opencode.json(c) to manage them here.", "info"); return; }
         const picking = context.ui.dialog.select<string>({
           title: meta.title, placeholder: "Filter MCP servers...", current: currentName, search: filterSelectOptions,
           options: items.map((item) => ({ value: item.name, title: `${item.enabled ? "[x] " : "[ ] "}${item.name}`, footer: item.stale ? "Remove" : item.enabled ? "On" : "Off", description: item.detail })),
@@ -625,7 +625,13 @@ export default Plugin.define({
           continue;
         }
         if (!item.eligible) {
-          toast(meta.title, scope === "codeMode" ? `${item.name} cannot run in Code Mode.` : `${item.name} cannot be forwarded.`, "info");
+          toast(
+            meta.title,
+            scope === "codeMode"
+              ? (item.detail ? `${item.name} cannot run in Code Mode (${item.detail}).` : `${item.name} cannot run in Code Mode.`)
+              : (item.detail ? `${item.name} cannot be forwarded (${item.detail}).` : `${item.name} cannot be forwarded.`),
+            "info",
+          );
           continue;
         }
         const next = toggleMcpServerAccess(latestLists.allow, latestLists.deny, picked, !item.enabled, scope);
@@ -635,7 +641,8 @@ export default Plugin.define({
 
     async function confirmAndResetAll(): Promise<void> {
       const snap = settingsSnapshot();
-      if (!snap || !hasAnySettingsOverride(snap.overrides)) { toast("Antigravity Settings", "Already using default settings.", "info"); return; }
+      if (!snap) { toast("Antigravity Settings", "Settings are not loaded yet. Wait a moment and try again.", "error"); return; }
+      if (!hasAnySettingsOverride(snap.overrides)) { toast("Antigravity Settings", "Already using default settings.", "info"); return; }
       const ok = await context.ui.dialog.confirm({ title: "Reset Antigravity Settings", message: "Clear all saved Antigravity settings and restore defaults?", label: { confirm: "Reset", cancel: "Cancel" } });
       if (!ok || disposed) return;
       try {
@@ -650,16 +657,16 @@ export default Plugin.define({
 
     async function editQuotaBridgePrompt(snap: AgySettingsSnapshot, field: "port" | "token"): Promise<void> {
       if (field === "port") {
-        if (snap.quotaBridgePort.readOnly) { toast("Quota bridge port", `Read-only while ${QUOTA_BRIDGE_PORT_ENV} is set.`, "info"); return; }
-        const raw = await context.ui.dialog.prompt({ title: "Quota bridge port", description: "Enter a port from 1 to 65535, or leave empty for an automatic port.", value: snap.quotaBridgePort.source === "storage" && snap.quotaBridgePort.port > 0 ? String(snap.quotaBridgePort.port) : "", placeholder: "Automatic" });
+        if (snap.quotaBridgePort.readOnly) { toast("Quota bridge port", `Read-only while ${QUOTA_BRIDGE_PORT_ENV} is set. Unset that variable to edit it here.`, "info"); return; }
+        const raw = await context.ui.dialog.prompt({ title: "Quota bridge port", description: "Enter a port from 1 to 65535, or leave empty (or 0) for an automatic port.", value: snap.quotaBridgePort.source === "storage" && snap.quotaBridgePort.port > 0 ? String(snap.quotaBridgePort.port) : "", placeholder: "Automatic" });
         if (raw === undefined || disposed) return;
         const parsed = validateQuotaBridgePortInput(raw);
         if (parsed.ok === false) { toast("Quota bridge port", parsed.message, "error"); return; }
         await commitSettingsPatch({ quotaBridge: { port: parsed.port } }, parsed.port === null ? "Quota bridge port set to automatic." : `Quota bridge port set to ${parsed.port}.`);
         return;
       }
-      if (snap.quotaBridgeToken.readOnly) { toast("Quota bridge token", `Read-only while ${QUOTA_BRIDGE_TOKEN_ENV} is set.`, "info"); return; }
-      const raw = await context.ui.dialog.prompt({ title: "Quota bridge token", description: "Enter 32+ characters with no spaces at the start or end. Submit empty to clear.", placeholder: "Leave empty to clear saved token" });
+      if (snap.quotaBridgeToken.readOnly) { toast("Quota bridge token", `Read-only while ${QUOTA_BRIDGE_TOKEN_ENV} is set. Unset that variable to edit it here.`, "info"); return; }
+      const raw = await context.ui.dialog.prompt({ title: "Quota bridge token", description: `Enter ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH}+ characters with no leading or trailing spaces. Submit empty to clear.`, placeholder: "Leave empty to clear saved token" });
       if (raw === undefined || disposed) return;
       if (raw === "") { await commitSettingsPatch({ quotaBridge: { token: null } }, "Quota bridge token cleared."); return; }
       const parsed = validateQuotaBridgeTokenInput(raw);

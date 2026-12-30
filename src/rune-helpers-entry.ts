@@ -61,7 +61,7 @@ export const defaultUtcOffsetSeconds = (ms: number): number => -new Date(ms).get
 
 export function unwrapRpcPayload(method: string, response: unknown): unknown {
   const fallbackType = `rpc.${method}`;
-  if (!isRecord(response)) throw { type: fallbackType, message: "Antigravity request failed." };
+  if (!isRecord(response)) throw { type: fallbackType, message: "Antigravity request failed. Check that the OpenCode server is running and try again." };
   const body = isRecord(response.json) ? response.json : undefined;
   if (response.ok === true && body) {
     if (body.output !== undefined) return body.output;
@@ -144,7 +144,7 @@ export function buildComposerPillView(input: Omit<GuiComposerPillInput, "actions
   const { activeBlock, sidebarAlert } = capsule;
   const getOffset = input.utcOffset ?? defaultUtcOffsetSeconds, nowOffset = getOffset(nowMs);
   const updatedClock = typeof input.quotaUpdatedAt === "number" && input.quotaUpdatedAt > 0 ? callFormatter(input.formatDate, input.quotaUpdatedAt, "time") ?? formatLocalTime(input.quotaUpdatedAt, input.quotaUpdatedAt === nowMs ? nowOffset : getOffset(input.quotaUpdatedAt)) : "";
-  const feedback = input.loading ? { detail: "refreshing…" } : input.quotaRefreshed ? { detail: "updated", tone: "success" as const } : updatedClock !== "" ? { detail: `Updated ${updatedClock}`, color: "text-weaker" as const } : {};
+  const feedback = input.loading ? { detail: "Refreshing…" } : input.quotaRefreshed ? { detail: "Updated", tone: "success" as const } : input.hasError && !activeBlock ? { detail: "Update failed", tone: "danger" as const } : updatedClock !== "" ? { detail: `Updated ${updatedClock}`, color: "text-weaker" as const } : {};
   const alertDetail = activeBlock?.kind === "tos_disabled" ? "ToS" : activeBlock?.kind === "cooldown" ? `paused${formatCompactCooldown(activeBlock.untilMs, nowMs)}` : undefined;
   const infoRows = [
     ...(sidebarAlert ? [{ id: "alert", label: sidebarAlert.text, icon: sidebarAlert.level === "low" ? "circle-exclamation" : "warning", tone: sidebarAlert.level === "low" ? ("danger" as const) : ("warning" as const), ...(alertDetail ? { detail: alertDetail } : {}), kind: "info" as const }] : []),

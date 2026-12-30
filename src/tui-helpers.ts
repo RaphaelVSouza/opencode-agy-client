@@ -25,10 +25,10 @@ export interface QuotaSidebarAlert { readonly level: "warn" | "low"; readonly te
 export interface QuotaSidebarView { readonly title: string; readonly rows: readonly QuotaSidebarRow[]; readonly alert?: QuotaSidebarAlert; }
 
 const QUOTA_PLUGIN_PATTERN = /opencode-quota/i;
-const TOS_DISABLED_PATTERN = /terms of service|account disabled|\btos\b|violation/i;
-const COOLDOWN_PAUSE_PATTERN = /cooldown|paused|rate.?limit|429|resource_exhausted/i;
+const TOS_DISABLED_PATTERN = /terms of service|account disabled|\btos\s+violation\b/i;
+const COOLDOWN_PAUSE_PATTERN = /cooldown|quota[^.\n]*paused|paused[^.\n]*cooldown|rate.?limit|429|resource_exhausted/i;
 
-export const TOS_DISABLED_MESSAGE = "Google disabled Antigravity on this account for a Terms of Service violation.";
+export const TOS_DISABLED_MESSAGE = "Google disabled Antigravity on this account for a Terms of Service violation. Switch accounts with /connect or check /agy-status.";
 export const AUTO_UPDATE_TOAST_MESSAGES = { on: "Automatic update checks are on.", off: "Automatic update checks are off." } as const;
 
 export const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -52,7 +52,7 @@ export function parseStatusResponse(raw: unknown): { readonly summary: string; r
   const rec = isRecord(raw) ? raw : {};
   const markdown = typeof rec.markdown === "string" && rec.markdown.trim() ? rec.markdown : undefined;
   const block = parseBlockState(rec.block);
-  return { summary: optStr(rec.summary) ?? "No Antigravity status summary returned.", ...(markdown !== undefined ? { markdown } : {}), ...(block !== undefined ? { block } : {}) };
+  return { summary: optStr(rec.summary) ?? "Antigravity did not return a status summary. Run /agy-status again or check the OpenCode server.", ...(markdown !== undefined ? { markdown } : {}), ...(block !== undefined ? { block } : {}) };
 }
 
 export function parseQuotaResponse(raw: unknown): { readonly text: string; readonly entries: readonly QuotaEntryLike[] } {
@@ -93,8 +93,8 @@ interface BlockTransitionNotice { readonly transition: "blocked" | "unblocked"; 
 export function formatBlockTransitionNotice(previous: AgyBlockState | undefined, next: AgyBlockState | undefined, nowMs = Date.now()): BlockTransitionNotice | undefined {
   const wasBlocked = isBlockActive(previous, nowMs), blocked = isBlockActive(next, nowMs);
   if (wasBlocked === blocked) return undefined;
-  if (!blocked) return { transition: "unblocked", title: "Antigravity resumed", message: "Antigravity quota checks are active again." };
-  return { transition: "blocked", title: "Antigravity paused", message: next?.kind === "tos_disabled" ? TOS_DISABLED_MESSAGE : "Antigravity quota is paused during cooldown." };
+  if (!blocked) return { transition: "unblocked", title: "Antigravity resumed", message: "Antigravity requests and quota checks are active again." };
+  return { transition: "blocked", title: "Antigravity paused", message: next?.kind === "tos_disabled" ? TOS_DISABLED_MESSAGE : "Antigravity requests and quota checks are paused during cooldown." };
 }
 
 interface BlockAlertTransition {
@@ -115,7 +115,7 @@ export function nextBlockAlertState(
   return { block, alert, wasBlocked, isBlocked, resumed: wasBlocked && !isBlocked, ...(notice ? { notice } : {}) };
 }
 
-export const SESSION_RESET_TOAST_MESSAGE = "Antigravity session reset.";
+export const SESSION_RESET_TOAST_MESSAGE = "Antigravity session refreshed. OpenCode keeps your chat history.";
 
 export function parseSessionResetEvent(raw: unknown): { readonly sessionID?: string } | undefined {
   if (!isRecord(raw)) return undefined;
@@ -318,7 +318,7 @@ export function formatQuotaDialogMessage(entries: readonly QuotaEntryLike[], fal
     const { filled, empty } = buildBarCells(item.pct, 10), row = assessQuotaRow(item.entry, item.pct, nowMs);
     return { label: item.label, bar: `${filled}${empty}`, pct: `${item.pct}%`, reset: row.resetCell, pace: row.pace.summary };
   });
-  if (rows.length === 0) return fallbackText?.trim() || "No Antigravity quota data available.";
+  if (rows.length === 0) return fallbackText?.trim() || "No Antigravity quota data available. Run /agy-status to verify your sign-in.";
   const width = Math.max(...rows.map((r) => r.label.length));
   return rows.map((r) => `${r.label.padEnd(width)}  ${r.bar}  ${r.pct.padStart(4)}${r.reset ? `  ${r.reset}` : ""}${r.pace && r.pace !== r.reset ? `  ·  ${r.pace}` : ""}`).join("\n");
 }
@@ -338,7 +338,7 @@ export function formatSidebarAlert(rawAlert?: string, block?: AgyBlockState, now
   if (block?.kind === "tos_disabled") { const line = normalizeSingleLine(block.message ?? "") || raw || TOS_DISABLED_MESSAGE; return line ? { level: "low", text: truncateText(line) } : undefined; }
   if (block?.kind === "cooldown") {
     if (!isBlockActive(block, nowMs)) return undefined;
-    const line = normalizeSingleLine(block.message ?? "") || raw || "Antigravity cooldown active.";
+    const line = normalizeSingleLine(block.message ?? "") || raw || "Antigravity cooldown is active. Open /agy-status for remaining time.";
     return line ? { level: "warn", text: truncateText(line) } : undefined;
   }
   return raw ? { level: classifyAlertText(raw) === "cooldown" ? "warn" : "low", text: truncateText(raw) } : undefined;
@@ -363,13 +363,18 @@ const COMPOSER_BANNER_MAX_LENGTH = 160;
 export function buildComposerTopBanner(input: ComposerTopBannerInput = {}): ComposerTopBannerView | null {
   if (input.blocked) {
     const detail = normalizeSingleLine(input.alertText ?? "");
-    return { kind: "blocked", level: input.level ?? "warn", text: truncateText(detail ? `Antigravity paused: ${detail}` : "Antigravity paused. Click for status.", COMPOSER_BANNER_MAX_LENGTH) };
+    const prefix = "Antigravity paused: ";
+    const suffix = " Click for status.";
+    const text = detail
+      ? `${prefix}${truncateText(detail, Math.max(0, COMPOSER_BANNER_MAX_LENGTH - prefix.length - suffix.length))}${suffix}`
+      : "Antigravity paused. Click for status.";
+    return { kind: "blocked", level: input.level ?? "warn", text };
   }
   if (input.requiresRefresh) {
     return { kind: "refresh", level: "warn", text: "Antigravity settings changed. Click to refresh this session." };
   }
   if (input.updateAvailable) {
-    return { kind: "update", level: "info", text: "Antigravity update available. Click to check for updates." };
+    return { kind: "update", level: "info", text: "Antigravity update available. Click to install." };
   }
   return null;
 }
@@ -377,10 +382,10 @@ export function buildComposerTopBanner(input: ComposerTopBannerInput = {}): Comp
 export function formatRpcError(err: unknown): string {
   const raw = err instanceof Error && err.message.trim() ? err.message : typeof err === "string" ? err
     : isRecord(err) ? (typeof err.message === "string" && err.message.trim() ? err.message : isRecord(err.data) && typeof err.data.message === "string" ? err.data.message : "") : "";
-  return normalizeSingleLine(raw) || "Antigravity request failed.";
+  return normalizeSingleLine(raw) || "Antigravity request failed. Check that the OpenCode server is running and try again.";
 }
 
-export function extractHttpPluginErrorMessage(response: unknown, fallback = "Antigravity request failed."): string {
+export function extractHttpPluginErrorMessage(response: unknown, fallback = "Antigravity request failed. Check that the OpenCode server is running and try again."): string {
   if (!isRecord(response)) return fallback;
   const body = isRecord(response.json) ? response.json : undefined;
   const data = body && isRecord(body.data) ? body.data : undefined;
@@ -504,7 +509,7 @@ export function shouldRunAutoUpdateCheck(prefs: { readonly autoCheck?: boolean; 
   return !(typeof t === "number" && Number.isFinite(t) && t > 0 && nowMs - t < intervalMs);
 }
 
-export const formatUpdateAvailableMessage = (v?: string): string => v ? `Update available for Antigravity plugin (current: ${v}).` : "Update available for Antigravity plugin.";
+export const formatUpdateAvailableMessage = (v?: string): string => v ? `Antigravity plugin update available (${v}).` : "Antigravity plugin update available.";
 const formatUpToDateMessage = (v?: string): string => v ? `Antigravity plugin is up to date (${v}).` : "Antigravity plugin is up to date.";
 export const formatLocalInstallMessage = (p?: string): string => p ? `Antigravity plugin loads from a local folder (${p}). Automatic updates work only for npm installs.` : "Antigravity plugin loads from a local folder. Automatic updates work only for npm installs.";
 
@@ -551,7 +556,7 @@ export async function runAgyUpdateFlow(adapter: AgyUpdateFlowAdapter, options: {
     if (adapter.isAborted()) return;
     if (install.kind !== "package") {
       adapter.setUpdateAvailable?.(false);
-      if (options.manual) adapter.showInfo(adapter.describeUnavailableInstall?.(install) ?? (install.kind === "local" ? formatLocalInstallMessage(install.path) : "Antigravity plugin is not installed from npm."));
+      if (options.manual) adapter.showInfo(adapter.describeUnavailableInstall?.(install) ?? (install.kind === "local" ? formatLocalInstallMessage(install.path) : install.kind === "not_found" ? "Antigravity plugin was not found in OpenCode's plugin list." : "Antigravity plugin is not installed from npm. Update it from its install source."));
       return;
     }
     const checked = findAgyPluginInstall(await adapter.checkPlugin(install.target));
@@ -701,7 +706,7 @@ export function removeMcpServerFromLists(allow: readonly string[], deny: readonl
 }
 
 export function formatMcpServerDetail(server: AgyAvailableMcpServer, scope: "codeMode" | "mcpForward", hasExplicitAllow: boolean, entryAllow: boolean, entryDeny: boolean): string {
-  const parts: string[] = [server.type, server.status];
+  const parts: string[] = [server.type, server.status === "needs_auth" ? "needs sign-in" : server.status];
   if (server.disabled === true) parts.push("disabled in OpenCode config");
   if (scope === "codeMode") {
     if (server.codemode === false) parts.push("turned off for Code Mode in OpenCode settings");
@@ -775,14 +780,14 @@ export function formatQuotaBridgePortFieldStatus(info: AgyQuotaBridgePortInfo, s
 export function validateQuotaBridgePortInput(raw: string): { readonly ok: true; readonly port: number | null } | { readonly ok: false; readonly message: string } {
   const trimmed = raw.trim();
   if (trimmed === "" || trimmed === "0") return { ok: true, port: null };
-  if (!/^\d+$/.test(trimmed)) return { ok: false, message: "Enter a whole number from 1 to 65535, or leave empty for automatic." };
+  if (!/^\d+$/.test(trimmed)) return { ok: false, message: "Enter a whole number from 1 to 65535, or leave empty (or 0) for automatic." };
   const parsed = Number(trimmed);
-  return Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535 ? { ok: true, port: parsed } : { ok: false, message: "Enter a whole number from 1 to 65535, or leave empty for automatic." };
+  return Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535 ? { ok: true, port: parsed } : { ok: false, message: "Enter a whole number from 1 to 65535, or leave empty (or 0) for automatic." };
 }
 
 export function validateQuotaBridgeTokenInput(raw: unknown): { readonly ok: true; readonly token: string } | { readonly ok: false; readonly message: string } {
-  if (typeof raw !== "string") return { ok: false, message: `Quota bridge token must be at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters.` };
-  if (raw !== raw.trim()) return { ok: false, message: "Remove spaces at the start or end of the token." };
+  if (typeof raw !== "string") return { ok: false, message: "Quota bridge token must be text, or leave empty to clear." };
+  if (raw !== raw.trim()) return { ok: false, message: "Remove spaces or whitespace at the start or end of the token." };
   return raw.length >= QUOTA_BRIDGE_TOKEN_MIN_LENGTH ? { ok: true, token: raw } : { ok: false, message: `Quota bridge token must be at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters.` };
 }
 
@@ -793,13 +798,13 @@ export function extractSettingsErrorCode(err: unknown): AgySettingsErrorCode | u
 }
 
 const SETTINGS_ERROR_FALLBACKS: Record<AgySettingsErrorCode, string> = {
-  token_env_locked: `Quota bridge token is read-only (set by ${QUOTA_BRIDGE_TOKEN_ENV}).`,
+  token_env_locked: `Quota bridge token is read-only while ${QUOTA_BRIDGE_TOKEN_ENV} is set. Unset that variable to edit it here.`,
   invalid_token: `Quota bridge token must be at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters.`,
-  port_env_locked: `Quota bridge port is read-only (set by ${QUOTA_BRIDGE_PORT_ENV}).`,
-  invalid_port: "Enter a whole number from 1 to 65535, or leave empty for automatic.",
-  invalid_auth_method: "Invalid sign-in method.",
-  invalid_input: "Invalid setting value.",
-  storage_failed: "Failed to save Antigravity settings.",
+  port_env_locked: `Quota bridge port is read-only while ${QUOTA_BRIDGE_PORT_ENV} is set. Unset that variable to edit it here.`,
+  invalid_port: "Enter a whole number from 1 to 65535, or leave empty (or 0) for automatic.",
+  invalid_auth_method: "Invalid sign-in method. Choose a supported sign-in method in Antigravity Settings.",
+  invalid_input: "Invalid setting value. Check the field format and try again.",
+  storage_failed: "Could not save Antigravity settings. Check that the OpenCode server is running and try again.",
 };
 
 export function formatSettingsError(err: unknown): string {
