@@ -291,16 +291,16 @@ export function truncateToolOutput(text: string): string {
   return text.length <= TOOL_OUTPUT_MAX_CHARS ? text : fitHeadTailWithMarker(text, text, -text.length, true);
 }
 
-export function scrubAndTruncateToolOutput(text: string): string {
+export function scrubAndTruncateToolOutput(text: string, secrets?: readonly string[]): string {
   if (text.length <= TOOL_OUTPUT_MAX_CHARS) {
-    const scrubbed = scrubSecrets(text);
+    const scrubbed = scrubSecrets(text, secrets);
     return scrubbed.length <= TOOL_OUTPUT_MAX_CHARS ? scrubbed : truncateToolOutput(scrubbed);
   }
-  if (text.length <= SCRUB_HEAD_TAIL_THRESHOLD) return truncateToolOutput(scrubSecrets(text));
+  if (text.length <= SCRUB_HEAD_TAIL_THRESHOLD) return truncateToolOutput(scrubSecrets(text, secrets));
   const headEnd = safeHeadEnd(text, HALF_OUTPUT_MAX_CHARS + SCRUB_BOUNDARY_MARGIN_CHARS);
   const tailStart = safeTailStart(text, text.length - (HALF_OUTPUT_MAX_CHARS + SCRUB_BOUNDARY_MARGIN_CHARS));
-  const head = scrubSecrets(text.slice(0, headEnd));
-  const tail = scrubSecrets(text.slice(tailStart));
+  const head = scrubSecrets(text.slice(0, headEnd), secrets);
+  const tail = scrubSecrets(text.slice(tailStart), secrets);
   return joinHeadTailWithCap(head, tail, Math.max(0, tailStart - headEnd));
 }
 
@@ -342,7 +342,7 @@ function mapStrings(value: unknown, fn: (s: string) => string, depth = 0, seen =
 }
 
 /** Scrubs secrets across a structured value while bounding oversized strings via head+tail pre-capping. */
-export const scrubUnknownValueBounded = (value: unknown): unknown => mapStrings(value, scrubAndTruncateToolOutput);
+export const scrubUnknownValueBounded = (value: unknown, secrets?: readonly string[]): unknown => mapStrings(value, (s) => scrubAndTruncateToolOutput(s, secrets));
 
 function preCapStringForScrub(value: string, cap: number): string {
   const limit = cap + SCRUB_BOUNDARY_MARGIN_CHARS;

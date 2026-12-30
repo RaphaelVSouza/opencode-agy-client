@@ -50,6 +50,7 @@ import {
   clearDeferredShutdownTurns,
   clearReloadHandoverRegistry,
   extractOpenCodeInstructionsAsync,
+  filterSettledBackgroundPrompt,
   formatDuplicateConnectionsWarning,
 } from "../src/session-bridge.js";
 import { createAcpApiCallError, toUpstreamApiCallError } from "../src/session-errors.js";
@@ -12347,5 +12348,88 @@ describe("session bridge regression fixes (#3 #7 #17 #18 #19)", () => {
     } finally {
       diagSpy.mockRestore();
     }
+  });
+
+  test("core: /btw skips forking the parent ACP session while sessionOpLock or cancelWaitLock is held", async () => {
+    for (const lockKind of ["none", "sessionOpLock", "cancelWaitLock"] as const) {
+      let forkCalls = 0, newSessionCalls = 0;
+      await withTempRegressionBridge(`agy-core-btw-lock-${lockKind}-`, {
+        session: { get: async ({ sessionID }: any) => ({ id: sessionID, location: { directory: "C:\\ws" } }) },
+      }, {
+        ...MOCK_OPTIONS,
+        createProc: (procOptions: any): any => {
+          const handlers: any = { onUpdate: procOptions.onUpdate };
+          return makeFakeAcpProc({
+            supportsForkSession: () => true,
+            forkSession: async () => { forkCalls += 1; return { sessionId: "acp_btw_forked", models: { currentModelId: "gemini-4-neon" } }; },
+            newSession: async () => { newSessionCalls += 1; return { sessionId: "acp_btw_new", models: { currentModelId: "gemini-4-neon" } }; },
+            prompt: async () => ({ stopReason: "end_turn" }),
+            rebindHandlers: (next: any) => Object.assign(handlers, next),
+          });
+        },
+      }, async (bridge, root) => {
+        const b = bridge as unknown as Loose;
+        const identity = `btw-lock-${lockKind}`;
+        b.resolveAuth = async () => ({ method: "oauth-personal", source: "connection", identity });
+        b.recordAuthIdentity(identity);
+        const sid = `ses_btw_lock_${lockKind}`;
+        const parent = b.getOrCreateSession(sid);
+        parent.cwd = root;
+        parent.acpSessionId = "acp_btw_parent";
+        if (lockKind === "sessionOpLock") parent.sessionOpLock = new Promise<void>(() => {});
+        else if (lockKind === "cancelWaitLock") parent.cancelWaitLock = new Promise<void>(() => {});
+        const summary = await runBtw(bridge, sid);
+        expect(summary.rawFinish).toBe("end_turn");
+        expect(forkCalls).toBe(lockKind === "none" ? 1 : 0);
+        expect(newSessionCalls).toBe(lockKind === "none" ? 0 : 1);
+      });
+    }
+  });
+
+  test("core: compactSession skips while preparingTurn or startLock is active", async () => {
+    for (const guard of ["preparingTurn", "startLock"] as const) {
+      const sid = `ses_compact_guard_${guard}`;
+      const storage = createReloadTestStorage();
+      await storage.set(`opencode-agy-client:session:${sid}`, `acp_${sid}`);
+      let spawnCount = 0, promptCount = 0;
+      await withTempRegressionBridge(`agy-core-compact-guard-${guard}-`, { storage }, {
+        ...MOCK_OPTIONS,
+        createProc: () => {
+          spawnCount += 1;
+          return makeFakeAcpProc({ prompt: async () => { promptCount += 1; return { stopReason: "end_turn" }; } });
+        },
+      }, async (bridge) => {
+        const b = bridge as unknown as Loose;
+        const s = b.getOrCreateSession(sid);
+        if (guard === "preparingTurn") s.preparingTurn = { cancelled: false };
+        else s.startLock = new Promise<void>(() => {});
+        const res = await bridge.compactSession(sid);
+        expect(res).toEqual({ compacted: false, summary: "" });
+        expect(spawnCount).toBe(0);
+        expect(promptCount).toBe(0);
+      });
+    }
+  });
+
+  test("core: filterSettledBackgroundPrompt keeps untouched messages and parts reference-equal without trimming whitespace", () => {
+    const textMsg = { role: "user", content: "  keep surrounding whitespace  " };
+    const part = { type: "text", text: "  keep part whitespace  " };
+    const imagePart = { type: "image", url: "file:///tmp/x.png" };
+    const arrayMsg = { role: "user", content: [part, imagePart] };
+    const assistantMsg = { role: "assistant", content: [{ type: "text", text: "reply" }, part] };
+    const untouched = [assistantMsg, textMsg, arrayMsg];
+    const noPrior = filterSettledBackgroundPrompt(untouched, undefined, undefined);
+    expect(noPrior.suppressTurn).toBe(false);
+    expect(noPrior.prompt).toBe(untouched);
+    const withPrior = filterSettledBackgroundPrompt(untouched, undefined, new Map([["ses_other:completed", 1]]));
+    expect(withPrior.suppressTurn).toBe(false);
+    expect(withPrior.prompt).toHaveLength(3);
+    expect(withPrior.prompt[0]).toBe(assistantMsg);
+    expect(withPrior.prompt[1]).toBe(textMsg);
+    expect(withPrior.prompt[1].content).toBe("  keep surrounding whitespace  ");
+    expect(withPrior.prompt[2]).toBe(arrayMsg);
+    expect(withPrior.prompt[2].content[0]).toBe(part);
+    expect(withPrior.prompt[2].content[1]).toBe(imagePart);
+    expect(part.text).toBe("  keep part whitespace  ");
   });
 });

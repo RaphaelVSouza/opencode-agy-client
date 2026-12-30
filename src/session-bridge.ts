@@ -9,11 +9,11 @@ import {
   type AcpDiscoveredModel, type AcpElicitationOutcome, type AcpElicitationRequestParams, type AcpPermissionOutcome,
   type AcpPermissionRequestParams, type AcpProcessOptions, type AcpPromptResult, type AcpSessionUpdate,
 } from "./acp-client.js";
-import { abortError, AgyNotFoundError, getLastSeenAgyQuota, hasEnvGeminiApiKey, isAbortError, isKnownAcpAuthMethod, normalizeAcpAuthMethod, resolveAgyBinaryDiagnostic, resolveAgyBinaryDiagnosticAsync, resolveAuthMethodDetailed, scrubSecrets, type AgyBinaryDiagnostic, type AgyQuotaBucket, type AgyQuotaSnapshot } from "./binary.js";
+import { abortError, AgyNotFoundError, getLastSeenAgyQuota, hasEnvGeminiApiKey, isAbortError, isKnownAcpAuthMethod, normalizeAcpAuthMethod, resolveAgyBinaryDiagnostic, resolveAgyBinaryDiagnosticAsync, resolveAuthMethodDetailed, type AgyBinaryDiagnostic, type AgyQuotaBucket, type AgyQuotaSnapshot } from "./binary.js";
 import { buildForwardedMcpServers, normalizeCodeModeOptions, prewarmCodeModeRuntime, resolveCodeModeRuntimeDiagnostic, resolveCodeModeRuntimeDiagnosticAsync, type AcpMcpServer, type CodeModeOptions, type CodeModeRuntimeDiagnostic, type McpForwardOptions } from "./code-mode-config.js";
 import { CodeModeHost, type CodeModeLiveToolEvent } from "./code-mode-host.js";
 import { normalizePathKey, setBoundedMapEntry, singleFlight } from "./mcp-http.js";
-import { isPathInsideRoot, isSensitiveResource, mightContainSecret, scrubDeepValue, utf8SafePrefixEnd } from "./security.mjs";
+import { analyzeSecretTriggers, isPathInsideRoot, isSensitiveResource, scrubDeepValue, scrubSecrets, utf8SafePrefixEnd } from "./security.mjs";
 import { WorktreeBridgeHost, buildOpenCodeWorktreeInstructionBlock, isOpenCodeWorktreeToolName } from "./worktree-bridge.js";
 import {
   SkillBridgeHost, buildOpenCodeSkillsInstructionBlockAsync, isOpenCodeSkillToolName,
@@ -29,7 +29,7 @@ import {
   hasNonAcpAssistantHistory, isAcpStreamApiErrorNotice, isAuthFailureText, isGlobalBreakerError, isLocalStatusMessage, isOrchestratorModel, isQuotaFailureError, isTosDisabledError, MAX_ACP_PROMPT_BYTES, parseBackgroundResultAttrs, PLUGIN_VERSION, posInt, quotaBucketForModel,
   remainingHandoffByteBudget, sliceDeltaMessages, type HistoryCheckpoint, type PersistedHistoryWindow, type QuotaBucket, type QuotaErrorClassification, type QuotaErrorKind,
 } from "./prompt-guard.js";
-import { createAcpApiCallError, mapAcpStopReason, toUpstreamApiCallError, type UnifiedFinishReason } from "./session-errors.js";
+import { createAcpApiCallError, mapAcpStopReason, scrubErrorMessage, toUpstreamApiCallError, type UnifiedFinishReason } from "./session-errors.js";
 import {
   PARENT_TRAVERSAL_RE, PERMISSION_CONTINUE_PREFIX, buildPermissionContinuationPrompt, buildPermissionStopNotice,
   canonicalizePluginMcpToolName, classifyPermissionAssertError, deriveSafeShellSavePattern, isCodeModeToolName, isUnsafeWorkspacePath,
@@ -514,26 +514,31 @@ export function clearInstructionRuleCache(): void {
   lastExtractedInstructionsMemo.clear();
 }
 
+async function readRuleFilePrefix(filePath: string): Promise<PreReadRuleFile | undefined> {
+  try {
+    const stat = await fs.promises.stat(filePath);
+    if (!stat.isFile()) return undefined;
+    const handle = await fs.promises.open(filePath, "r");
+    try {
+      const buf = Buffer.alloc(Math.min(stat.size, ANTIGRAVITY_NATIVE_RULE_MAX_BYTES));
+      const { bytesRead } = await handle.read(buf, 0, buf.length, 0);
+      return { buf, readBytes: bytesRead, fileSize: stat.size };
+    } finally { await handle.close(); }
+  } catch { return undefined; }
+}
+
 async function collectAlwaysOnRuleDirAsync(dirPath: string, out: Set<string>, prefetched: Map<string, PreReadRuleFile>): Promise<void> {
   let entries: fs.Dirent[];
   try { entries = await fs.promises.readdir(dirPath, { withFileTypes: true }); } catch { return; }
   const paths = await Promise.all(entries.filter((e) => e.name.toLowerCase().endsWith(".md")).map(async (entry): Promise<string | undefined> => {
-    const full = path.join(dirPath, entry.name);
-    try {
-      const stat = await fs.promises.stat(full);
-      if (!stat.isFile()) return undefined;
-      const handle = await fs.promises.open(full, "r");
-      try {
-        const buf = Buffer.alloc(Math.min(stat.size, ANTIGRAVITY_NATIVE_RULE_MAX_BYTES));
-        const { bytesRead } = await handle.read(buf, 0, buf.length, 0);
-        const head = buf.subarray(0, Math.min(bytesRead, 2048)).toString("utf8").replace(/^\uFEFF/, "");
-        const fm = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(head);
-        if (fm && !/^\s*trigger\s*:\s*["']?always_on["']?\s*$/im.test(fm[1])) return undefined;
-        const canonical = await canonicalPathForCompareAsync(full);
-        if (canonical) prefetched.set(canonical, { buf, readBytes: bytesRead, fileSize: stat.size });
-        return canonical;
-      } finally { await handle.close(); }
-    } catch { return undefined; }
+    const full = path.join(dirPath, entry.name), file = await readRuleFilePrefix(full);
+    if (!file) return undefined;
+    const head = file.buf.subarray(0, Math.min(file.readBytes, 2048)).toString("utf8").replace(/^\uFEFF/, "");
+    const fm = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(head);
+    if (fm && !/^\s*trigger\s*:\s*["']?always_on["']?\s*$/im.test(fm[1])) return undefined;
+    const canonical = await canonicalPathForCompareAsync(full);
+    if (canonical) prefetched.set(canonical, file);
+    return canonical;
   }));
   for (const p of paths) if (p) out.add(p);
 }
@@ -645,8 +650,9 @@ const hashAgentSystemText = (text: string | undefined): string | undefined => {
 };
 
 interface MarkdownFenceState { char: string | undefined; len: number; }
+const MARKDOWN_FENCE_RE = /^\s*(`{3,}|~{3,})/;
 function updateMarkdownFenceState(line: string, state: MarkdownFenceState): void {
-  const m = /^\s*(`{3,}|~{3,})/.exec(line)?.[1];
+  const m = MARKDOWN_FENCE_RE.exec(line)?.[1];
   if (!m) return;
   if (!state.char) { state.char = m[0]; state.len = m.length; }
   else if (m[0] === state.char && m.length >= state.len) { state.char = undefined; state.len = 0; }
@@ -686,19 +692,9 @@ async function collectNativeRuleSectionHashesAsync(nativeRulePaths: ReadonlySet<
     [...nativeRulePaths].map(async (filePath) => {
       const cached = prefetched?.get(filePath);
       if (cached) { extractRuleSectionHashesFromBuffer(cached.buf, cached.readBytes, cached.fileSize, hashes); return; }
-      try {
-        const stat = await fs.promises.stat(filePath);
-        if (!stat.isFile()) return;
-        const handle = await fs.promises.open(filePath, "r");
-        let end: number;
-        let buf: Buffer;
-        try {
-          buf = Buffer.alloc(Math.min(stat.size, ANTIGRAVITY_NATIVE_RULE_MAX_BYTES));
-          const read = await handle.read(buf, 0, buf.length, 0);
-          end = read.bytesRead;
-        } finally { await handle.close(); }
-        extractRuleSectionHashesFromBuffer(buf, end, stat.size, hashes);
-      } catch {}
+      const file = await readRuleFilePrefix(filePath);
+      if (!file) return;
+      try { extractRuleSectionHashesFromBuffer(file.buf, file.readBytes, file.fileSize, hashes); } catch {}
     }),
   );
   return hashes;
@@ -784,46 +780,9 @@ const LATE_INSTRUCTION_SPLIT_RE = /\r?\n\r?\n(?=Instructions from: )/;
 const unescapeSystemUpdate = (text: string): string =>
   text.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
 
-const NON_FILE_SYSTEM_UPDATE_HEADER_PATTERNS: readonly RegExp[] = [
-  /^Today's date\b/,
-  /^Here is some useful information about the environment\b/,
-  /^The environment you are running in is now:/,
-  /^Prefer .+ over generic system temporary directories\b/,
-  /^The server temporary directory\b.*no longer applies\b/,
-  /^No Code Mode tools\b/,
-  /^Code Mode catalog updated\./,
-  /^The `execute` tool is no longer available\./,
-  /^agent\(\) and agent\.start\(\) are no longer available\b/,
-  /^<mcp_instructions>/,
-  /^The available MCP server instructions\b/,
-  /^New MCP server instructions\b/,
-  /^The following MCP server instructions\b/,
-  /^Instructions for the following MCP servers are no longer available:/,
-  /^MCP server instructions are no longer available\./,
-  /^Project references provide\b/,
-  /^Project reference guidance is no longer available\./,
-  /^The available references\b/,
-  /^New references\b/,
-  /^The following references\b/,
-  /^Skills provide specialized instructions\b/,
-  /^Skill guidance is no longer available\./,
-  /^The available skills\b/,
-  /^New skills\b/,
-  /^The following skills\b/,
-  /^The following skill IDs are no longer available\b/,
-  /^Other machines are available:/,
-  /^These machines can't be used\b/,
-  /^Other machines are no longer available\./,
-  /^The available machines\b/,
-  /^<context key="/,
-  /^The context under "/,
-  /^You are the .+ agent\./,
-  /^Your instructions as the .+ agent changed\b/,
-  /^You are no longer the .+ agent\b/,
-];
+const NON_FILE_SYSTEM_UPDATE_HEADER_RE = /^(?:Today's date\b|Here is some useful information about the environment\b|The environment you are running in is now:|Prefer .+ over generic system temporary directories\b|The server temporary directory\b.*no longer applies\b|No Code Mode tools\b|Code Mode catalog updated\.|The `execute` tool is no longer available\.|agent\(\) and agent\.start\(\) are no longer available\b|<mcp_instructions>|The available MCP server instructions\b|New MCP server instructions\b|The following MCP server instructions\b|Instructions for the following MCP servers are no longer available:|MCP server instructions are no longer available\.|Project references provide\b|Project reference guidance is no longer available\.|The available references\b|New references\b|The following references\b|Skills provide specialized instructions\b|Skill guidance is no longer available\.|The available skills\b|New skills\b|The following skills\b|The following skill IDs are no longer available\b|Other machines are available:|These machines can't be used\b|Other machines are no longer available\.|The available machines\b|<context key="|The context under "|You are the .+ agent\.|Your instructions as the .+ agent changed\b|You are no longer the .+ agent\b)/;
 
-const isNonFileSystemUpdateHeader = (line: string): boolean =>
-  NON_FILE_SYSTEM_UPDATE_HEADER_PATTERNS.some((re) => re.test(line));
+const isNonFileSystemUpdateHeader = (line: string): boolean => NON_FILE_SYSTEM_UPDATE_HEADER_RE.test(line);
 
 type ParsedFileInstructionEvent =
   | { readonly kind: "replace"; readonly rawPath: string; readonly header?: string; readonly body: string; readonly isCwd?: boolean }
@@ -840,8 +799,7 @@ type FoldedInstructionEntry =
 function parseSystemUpdateFileInstructionEvents(rawBody: string): ParsedFileInstructionEvent[] {
   const lines = rawBody.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n").split("\n");
   const events: ParsedFileInstructionEvent[] = [];
-  let fenceChar: string | undefined;
-  let fenceLen = 0;
+  const fenceState: MarkdownFenceState = { char: undefined, len: 0 };
   let atBoundary = true;
   type OpenSection =
     | { readonly kind: "replace"; readonly rawPath: string; readonly header?: string; readonly isCwd?: boolean; readonly lines: string[] }
@@ -862,7 +820,7 @@ function parseSystemUpdateFileInstructionEvents(rawBody: string): ParsedFileInst
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
     const trimmed = line.trim();
-    if (!fenceChar && atBoundary && trimmed !== "") {
+    if (!fenceState.char && atBoundary && trimmed !== "") {
       const next = lines[i + 1];
       const nextIns = next !== undefined ? /^Instructions from:[ \t]+(.+)$/.exec(next) : null;
       const header = /^New instructions apply from:[ \t]*$/.test(line) ? "New instructions apply from:"
@@ -884,10 +842,9 @@ function parseSystemUpdateFileInstructionEvents(rawBody: string): ParsedFileInst
       }
     }
 
-    const fenceState: MarkdownFenceState = { char: fenceChar, len: fenceLen };
-    updateMarkdownFenceState(line, fenceState); fenceChar = fenceState.char; fenceLen = fenceState.len;
+    updateMarkdownFenceState(line, fenceState);
     if (open) open.lines.push(line);
-    atBoundary = !fenceChar && trimmed === "";
+    atBoundary = !fenceState.char && trimmed === "";
   }
   flushOpen();
   return events;
@@ -933,9 +890,17 @@ async function extractSilentCompactionFileInstructionReplayAsync(
   const priorEvents = parsePromptFileInstructionEvents(priorPrompt);
   if (priorEvents.length === 0) return undefined;
   const trailingEvents = parsePromptFileInstructionEvents(extractTrailingUserMessages(trailingPrompt));
-  const eventKey = (ev: ParsedFileInstructionEvent): Promise<string | undefined> =>
-    ev.kind === "clear-all" || ev.kind === "clear-cwd" ? Promise.resolve(undefined)
-      : /^https?:\/\//i.test(ev.rawPath) ? Promise.resolve(ev.rawPath) : canonicalPathForCompareAsync(resolveInstructionChunkPath(ev.rawPath, cwd, homeDir));
+  const canonicalKeys = new Map<string, Promise<string | undefined>>();
+  const eventKey = (ev: ParsedFileInstructionEvent): Promise<string | undefined> => {
+    if (ev.kind === "clear-all" || ev.kind === "clear-cwd") return Promise.resolve(undefined);
+    if (/^https?:\/\//i.test(ev.rawPath)) return Promise.resolve(ev.rawPath);
+    let key = canonicalKeys.get(ev.rawPath);
+    if (!key) {
+      key = canonicalPathForCompareAsync(resolveInstructionChunkPath(ev.rawPath, cwd, homeDir));
+      canonicalKeys.set(ev.rawPath, key);
+    }
+    return key;
+  };
   const [priorKeys, trailingKeys] = await Promise.all([Promise.all(priorEvents.map(eventKey)), Promise.all(trailingEvents.map(eventKey))]);
 
   const entries = new Map<string, FoldedInstructionEntry>();
@@ -1233,7 +1198,11 @@ export function readAcpTurnContext(providerOptions: unknown): AcpTurnContext {
   return { ...(agent ? { agent } : {}), ...(agentSystem ? { agentSystem } : {}), ...(instructions ? { instructions } : {}), ...(skills ? { skills } : {}), ...(date ? { date } : {}), ...(compactionSummary ? { compactionSummary } : {}) };
 }
 
-export const isPromptTextAlreadyContained = (text: string | undefined, container: string | undefined): boolean => { const t = (text ?? "").replace(/\s+/g, " ").trim(); return Boolean(t) && (container ?? "").replace(/\s+/g, " ").includes(t); };
+export const isPromptTextAlreadyContained = (text: string | undefined, container: string | undefined): boolean => {
+  if (text && /\S/.test(text) && container?.includes(text)) return true;
+  const t = (text ?? "").replace(/\s+/g, " ").trim();
+  return Boolean(t) && (container ?? "").replace(/\s+/g, " ").includes(t);
+};
 
 const AGENT_SYSTEM_CACHE_MAX = 64;
 let agentSystemCacheGeneration = 0;
@@ -1440,7 +1409,7 @@ const formatSuppressedBackgroundStatus = (reason: "reload" | "active" | "cancell
   return formatTaskBullets(`> **${label}** · \`${badge}\`\n> ${detail}`, suppressedTasks);
 };
 
-function filterSettledBackgroundPrompt(
+export function filterSettledBackgroundPrompt(
   prompt: readonly any[],
   broker?: SubagentBroker,
   priorSuppressed?: ReadonlyMap<string, number>,
@@ -1554,21 +1523,32 @@ function filterSettledBackgroundPrompt(
     if (msg?.role !== "user") return msg;
     const isTrailing = trailingSet.has(msg);
     if (typeof msg?.content === "string") {
-      const raw = msg.content, cleaned = replaceBlocks(raw, isTrailing).trim();
+      const raw = msg.content, replaced = replaceBlocks(raw, isTrailing);
+      if (replaced === raw) {
+        if (isTrailing && stripSystemUpdateBlocks(raw)) hasRemainingTrailing = true;
+        return msg;
+      }
+      const cleaned = replaced.trim();
       if (isTrailing && stripSystemUpdateBlocks(cleaned)) hasRemainingTrailing = true;
-      return cleaned === raw ? msg : { ...msg, content: cleaned };
+      return { ...msg, content: cleaned };
     }
     if (Array.isArray(msg?.content)) {
       const nextContent: any[] = [];
       let changed = false;
       for (const part of msg.content) {
         if (part?.type === "text" && typeof part.text === "string") {
-          const cleaned = replaceBlocks(part.text, isTrailing).trim();
+          const replaced = replaceBlocks(part.text, isTrailing);
+          if (replaced === part.text) {
+            if (isTrailing && stripSystemUpdateBlocks(part.text)) hasRemainingTrailing = true;
+            nextContent.push(part);
+            continue;
+          }
+          const cleaned = replaced.trim();
           if (cleaned) {
             if (isTrailing && stripSystemUpdateBlocks(cleaned)) hasRemainingTrailing = true;
-            if (cleaned === part.text) nextContent.push(part);
-            else { nextContent.push({ ...part, text: cleaned }); changed = true; }
-          } else changed = true;
+            nextContent.push({ ...part, text: cleaned });
+          }
+          changed = true;
         } else if (part) {
           if (isTrailing) hasRemainingTrailing = true;
           nextContent.push(part);
@@ -1793,7 +1773,7 @@ export class AgySessionBridge {
   private pendingCommandReplies = new Map<string, { readonly commandText: string; readonly reply: string }>();
   private readonly recentAutoTitles = new Map<string, number>();
   private readonly recentUserRenames = new Map<string, string>();
-  private pendingForms = new Map<string, { readonly sessionID: string; readonly formID: string; readonly resolveAccept: (raw: Record<string, unknown>) => void; readonly resolveCancel: () => void; readonly cleanup: () => void }>();
+  private pendingForms = new Map<string, { readonly sessionID: string; readonly formID: string; readonly resolveAccept: (raw: Record<string, unknown>) => void; readonly resolveCancel: () => void }>();
   private codeModeWarning?: string;
   private skillBridgeWarning?: string;
   private worktreeBridgeWarning?: string;
@@ -2053,7 +2033,7 @@ export class AgySessionBridge {
       await persistMigrated();
       return { fallbackEnabled: false };
     } catch (err) {
-      this.addStartupWarning("auth", `Could not import your Antigravity login (${scrubSecrets(err instanceof Error ? err.message : String(err))}). Run /connect to sign in.`);
+      this.addStartupWarning("auth", `Could not import your Antigravity login (${scrubErrorMessage(err)}). Run /connect to sign in.`);
       return { fallbackEnabled: true };
     }
   }
@@ -2254,11 +2234,9 @@ export class AgySessionBridge {
     }
     await this.syncConnectionHealth().catch(() => {});
     if (!isCurrentAuth()) return false;
-    for (const [sid, s] of [...this.sessions.entries()]) {
-      if (s.proc && !s.activeTurn && s.authIdentity !== auth.identity) {
-        await this.disposeSessionProcessLocked(sid, () => { const c = this.sessions.get(sid); return Boolean(c?.proc) && !c?.activeTurn && c?.authIdentity !== auth.identity && isCurrentAuth(); }).catch(() => {});
-      }
-    }
+    await Promise.all([...this.sessions.entries()].filter(([, s]) => s.proc && !s.activeTurn && s.authIdentity !== auth.identity).map(([sid]) =>
+      this.disposeSessionProcessLocked(sid, () => { const c = this.sessions.get(sid); return Boolean(c?.proc) && !c?.activeTurn && c?.authIdentity !== auth.identity && isCurrentAuth(); }).catch(() => {}),
+    ));
     if (!isCurrentAuth()) return false;
     const reloaded = await this.reloadIfChanged();
     if (!isCurrentAuth()) return false;
@@ -2417,7 +2395,7 @@ export class AgySessionBridge {
       if (this.disposed || signal.aborted) return skipped();
       const stale = this.catalogProbeStaleReason(auth, probeConnKey);
       if (stale) { this.scheduleCatalogReprobe(); return { status: "skipped", reason: stale }; }
-      const secrets = this.activeAuthSecrets(auth.apiKey), errorMessage = scrubSecrets(err instanceof Error ? err.message : String(err), secrets);
+      const secrets = this.activeAuthSecrets(auth.apiKey), errorMessage = scrubErrorMessage(err, secrets);
       if (isTosDisabledError(errorMessage)) { this.latchTosDisabled(auth.identity, errorMessage); this.tripCircuitBreaker(errorMessage, "global"); }
       else if (isGlobalBreakerError(errorMessage)) this.tripCircuitBreaker(errorMessage, "global");
       await this.publishConnectionStatus({ message: errorMessage, url: statusUrlForMessage(errorMessage) }, secrets);
@@ -2945,8 +2923,10 @@ export class AgySessionBridge {
   private isSkillBridgeEnabled = () => this.skillsEnabled && Boolean(this.skillBridgeHost?.isEnabled);
 
   private async revokeSessionCapabilities(sid: string, options?: { readonly preserveSubagentRuns?: boolean }): Promise<void> {
-    for (const h of [this.codeModeHost, this.skillBridgeHost, this.worktreeBridgeHost]) await h?.revokeSession(sid).catch(() => {});
-    await this.bridgeOptions.subagentBroker?.revokeSession(sid, options?.preserveSubagentRuns ? { cancelActiveRuns: false } : undefined).catch(() => {});
+    await Promise.all([
+      ...[this.codeModeHost, this.skillBridgeHost, this.worktreeBridgeHost].map((h) => h?.revokeSession(sid).catch(() => {})),
+      this.bridgeOptions.subagentBroker?.revokeSession(sid, options?.preserveSubagentRuns ? { cancelActiveRuns: false } : undefined).catch(() => {}),
+    ]);
   }
 
   private recordSessionConfigOptions(s: BridgeSession, res?: { readonly models?: any; readonly configOptions?: any }): void {
@@ -3006,7 +2986,7 @@ export class AgySessionBridge {
       try {
         const srv = await build(); setW(undefined);
         return srv ? { srv, attached: true } : { attached: false };
-      } catch (err) { setW(scrubSecrets(err instanceof Error ? err.message : String(err))); await host.revokeSession(sessionID).catch(() => {}); return { attached: false }; }
+      } catch (err) { setW(scrubErrorMessage(err)); await host.revokeSession(sessionID).catch(() => {}); return { attached: false }; }
     };
     const [codeRes, skillRes, worktreeRes, subagentRes] = await Promise.all([
       attach(this.codeModeHost, this.codeModeEnabled, () => this.codeModeHost!.buildMcpServer(sessionID, cwd), (w) => { this.codeModeWarning = w; }),
@@ -3021,7 +3001,6 @@ export class AgySessionBridge {
       const fwd = buildForwardedMcpServers(this.bridgeOptions.getOpenCodeMcpServers(), this.bridgeOptions.mcpForward);
       servers.push(...fwd.servers); this.forwardedMcpNames = fwd.names; this.forwardedMcpInitialized = true;
     } else if (includeMcpForward) { this.forwardedMcpNames = []; this.forwardedMcpInitialized = true; }
-    this.subagentWarning = subagentWarning ? scrubSecrets(subagentWarning) : undefined;
     return { servers, eagerServerNames: eagerServerNames as readonly string[], subagentWarning, subagentServerAttached: subagentRes.attached, skillServerAttached: skillRes.attached, worktreeServerAttached: worktreeRes.attached, hasPluginHostedMcp };
   }
 
@@ -3044,7 +3023,7 @@ export class AgySessionBridge {
       const runtimeError = !this.codeModeHost.nodeBinary ? (() => {
         if (this.hasInjectedResolveCodeModeRuntimeDiagnostic) {
           try { return codeModeRuntimeError(this.resolveCodeModeRuntimeFn()); }
-          catch (err) { return scrubSecrets(err instanceof Error ? err.message : String(err)); }
+          catch (err) { return scrubErrorMessage(err); }
         }
         const cached = this.cachedCodeModeRuntimeDiagnostic;
         if (cached && Date.now() - cached.at < 60_000) return codeModeRuntimeError(cached.diagnostic);
@@ -3077,7 +3056,7 @@ export class AgySessionBridge {
 
     let agyBinaryPath: string | undefined, agyBinaryError: string | undefined;
     try { const d = this.resolveBinaryDiagnosticSync(); if (d.error) agyBinaryError = scrubSecrets(d.error); else if (d.path) agyBinaryPath = d.path; }
-    catch (err) { agyBinaryError = scrubSecrets(err instanceof Error ? err.message : String(err)); }
+    catch (err) { agyBinaryError = scrubErrorMessage(err); }
 
     let authSummary = this.lastAuthSummary;
     if (!authSummary) {
@@ -3733,7 +3712,7 @@ export class AgySessionBridge {
           if (res?.models?.availableModels?.length || res?.configOptions?.length) this.updateCatalogFromSessionData(res, undefined, authConnKey);
         } catch (err) {
           disposedByBridge = true;
-          const secrets = this.activeAuthSecrets(auth.apiKey), msg = scrubSecrets(err instanceof Error ? err.message : String(err), secrets);
+          const secrets = this.activeAuthSecrets(auth.apiKey), msg = scrubErrorMessage(err, secrets);
           const acpCode = (err as { acpCode?: unknown } | null)?.acpCode, aborted = Boolean(options?.signal?.aborted) || isAbortError(err);
           if (!aborted && (err instanceof AgyNotFoundError || acpCode === -32000 || isTosDisabledError(msg) || isGlobalBreakerError(msg) || isQuotaFailureError(msg) || /not found|unauthenticated|sign in|log in|login|gemini_api_key|api key|permission_denied|terms of service/i.test(msg))) {
             this.recordUpstreamFailure(msg, { modelID: knownModelId ?? infoModelId ?? s.lastModelId, secrets, identity: auth.identity });
@@ -3801,7 +3780,7 @@ export class AgySessionBridge {
         requestedSchema: { type: "object", required: ["choice"], properties: { choice: { type: "string", title: baseTitle, oneOf: opts.map((o) => ({ const: o.optionId, title: typeof o.name === "string" && o.name.trim() ? o.name.trim() : o.optionId })) } } },
       }, { recordForQuestionTool: false });
       const choice = res.action === "accept" && typeof res.content?.choice === "string" ? res.content.choice : "";
-      if ((s.activeTurn?.activeNativeTools.size ?? 0) === 0) this.maybeTriggerSteerPivot(s.sessionID);
+      this.maybeTriggerSteerPivotIfIdle(s);
       return choice && opts.some((o) => o.optionId === choice) ? { outcome: "selected", optionId: choice } : { outcome: "cancelled" };
     }
 
@@ -3879,7 +3858,7 @@ export class AgySessionBridge {
       ...(editMeta.filepath ? { filepath: scrubSecrets(editMeta.filepath, secrets) } : {}),
       ...(editMeta.diff ? { diff: scrubSecrets(editMeta.diff, secrets) } : {}),
     } : undefined;
-    const scrubbedInput = codeMode ? undefined : scrubUnknownValueBounded(scrubDeepValue(normalizedInput, secrets));
+    const scrubbedInput = codeMode ? undefined : scrubUnknownValueBounded(normalizedInput, secrets);
     const inputMap = scrubbedInput && typeof scrubbedInput === "object" && !Array.isArray(scrubbedInput) ? scrubbedInput : undefined;
     const assertP = this.ctx.permission.assert({
       sessionID: s.sessionID, agent: s.agent, action: mappedAction, resources: resources.map((r) => scrubSecrets(r, secrets)), ...(save?.length ? { save } : {}),
@@ -3902,7 +3881,7 @@ export class AgySessionBridge {
         settled = true; this.pendingPermissions.delete(token); clearTimeout(timer);
         this.recordPermissionWait(s, scrubSecrets(displayName, secrets).slice(0, 120), Date.now() - assertedAt, outcome.outcome === "cancelled" ? "cancelled" : denyOpt && outcome.optionId === denyOpt.optionId ? "denied" : "allowed");
         resolve(outcome);
-        if ((s.activeTurn?.activeNativeTools.size ?? 0) === 0) this.maybeTriggerSteerPivot(s.sessionID);
+        this.maybeTriggerSteerPivotIfIdle(s);
       };
       this.pendingPermissions.set(token, { sessionID: s.sessionID, acpPermissionId, cancel: () => finish({ outcome: "cancelled" }) });
       timer = setTimeout(() => {
@@ -3965,10 +3944,10 @@ export class AgySessionBridge {
         if (callId) s.activeTurn.resolvedQuestionsByCallId.set(callId, r);
         s.activeTurn.resolvedQuestionQueue.push({ callId, resolved: r });
       };
-      const settle = (outcome: AcpElicitationOutcome) => { if (!settled) { settled = true; this.pendingForms.delete(formID); cleanup(); resolve(outcome); if ((s.activeTurn?.activeNativeTools.size ?? 0) === 0) this.maybeTriggerSteerPivot(s.sessionID); } };
+      const settle = (outcome: AcpElicitationOutcome) => { if (!settled) { settled = true; this.pendingForms.delete(formID); cleanup(); resolve(outcome); this.maybeTriggerSteerPivotIfIdle(s); } };
       const settleAccept = (raw: Record<string, unknown>) => { if (!settled) { recordQ({ action: "accept", items: extractQuestionAnswersFromForm(fields, raw) }); settle({ action: "accept", content: mapFormAnswerToElicitationContent(raw, foldedOtherKeys) }); } };
       const settleCancel = () => { if (!settled) { recordQ({ action: "cancel", items: [] }); settle({ action: "cancel" }); } };
-      this.pendingForms.set(formID, { sessionID: s.sessionID, formID, resolveAccept: settleAccept, resolveCancel: settleCancel, cleanup });
+      this.pendingForms.set(formID, { sessionID: s.sessionID, formID, resolveAccept: settleAccept, resolveCancel: settleCancel });
       timeoutTimer = setTimeout(() => { settleCancel(); void this.ctx.session.form.cancel({ sessionID: s.sessionID, formID }).catch(() => {}); }, REVERSE_REQUEST_TIMEOUT_MS);
       timeoutTimer.unref?.();
       pollTimer = setInterval(() => {
@@ -4075,6 +4054,10 @@ export class AgySessionBridge {
       this.rememberIgnoredInboxId(s, inboxID);
       if ((s.pendingSteerInboxIds?.size ?? 0) === 0 && s.activeTurn) s.activeTurn.steerPivotPendingAfterGate = false;
     }
+  }
+
+  private maybeTriggerSteerPivotIfIdle(s: BridgeSession): void {
+    if ((s.activeTurn?.activeNativeTools.size ?? 0) === 0) this.maybeTriggerSteerPivot(s.sessionID);
   }
 
   private maybeTriggerSteerPivot(sessionID: string, options?: { readonly atToolBoundary?: boolean }): void {
@@ -4248,9 +4231,9 @@ export class AgySessionBridge {
     const existing = this.sessions.get(sessionID);
     if (!existing?.acpSessionId && typeof (await this.storeGet(`${KEY_PREFIX.session}${sessionID}`)) !== "string") return { compacted: false, summary: "" };
     const s = this.getOrCreateSession(sessionID);
-    if (s.activeTurn || s.sessionOpLock) return { compacted: false, summary: "" };
+    if (s.activeTurn || s.sessionOpLock || s.preparingTurn || s.startLock) return { compacted: false, summary: "" };
     if (s.cancelWaitLock) await s.cancelWaitLock;
-    if (s.activeTurn || s.sessionOpLock) return { compacted: false, summary: "" };
+    if (s.activeTurn || s.sessionOpLock || s.preparingTurn || s.startLock) return { compacted: false, summary: "" };
     const requestedModelId = typeof options?.modelID === "string" && options.modelID.trim() ? options.modelID.trim() : undefined;
     const prevUsed = s.lastContextUsed, modelId = requestedModelId ?? s.lastModelId;
     if (modelId && this.cooldownForModel(modelId)) return { compacted: false, summary: "" };
@@ -5064,7 +5047,7 @@ export class AgySessionBridge {
           lookupDone = true; break;
         } catch (err) {
           if (isSessionNotFoundError(err)) { notFound = true; lookupDone = true; break; }
-          lastLookupError = scrubSecrets(err instanceof Error ? err.message : String(err));
+          lastLookupError = scrubErrorMessage(err);
           if (a < attempts - 1 && opts.retryDelaysMs[a] > 0 && !(await this.waitAbortable(opts.retryDelaysMs[a]))) return;
         }
       }
@@ -5105,7 +5088,7 @@ export class AgySessionBridge {
           await this.ctx.session.synthetic({ sessionID, ...payload, delivery: "queue", resume: true }, { signal: this.disposeAbort.signal });
           resumed = true; break;
         } catch (err) {
-          lastError = scrubSecrets(err instanceof Error ? err.message : String(err));
+          lastError = scrubErrorMessage(err);
           if (a < attempts - 1 && opts.retryDelaysMs[a] > 0 && !(await this.waitAbortable(opts.retryDelaysMs[a]))) break;
         }
       }
@@ -5360,10 +5343,10 @@ export class AgySessionBridge {
     }
   }
 
-  private emitStepsUpdate(s: BridgeSession, turn: ActiveTurn, steps: readonly NormalizedStep[], explicitCallId?: string): boolean {
-    if (steps.length === 0) { s.lastSteps = s.lastStepsSignature = undefined; return false; }
+  private emitStepsUpdate(s: BridgeSession, turn: ActiveTurn, steps: readonly NormalizedStep[], explicitCallId?: string): void {
+    if (steps.length === 0) { s.lastSteps = s.lastStepsSignature = undefined; return; }
     const sig = stepsSignature(steps);
-    if (sig === s.lastStepsSignature) return false;
+    if (sig === s.lastStepsSignature) return;
     s.lastSteps = steps; s.lastStepsSignature = sig;
     const useTodo = this.bridgeOptions.isTodoToolEnabled?.() === true, toolName = useTodo ? "todowrite" : "steps", callId = explicitCallId || `${toolName}_${++turn.partSeq}`;
     const title = formatStepsTitle(steps), todos = useTodo ? toOpenCodeTodos(steps) : undefined;
@@ -5371,7 +5354,6 @@ export class AgySessionBridge {
     turn.hasStreamedContent = true; this.closeOpenBlocks(turn); turn.trimNextTextLeadingNewlines = true;
     this.emitToolCall(turn, callId, toolName, jsonInput, title);
     this.emitToolResult(turn, callId, toolName, todos === undefined ? formatStepsChecklist(steps) : { todos }, false);
-    return true;
   }
 
   private handleAcpUpdate(s: BridgeSession, update: AcpSessionUpdate): void {
@@ -5849,7 +5831,7 @@ export class AgySessionBridge {
       };
       const applyLeg = () => raceAbort(proc.setModel(acpSessionId, target.acpModelId, abortSignal));
       const [pFn, fFn] = s.hasConfigModelOption ? [applyCfg, applyLeg] : [applyLeg, applyCfg];
-      const failMsg = (err: unknown) => { const msg = scrubSecrets(err instanceof Error ? err.message : String(err), this.activeAuthSecrets()); s.lastError = msg; return `Failed to select Antigravity model "${target.acpModelId}": ${msg}`; };
+      const failMsg = (err: unknown) => { const msg = scrubErrorMessage(err, this.activeAuthSecrets()); s.lastError = msg; return `Failed to select Antigravity model "${target.acpModelId}": ${msg}`; };
       try { await pFn(); s.lastModelId = target.acpModelId; s.lastAppliedThoughtLevel = target.thoughtLevel; return undefined; }
       catch (pErr) {
         if (abortSignal?.aborted) throw new Error("Aborted");
@@ -5920,8 +5902,8 @@ export class AgySessionBridge {
           const emitTextDelta = (delta: string) => { if (delta) { if (!textStarted) { textStarted = true; safeEnqueue({ type: "text-start", id: textId }); } safeEnqueue({ type: "text-delta", id: textId, delta }); } };
           const pushText = (chunk: string) => {
             textCarry += chunk; if (textCarry.length <= carryWindow) return;
-            const raw = textCarry, hasSecret = secrets?.some((secret) => secret.length > 0 && raw.includes(secret)) === true;
-            const out = hasSecret || mightContainSecret(raw) ? scrubSecrets(raw, secrets) : raw, cut = Math.max(0, out.length - carryWindow);
+            const raw = textCarry, hasSecret = secrets?.some((secret) => secret.length > 0 && raw.includes(secret)) === true, triggers = analyzeSecretTriggers(raw);
+            const out = hasSecret || triggers ? scrubSecrets(raw, secrets, triggers) : raw, cut = Math.max(0, out.length - carryWindow);
             if (!cut) { textCarry = out; return; } textCarry = out.slice(cut); emitTextDelta(out.slice(0, cut));
           };
           const flushTextCarry = () => { const rest = textCarry; textCarry = ""; if (rest) emitTextDelta(scrubSecrets(rest, secrets)); };
@@ -5957,7 +5939,7 @@ export class AgySessionBridge {
             const variant = String(headers["x-opencode-variant"] ?? "").trim() || undefined;
             const target = resolveAcpModelTarget(this.catalog, modelID, variant);
             const parent = this.sessions.get(sessionID);
-            const parentBusy = Boolean(parent?.activeTurn || parent?.preparingTurn || parent?.startLock);
+            const parentBusy = Boolean(parent?.activeTurn || parent?.preparingTurn || parent?.startLock || parent?.sessionOpLock || parent?.cancelWaitLock);
             let parentAcpId = parent?.acpSessionId?.trim() || undefined;
             if (!parentAcpId) { const raw = await raceAbort(this.storeGet<string>(`${KEY_PREFIX.session}${sessionID}`).catch(() => undefined)); parentAcpId = (typeof raw === "string" ? raw : "").trim() || undefined; }
             let cwd = parent?.cwd;
@@ -6063,7 +6045,7 @@ export class AgySessionBridge {
             try { combinedAbort.signal.removeEventListener("abort", onCombinedAbort); } catch {}
             if (proc) {
               let closeOk = !acpSessionId;
-              try { if (acpSessionId && !proc.isClosed && proc.supportsCloseSession()) { const closeRes = await proc.closeSession(acpSessionId); closeOk = !proc.isClosed && closeRes !== false; } else if (acpSessionId) closeOk = false; } catch { closeOk = false; }
+              try { if (acpSessionId && !proc.isClosed && proc.supportsCloseSession()) { const closeRes = await proc.closeSession(acpSessionId, TEARDOWN_CLOSE_SESSION_TIMEOUT_MS); closeOk = !proc.isClosed && closeRes !== false; } else if (acpSessionId) closeOk = false; } catch { closeOk = false; }
               const canParkBtw = btwOk && closeOk && !this.disposed && !this.disposeAbort.signal.aborted && !combinedAbort.signal.aborted && !proc.isClosed && btwAuthIdentity !== undefined && this.getGlobalBlockState(btwAuthIdentity).kind === "none";
               if (canParkBtw) await this.parkBtwWarmProc(proc, sessionID, btwCwd, btwAuthKey, btwAuthed, btwAuthIdentity, btwCanonicalCwd);
               else { this.intentionallyDisposed.add(proc); this.deleteActiveProc(proc); await proc.dispose().catch(() => {}); }
@@ -6298,7 +6280,7 @@ export class AgySessionBridge {
           try { ensured = await bridge.ensureAcpSession(s, target.acpModelId, turnContext, storedCtx, { signal: abortSignal }); }
           catch (err) {
             if (abortSignal?.aborted) throw err;
-            const secrets = bridge.activeAuthSecrets(), msg = scrubSecrets(err instanceof Error ? err.message : String(err), secrets);
+            const secrets = bridge.activeAuthSecrets(), msg = scrubErrorMessage(err, secrets);
             if (err instanceof AgyNotFoundError || (err as NodeJS.ErrnoException)?.code === "ENOENT") { clearPreparing(); s.lastError = msg; clearRefusedMarkerFlush(s); return { stream: bridge.immediateStream("agy_unavailable", msg) }; }
             if (/Session was deleted|plugin was disposed/i.test(msg)) throw bridge.scrubError(err, secrets);
             throw toUpstreamApiCallError(bridge.scrubError(err, secrets));

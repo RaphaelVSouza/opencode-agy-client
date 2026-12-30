@@ -8,7 +8,6 @@ import { propTest } from "@anomaly/tear/pbt/bun";
 import { AcpProcess } from "../src/acp-client.js";
 import { createNdjsonLineParser } from "../src/mcp-http.js";
 import {
-  annotateRunningSubagentResults,
   buildHistoryCheckpointWindow,
   buildPlainTextHandoffBlock,
   buildThinPromptBlocks,
@@ -72,6 +71,7 @@ import {
   normalizeToolInput,
   scrubUnknownValueBounded,
   serializeCappedToolInput,
+  TOOL_OUTPUT_MAX_CHARS,
 } from "../src/session-tools.js";
 import {
   createAcpApiCallError,
@@ -676,6 +676,27 @@ describe("usage failure classification", () => {
     ]) {
       expect(isAuthFailureText(text)).toBe(false);
     }
+  });
+
+  test("toUpstreamApiCallError classifies sign-in and expired-login phrases as 401 authentication_error", () => {
+    const codeOf = (err: APICallError): unknown => {
+      const parsed: unknown = JSON.parse(err.responseBody ?? "{}");
+      if (!parsed || typeof parsed !== "object" || !("error" in parsed)) return undefined;
+      const bodyError = parsed.error;
+      return bodyError && typeof bodyError === "object" && "code" in bodyError ? bodyError.code : undefined;
+    };
+    for (const text of ["sign in required", "login expired", "expired token", "run /logout to sign in"]) {
+      expect({ text, isAuthFailure: isAuthFailureText(text) }).toEqual({ text, isAuthFailure: true });
+      const out = toUpstreamApiCallError(new Error(text));
+      expect({ text, statusCode: out.statusCode, errorCode: codeOf(out), isRetryable: out.isRetryable }).toEqual({
+        text,
+        statusCode: 401,
+        errorCode: "authentication_error",
+        isRetryable: false,
+      });
+    }
+    const quota = toUpstreamApiCallError(new Error("third-party quota reached. Run /logout to sign in with another account."));
+    expect({ statusCode: quota.statusCode, errorCode: codeOf(quota) }).toEqual({ statusCode: 429, errorCode: "insufficient_quota" });
   });
 });
 
@@ -2316,33 +2337,6 @@ describe("subagent background-result capping and state=running banner", () => {
     );
   });
 
-  test("annotateRunningSubagentResults prepends top-of-block status banner only for running subagent notices and is idempotent", () => {
-    const running =
-      '<background-result kind="subagent" sessionID="ses_abc" state="running" description="Audit">\n' +
-      "Interim findings.\n\nBackground work still running:\n" +
-      "- shell (sh_1): job one\n" +
-      "- shell (sh_2): job two\n" +
-      "- shell (sh_3): job three\n" +
-      "- shell (sh_4): job four\n" +
-      "</background-result>";
-    const annotated = annotateRunningSubagentResults(running);
-    expect(annotated.indexOf("[STATUS: STILL RUNNING: Subagent ses_abc has not finished; background work is still active.")).toBeLessThan(annotated.indexOf("Interim findings."));
-    expect(annotated).toContain("- shell (sh_1): job one");
-    expect(annotated).toContain("- shell (sh_3): job three");
-    expect(annotated).toContain("- ... (+1 more)");
-    expect(annotated).toContain('Wait for a later <background-result kind="subagent" sessionID="ses_abc" state="completed">');
-    expect(annotateRunningSubagentResults(annotated)).toBe(annotated);
-
-    for (const unchanged of [
-      '<background-result kind="subagent" sessionID="ses_abc" state="completed">Final answer.</background-result>',
-      '<background-result kind="subagent" sessionID="ses_abc" state="cancelled">Subagent cancelled</background-result>',
-      '<background-result kind="subagent" sessionID="ses_abc" state="error">Failed</background-result>',
-      '<background-result kind="shell" id="sh_1" state="running">out</background-result>',
-    ]) {
-      expect(annotateRunningSubagentResults(unchanged)).toBe(unchanged);
-    }
-  });
-
   test("buildThinPromptBlocks caps oversized state=running notice first while keeping the running banner and list", () => {
     const mainBody = "Long interim line\n".repeat(4_000);
     const tail = "\n\nBackground work still running:\n- shell (sh_slow): long-running script\n";
@@ -2808,6 +2802,45 @@ describe("groupHash single-canonical digests and incremental fingerprint extensi
     expect(fingerprintPromptGroups(texts.map((text) => userMessage(text)), [{ hash: firstHash, role: "user" }])).toEqual([
       { hash: firstHash, role: "user", start: 0, end: 2 },
       { hash: legacyGroupHash("user", membersFor(texts.slice(2))), role: "user", start: 2, end: texts.length },
+    ]);
+  });
+
+  test("saved user-group checkpoints split merged histories with legacy-identical digests", () => {
+    const texts = ["zeta-cold", "alpha-cold", "zeta-cold", "middle-cold", "alpha-cold", "omega-cold"];
+    const prompt = texts.map((text) => userMessage(text));
+    for (const split of [1, 2, 4, 5, 6]) {
+      const firstHash = legacyGroupHash("user", membersFor(texts.slice(0, split)));
+      const expected = split === texts.length
+        ? [{ hash: firstHash, role: "user", start: 0, end: texts.length }]
+        : [
+            { hash: firstHash, role: "user", start: 0, end: split },
+            { hash: legacyGroupHash("user", membersFor(texts.slice(split))), role: "user", start: split, end: texts.length },
+          ];
+      expect(fingerprintPromptGroups(prompt, [{ hash: firstHash, role: "user" }])).toEqual(expected);
+    }
+  });
+
+  test("cached multi-message user checkpoints preserve legacy digests across interleaved and appended histories", () => {
+    const prompt = [
+      userMessage("u1"),
+      userMessage("u2"),
+      acpAssistant([{ type: "text", text: "a1" }]),
+      userMessage("u3"),
+      userMessage("u4"),
+      userMessage("u5"),
+    ];
+    const saved = fingerprintPromptGroups(prompt).map(({ hash, role }) => ({ hash, role }));
+    const expectedGroups = [
+      { hash: legacyGroupHash("user", membersFor(["u1", "u2"])), role: "user", start: 0, end: 2 },
+      { hash: legacyGroupHash("assistant", [[{ type: "text", text: "a1" }]]), role: "assistant", start: 2, end: 3 },
+      { hash: legacyGroupHash("user", membersFor(["u3", "u4", "u5"])), role: "user", start: 3, end: 6 },
+    ];
+    expect(saved).toEqual(expectedGroups.map(({ hash, role }) => ({ hash, role })));
+    expect(fingerprintPromptGroups(prompt, saved)).toEqual(expectedGroups);
+    const appended = [...prompt, userMessage("u6"), userMessage("u7")];
+    expect(fingerprintPromptGroups(appended, saved)).toEqual([
+      ...expectedGroups,
+      { hash: legacyGroupHash("user", membersFor(["u6", "u7"])), role: "user", start: 6, end: 8 },
     ]);
   });
 
@@ -4439,9 +4472,7 @@ describe("bridges perf and parity regressions", () => {
     const blocks = buildThinPromptBlocks([{ role: "user", content: [{ type: "text", text: raw }] }]);
     expect(blocks).toHaveLength(1);
     const out = (blocks[0] as { type: "text"; text: string }).text;
-    const expected = annotateRunningSubagentResults(capSubagentBackgroundResults(raw));
-    expect(out).toBe(expected);
-    expect(out).toContain("[STATUS: STILL RUNNING: Subagent ses_child_1");
+    expect(out.startsWith('<background-result kind="subagent" sessionID="ses_child_1" state="running">\n[STATUS: STILL RUNNING: Subagent ses_child_1')).toBe(true);
     expect(out).toContain("[truncated to 32768 bytes; full output remains in OpenCode child session ses_child_1]");
   });
 
@@ -4614,6 +4645,20 @@ describe("session-tools secret key scrubbing and code mode summary hardening", (
       expect({ name, keys: Object.keys(out) }).toEqual({ name, keys: ["first", "[REDACTED]", "nested"] });
       expect(JSON.stringify(input)).toBe(before);
     }
+  });
+
+  test("scrubUnknownValueBounded applies explicit secrets and caps oversized strings in one pass", () => {
+    const secret = "custom-explicit-secret-9f3a7c";
+    const oversized = `${secret}:${"x".repeat(TOOL_OUTPUT_MAX_CHARS + 5_000)}:${secret}`;
+    const input = { [secret]: secret, short: `key ${secret}`, nested: [oversized, `${secret} tail`] };
+    const out = scrubUnknownValueBounded(input, [secret]) as { "[REDACTED]": string; short: string; nested: [string, string] };
+    expect(JSON.stringify(out)).not.toContain(secret);
+    expect(out["[REDACTED]"]).toBe("[REDACTED]");
+    expect(out.short).toBe("key [REDACTED]");
+    expect(out.nested[1]).toBe("[REDACTED] tail");
+    expect(out.nested[0].length).toBeLessThanOrEqual(TOOL_OUTPUT_MAX_CHARS);
+    expect(out.nested[0]).toContain("[REDACTED]");
+    expect(input.nested[0]).toBe(oversized);
   });
 
   test("normalizeToolInput treats Object prototype property names as unknown display names", () => {

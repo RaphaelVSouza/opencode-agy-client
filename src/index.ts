@@ -9,6 +9,7 @@ import { CODE_MODE_PLUGIN_TOOL_TARGET } from "./code-mode-config.js";
 import { setBoundedMapEntry } from "./mcp-http.js";
 import { ACP_PROVIDER_ID, defaultContextLimitForModel, extractCompactionCheckpointText, flagAcpToolErrors, PLUGIN_ID, sanitizeForAcpModel, sanitizeForNonAcpModel, summarizeTitleFromMessages } from "./prompt-guard.js";
 import { AgySessionBridge, clearReloadHandoverForLocation, extractOpenCodeDate, extractOpenCodeInstructionsAsync, handoverLocationKey, isTempDirectory, resolveAgentSystem, writeAcpTurnContext } from "./session-bridge.js";
+import { scrubErrorMessage } from "./session-errors.js";
 import { extractOpenCodeSkillEntries } from "./skill-bridge.js";
 import { AgyRpc, type AgyBlockState, type AgyResetSettingsInput, type AgySettingsSnapshot, type AgyUpdateSettingsInput } from "./rpc.js";
 import {
@@ -95,7 +96,7 @@ const stripLocalReports = (input: any): boolean => {
 };
 const extractCommandArgs = (input: any): string =>
   typeof input?.prompt?.text === "string" ? input.prompt.text : typeof input?.text === "string" ? input.text : typeof input?.arguments === "string" ? input.arguments : "";
-const errStr = (err: unknown) => scrubSecrets(err instanceof Error ? err.message : String(err));
+const errStr = (err: unknown) => scrubErrorMessage(err);
 const optionalAsync = async <T>(fn: () => T | Promise<T>): Promise<T | undefined> => {
   try { return await fn(); } catch { return undefined; }
 };

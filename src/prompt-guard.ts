@@ -38,7 +38,7 @@ type HistorySyncDecision = { readonly kind: "untracked" | "continue" | "changed"
 
 export const defaultContextLimitForModel = (modelID: string): number => ((modelID ?? "").toLowerCase().includes("claude") ? 1_000_000 : 1_048_576);
 const TOS_DISABLED_PATTERN = /disabled in this account for violation of Terms of Service/i, ORCHESTRATOR_MODEL_RE = /orchestrator/i, GLOBAL_BREAKER_RE = /\(code 403\)|PERMISSION_DENIED/i;
-const QUOTA_FAILURE_RE = /\(code 429\)|\b429\b|RESOURCE_EXHAUSTED|NON_RETRYABLE_QUOTA_EXCEEDED|quota[\s_-]*(?:exceeded|exhausted|reached|unavailable)|rate[\s_-]*limit|too\s+many\s+requests|usage\s+limit\s+reached|throttl/i, AUTH_FAILURE_RE = /\b401\b|unauthenticated|unauthorized|invalid\s+(?:gemini\s+)?api\s+key|api[_-]?key[_-]?invalid|gemini_api_key|api\s+key\s+(?:is\s+)?(?:missing|invalid|required)|authentication\s+(?:failed|error|required)|authentication_error|invalid\s+credentials|credentials?\s+(?:expired|invalid)|token\s+(?:expired|invalid)|expired\s+(?:token|credentials|login|session|authentication)|not\s+logged\s+in|login\s+(?:required|expired)|sign[\s-]?in\s+(?:required|again)|please\s+(?:sign|log)\s+in|run\s+\/logout\s+to\s+sign\s+in|sign\s+in\s+with\s+another\s+account/i;
+const QUOTA_FAILURE_RE = /\(code 429\)|\b429\b|RESOURCE_EXHAUSTED|NON_RETRYABLE_QUOTA_EXCEEDED|quota[\s_-]*(?:exceeded|exhausted|reached|unavailable)|rate[\s_-]*limit|too\s+many\s+requests|usage\s+limit\s+reached|throttl/i, AUTH_FAILURE_RE = /\b401\b|unauthenticated|unauthorized|invalid\s+(?:gemini\s+)?api\s+key|api[_-]?key[_-]?invalid|gemini_api_key|api\s+key\s+(?:is\s+)?(?:missing|invalid|required)|authentication\s+(?:failed|error|required)|authentication_error|invalid\s+credentials|credentials?\s+(?:expired|invalid)|token\s+(?:expired|invalid)|expired\s+(?:token|credentials|login|session|authentication)|not\s+logged\s+in|login\s+(?:required|expired)|sign[\s-]?in\s+(?:required|again)|please\s+(?:sign|log)\s+in|run\s+\/logout\s+to\s+sign\s+in|sign\s+in\s+with\s+another\s+account|(?:gemini[_\s-]?)?api[_\s-]?key[^\n]{0,40}?\b(?:missing|unset|not\s+set|not\s+configured|required)\b|missing\s+(?:required\s+)?(?:gemini[_\s-]?)?api[_\s-]?key/i;
 export const isTosDisabledError = (message: string): boolean => TOS_DISABLED_PATTERN.test(message);
 export const isGlobalBreakerError = (message: string): boolean => GLOBAL_BREAKER_RE.test(message) || isTosDisabledError(message);
 export const isQuotaFailureError = (message: string): boolean => typeof message === "string" && QUOTA_FAILURE_RE.test(message);
@@ -279,10 +279,6 @@ function transformSubagentBackgroundResults(text: string, capBytes?: number, ann
 export const capSubagentBackgroundResults = (text: string, maxBytes = DEFAULT_BACKGROUND_RESULT_MAX_BYTES): string =>
   transformSubagentBackgroundResults(text, maxBytes);
 
-/** Prepends a top-of-block banner on `state="running"` subagent notifications so active child background work is immediately visible. */
-export const annotateRunningSubagentResults = (text: string): string =>
-  transformSubagentBackgroundResults(text, undefined, true);
-
 const ATTACHED_SKILL_CONTENT_RE = /^\s*<skill_content\b[^>]*>[\s\S]*<\/skill_content>\s*$/i;
 const INLINE_SKILL_CONTENT_RE = /<skill_content\b[^>]*>[\s\S]*?<\/skill_content>/gi;
 
@@ -508,10 +504,49 @@ const hashSortedCanonicalMembers = (role: HistoryCheckpoint["role"], sortedCanon
   return hasher.update(`],"role":${JSON.stringify(role)}}`).digest("hex");
 };
 
+const USER_GROUP_MEMBER_COUNTS = new Map<string, number>();
+const MAX_USER_GROUP_MEMBER_COUNTS = 4096;
+const rememberUserGroupMemberCount = (hash: string, count: number): void => {
+  if (count < 1) return;
+  if (!USER_GROUP_MEMBER_COUNTS.has(hash) && USER_GROUP_MEMBER_COUNTS.size >= MAX_USER_GROUP_MEMBER_COUNTS) {
+    const oldest = USER_GROUP_MEMBER_COUNTS.keys().next().value;
+    if (oldest !== undefined) USER_GROUP_MEMBER_COUNTS.delete(oldest);
+  }
+  USER_GROUP_MEMBER_COUNTS.set(hash, count);
+};
+
 const groupHash = (role: HistoryCheckpoint["role"], members: readonly unknown[]): string => {
   const sortedCanonical = members.map((member) => canonicalParts(member as unknown[])).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-  return hashSortedCanonicalMembers(role, sortedCanonical);
+  const hash = hashSortedCanonicalMembers(role, sortedCanonical);
+  if (role === "user") rememberUserGroupMemberCount(hash, members.length);
+  return hash;
 };
+
+class SortedUserGroupHasher {
+  private readonly sorted: string[] = [];
+  private readonly states: ReturnType<typeof createHash>[] = [createHash("sha256").update('{"members":[')];
+
+  add(canonical: string): string {
+    let lo = 0, hi = this.sorted.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (this.sorted[mid] < canonical) lo = mid + 1;
+      else hi = mid;
+    }
+    this.sorted.splice(lo, 0, canonical);
+    let hasher = this.states[lo].copy();
+    if (lo > 0) hasher.update(",");
+    hasher.update(canonical);
+    this.states[lo + 1] = hasher;
+    for (let i = lo + 1; i < this.sorted.length; i++) {
+      hasher = this.states[i].copy();
+      hasher.update(",");
+      hasher.update(this.sorted[i]);
+      this.states[i + 1] = hasher;
+    }
+    return hasher.copy().update('],"role":"user"}').digest("hex");
+  }
+}
 
 const isSkippedHistoryMsg = (msg: any) =>
   !msg || typeof msg !== "object" || (msg.role !== "user" && msg.role !== "assistant" && msg.role !== "tool") || isLocalStatusMessage(msg);
@@ -535,22 +570,63 @@ export function fingerprintPromptGroups(prompt: readonly any[], prefix: readonly
     if (role === "user") {
       const start = i, checkPrefix = prefix[groups.length]?.role === "user" ? prefix[groups.length] : undefined;
       const userMembers: unknown[][] = [parts];
-      let end = ++i, hash = checkPrefix ? groupHash("user", userMembers) : "";
-      let matchedPrefix = checkPrefix !== undefined && checkPrefix.hash === hash;
-      while (!matchedPrefix && i < prompt.length) {
-        const cur = prompt[i];
-        if (isSkippedHistoryMsg(cur)) { i++; continue; }
-        if (cur.role !== "user" || isToolMediaMessage(cur)) break;
-        const cp = visibleMessageParts(cur);
-        if (cp.length === 0) { i++; continue; }
-        end = ++i;
-        userMembers.push(cp);
-        if (checkPrefix) {
+      let end = ++i, hash = "", matchedPrefix = false;
+      const ends = [end];
+      const collectUserMembers = (limit = Infinity): void => {
+        while (userMembers.length < limit && i < prompt.length) {
+          const cur = prompt[i];
+          if (isSkippedHistoryMsg(cur)) { i++; continue; }
+          if (cur.role !== "user" || isToolMediaMessage(cur)) break;
+          const cp = visibleMessageParts(cur);
+          if (cp.length === 0) { i++; continue; }
+          end = ++i;
+          userMembers.push(cp);
+          ends.push(end);
+        }
+      };
+      if (!checkPrefix) {
+        collectUserMembers();
+        hash = groupHash("user", userMembers);
+      } else {
+        const knownCount = USER_GROUP_MEMBER_COUNTS.get(checkPrefix.hash);
+        if (knownCount === undefined || knownCount === 1) {
           hash = groupHash("user", userMembers);
-          if (checkPrefix.hash === hash) break;
+          matchedPrefix = checkPrefix.hash === hash;
+        }
+        if (!matchedPrefix && knownCount !== undefined) {
+          if (knownCount > 1) {
+            collectUserMembers(knownCount);
+            if (userMembers.length === knownCount) {
+              hash = groupHash("user", userMembers);
+              matchedPrefix = checkPrefix.hash === hash;
+            }
+          }
+          if (!matchedPrefix) {
+            collectUserMembers();
+            hash = groupHash("user", userMembers);
+          }
+        } else if (!matchedPrefix) {
+          collectUserMembers();
+          if (userMembers.length > 1) {
+            hash = groupHash("user", userMembers);
+            if (checkPrefix.hash !== hash) {
+              const sortedHasher = new SortedUserGroupHasher();
+              for (let j = 0; j < userMembers.length - 1; j++) {
+                const candidate = sortedHasher.add(canonicalParts(userMembers[j]));
+                if (j === 0) continue;
+                if (candidate === checkPrefix.hash) {
+                  rememberUserGroupMemberCount(candidate, j + 1);
+                  hash = candidate;
+                  end = ends[j];
+                  i = ends[j];
+                  matchedPrefix = true;
+                  break;
+                }
+              }
+            }
+          }
         }
       }
-      if (!checkPrefix) hash = groupHash("user", userMembers);
       groups.push({ hash, role: "user", start, end, members: userMembers });
       continue;
     }
