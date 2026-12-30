@@ -1,6 +1,7 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import { gen, property } from "@anomaly/tear/pbt";
 import { propTest } from "@anomaly/tear/pbt/bun";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -973,7 +974,7 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       const activeJobId = active.result.jobId as string;
       const crossActive = await runWait(s2, { jobId: activeJobId });
       expect(crossActive.ok).toBe(false);
-      expect(String(crossActive.error)).toContain(`Code Mode background job not found: ${activeJobId}`);
+      expect(String(crossActive.error)).toContain(`Code Mode background job not found: ${activeJobId} (unknown, expired, already claimed, or from another session)`);
       expect((s.host as any).activeJobs.has(activeJobId)).toBe(true);
       const cleaned = await runCancel(s1, activeJobId);
       expect(cleaned.ok).toBe(true);
@@ -984,7 +985,7 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect((s.host as any).completedJobs.get(completedJobId)?.sessionID).toBe("s1");
       const crossCompleted = await runWait(s2, { jobId: completedJobId });
       expect(crossCompleted.ok).toBe(false);
-      expect(String(crossCompleted.error)).toContain(`Code Mode background job not found: ${completedJobId}`);
+      expect(String(crossCompleted.error)).toContain(`Code Mode background job not found: ${completedJobId} (unknown, expired, already claimed, or from another session)`);
       const own = await runWait(s1, { jobId: completedJobId });
       expect(own.ok).toBe(true);
       expect(own.result).toEqual({ status: "completed", jobId: completedJobId, output: { result: { crossCompleted: true } }, alreadyNotified: true });
@@ -1414,7 +1415,7 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
           .handleProxiedCall(cap, { server: "regenum", tool: "empty_enum_lookup", args: { query: "q", mode: value } }, Date.now() + 5_000)
           .catch((e: unknown) => e);
         expect(err).toBeInstanceOf(TypeError);
-        expect(String((err as Error).message)).toContain("Invalid argument mode: expected never (empty enum)");
+        expect(String((err as Error).message)).toContain("Invalid argument mode: no values are allowed (empty enum)");
         expect(String((err as Error).message)).toContain("Expected input:");
       }
       expect(executed.length).toBe(0);
@@ -2447,7 +2448,7 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       const errRes = format(oversized);
       expect(errRes.isError).toBe(true);
       expect(JSON.parse(String(errRes.content[0].text))).toEqual({
-        error: `Code Mode result exceeds the ${CODE_MODE_MAX_OUTPUT_BYTES}-byte output limit`,
+        error: `Code Mode result exceeds the ${CODE_MODE_MAX_OUTPUT_BYTES}-byte output limit (filter or summarize in JS)`,
       });
 
       const secretRes = (host as any).formatToolResult({ msg: "token sk-abcdefghijklmnop" }, false, ["sk-abcdefghijklmnop"]);
@@ -3123,7 +3124,7 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       const timerErr = await hostAny.runInWorker(cap, "setTimeout(() => {}, 1); return 1;", new AbortController().signal).catch((e: unknown) => e);
       expect(timerErr).toBeInstanceOf(Error);
       const timerPayload = hostAny.buildExecutionErrorPayload(timerErr);
-      expect(timerPayload.suggestions).toContain("No timers (setTimeout/setInterval) exist in Code Mode; use tool wait_for/timeout options or return immediately.");
+      expect(timerPayload.suggestions).toContain("No timers (setTimeout/setInterval/setImmediate/clearTimeout/clearInterval) exist in Code Mode; use tool timeoutMs options or return immediately.");
       expect(timerPayload.failedCall).toBeUndefined();
   }));
 
@@ -3186,13 +3187,16 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect(host.getProxiedMcpNames()).toEqual(["browser", "rune"]);
       await expect(
         hostAny.handleProxiedSearch({ namespace: "darkline" }, Date.now() + 5_000),
-      ).rejects.toThrow("Unknown or disallowed MCP server: darkline");
+      ).rejects.toThrow('MCP server "darkline" is not allowed by Code Mode policy');
 
       host.updateOptions({ enabled: true, mcpAllow: ["other"] });
       expect(host.getProxiedMcpNames()).toEqual([]);
       await expect(
         hostAny.handleProxiedSearch({ namespace: "darkline" }, Date.now() + 5_000),
-      ).rejects.toThrow("Unknown or disallowed MCP server: darkline");
+      ).rejects.toThrow('MCP server "darkline" is not allowed by Code Mode policy');
+      await expect(
+        hostAny.handleProxiedSearch({ namespace: "nonexistent_srv" }, Date.now() + 5_000),
+      ).rejects.toThrow('Unknown MCP server "nonexistent_srv" (call search() to list available servers)');
     }, { cwd, ctx: { tool: { list: async () => registeredTools } } });
   });
 
@@ -3309,7 +3313,7 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
 
       // Reserved dotted namespaces are blocked from search and direct tool invocation.
       for (const blocked of ["opencode.session", "code.internal", "builtin.internal"]) {
-        await expect(hostAny.handleProxiedSearch({ namespace: blocked }, Date.now() + 5_000)).rejects.toThrow(`Unknown or disallowed MCP server: ${blocked}`);
+        await expect(hostAny.handleProxiedSearch({ namespace: blocked }, Date.now() + 5_000)).rejects.toThrow(`MCP server "${blocked}" is not allowed by Code Mode policy`);
       }
       const allSearch = await hostAny.handleProxiedSearch({}, Date.now() + 5_000);
       expect(allSearch.some((item: any) => String(item.server).startsWith("opencode.") || String(item.server).startsWith("code.") || String(item.server).startsWith("builtin."))).toBe(false);
@@ -4633,7 +4637,7 @@ describe("Code Mode v2 worker DX, fetch, search, and telemetry", () => {
         expect(description).toContain("offset?");
         expect(description).toContain('format?: "markdown" | "text" | "raw" | "json"');
         expect(description).toContain('sortBy?: "path" | "mtime" | "none"');
-        expect(description).toContain("No timers (setTimeout), eval, or Node globals; use tool wait_for/timeout options.");
+        expect(description).toContain("No timers (setTimeout), eval, or Node globals; use tool timeoutMs options.");
       }, { cwd: root });
     });
   });
@@ -4774,8 +4778,8 @@ describe("Code Mode MCP lifecycle, transforms, and LocalConfig options", () => {
 
       expect(() => resolveValidatedProxiedMcpCwd("assets")).toThrow(/must be an absolute path/i);
       expect(() => resolveValidatedProxiedMcpCwd(`${validDir}\0bad`)).toThrow(/null bytes/i);
-      expect(() => resolveValidatedProxiedMcpCwd(sensitiveDir)).toThrow(/Refusing sensitive MCP server cwd/i);
-      expect(() => resolveValidatedProxiedMcpCwd(gitDir)).toThrow(/Refusing sensitive MCP server cwd/i);
+      expect(() => resolveValidatedProxiedMcpCwd(sensitiveDir)).toThrow(/Refusing sensitive MCP server working directory/i);
+      expect(() => resolveValidatedProxiedMcpCwd(gitDir)).toThrow(/Refusing sensitive MCP server working directory/i);
       expect(() => resolveValidatedProxiedMcpCwd(path.join(root, "missing"))).toThrow(/does not exist/i);
       expect(() => resolveValidatedProxiedMcpCwd(filePath)).toThrow(/not a directory/i);
     });
@@ -4906,7 +4910,7 @@ if (msg.method === "tools/call") {
 
         const badCwd = await executeRpc(server!, `return await search({ server: "bad-cwd" });`);
         expect(badCwd.result.isError).toBe(true);
-        expect(JSON.parse(badCwd.result.content[0].text).error).toContain("Refusing sensitive MCP server cwd");
+        expect(JSON.parse(badCwd.result.content[0].text).error).toContain("Refusing sensitive MCP server working directory");
         expect(host.getDiagnostics().connectedMcps).not.toContain("bad-cwd");
       }, { cwd: root, options: { enabled: true, mcpAllow: ["slow-cat", "slow-exec", "bad-cwd"] }, servers: () => [
         ["slow-cat", { type: "local", command: [process.execPath, slowServerScript, "slow-catalog"], timeout: { startup: 10_000, catalog: 1_000 } }],
@@ -5063,10 +5067,10 @@ describe("Code Mode v2 OpenCode MCP bridging and read-only tools.opencode.*", ()
         expect(ghostServer).toBeDefined();
         const ghostSearch = await executeRpc(ghostServer!, `return await search({ server: "ghost" });`);
         expect(ghostSearch.result.isError).toBe(true);
-        expect(JSON.parse(ghostSearch.result.content[0].text).error).toContain('Remote MCP server "ghost" is not connected or has no registered tools in OpenCode');
+        expect(JSON.parse(ghostSearch.result.content[0].text).error).toContain('Remote MCP server "ghost" is not connected or exposes no tools in OpenCode');
         const ghostCall = await executeRpc(ghostServer!, `return await tools.ghost.get_thing({});`);
         expect(ghostCall.result.isError).toBe(true);
-        expect(JSON.parse(ghostCall.result.content[0].text).error).toContain('Remote MCP server "ghost" is not connected or has no registered tools in OpenCode');
+        expect(JSON.parse(ghostCall.result.content[0].text).error).toContain('Remote MCP server "ghost" is not connected or exposes no tools in OpenCode');
         expect(unconnectedHost.getDiagnostics().connectedMcps).toEqual([]);
       }, { cwd: root, options: { enabled: true, mcpAllow: ["ghost"] }, servers: () => [["ghost", { type: "remote", url: "https://ghost.example.com/mcp" }]] });
     });
@@ -6509,7 +6513,7 @@ describe("CodeModeHost Round 2 perf and reliability invariants", () => {
       expect(boundaryRpCalls).toBe(2);
       expect(boundaryStatCalls).toBe(2);
 
-      await expect(call(path.join(cwd, "package.json"))).rejects.toThrow("outside its boundary directory");
+      await expect(call(path.join(cwd, "package.json"))).rejects.toThrow("outside its approved directory");
       expect(permInputs.filter((p) => p.action === "read")).toHaveLength(3);
     } finally {
       rpHolder[rpKey] = origRp;
@@ -7597,5 +7601,38 @@ describe("Bugs B34-B35 regressions", () => {
       const unicode = await search({ query: "日本語", server: "reg" });
       expect(unicode.map((item) => item.tool)).toEqual(expect.arrayContaining(["alpha_tool", "beta_tool"]));
     }, () => handlers);
+  });
+
+  test("onChildError and onChildExit scrub run secrets from worker errors and stderr summaries", async () => {
+    const secret = "tok_custom_run_secret_987654";
+    await withHost(async (host, cwd) => {
+      const server = await host.buildMcpServer("sess-secret-scrub", cwd);
+      expect(server).toBeDefined();
+      // SAFETY: test overrides private worker hooks to simulate child error and stderr exit deterministically.
+      const hostAny = host as any;
+      const cap = hostAny.server.capabilities.get("sess-secret-scrub");
+      const origSpawn = hostAny.spawnWorkerProcess.bind(host);
+      hostAny.takeWarmWorker = () => undefined;
+      hostAny.scheduleWarmWorker = () => {};
+
+      hostAny.spawnWorkerProcess = (nodeBinary: string, workspaceRoot: string) => {
+        const child = origSpawn(nodeBinary, workspaceRoot);
+        queueMicrotask(() => child.emit("error", new Error(`worker failed with ${secret}`)));
+        return child;
+      };
+      const childErr = await hostAny.runInWorker(cap, "return 1;", new AbortController().signal).catch((e: unknown) => e);
+      expect(childErr).toBeInstanceOf(Error);
+      expect((childErr as Error).message).toContain("Code Mode worker error:");
+      expect((childErr as Error).message).not.toContain(secret);
+      expect((childErr as Error).message).toContain("[REDACTED]");
+
+      hostAny.spawnWorkerProcess = (nodeBinary: string) =>
+        spawn(nodeBinary, ["-e", `console.error("fatal ${secret}"); setTimeout(() => process.exit(2), 20);`], { windowsHide: true, shell: false, stdio: ["pipe", "pipe", "pipe"] });
+      const exitErr = await hostAny.runInWorker(cap, "return 1;", new AbortController().signal).catch((e: unknown) => e);
+      expect(exitErr).toBeInstanceOf(Error);
+      expect((exitErr as Error).message).toContain("Code Mode worker exited without a result (code=2");
+      expect((exitErr as Error).message).not.toContain(secret);
+      expect((exitErr as Error).message).toContain("[REDACTED]");
+    }, { options: { enabled: true, mcpAllow: ["sec"] }, servers: () => [["sec", { type: "local", enabled: true, command: [process.execPath, "-e", "0"], environment: { API_TOKEN: secret } }]] });
   });
 });
