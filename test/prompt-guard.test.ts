@@ -2525,7 +2525,7 @@ describe("legacy oauth-business normalization in binary auth helpers", () => {
     expect(resolveAuthMethodDetailed("bogus-method", { ANTIGRAVITY_ACP_AUTH_METHOD: "oauth-business" }, "linux")).toEqual({
       method: "oauth-personal",
       source: "environment",
-      warning: 'Unknown sign-in method "bogus-method" in Antigravity Settings (supported: oauth-personal, gemini-api-key, agent-platform). Using saved Antigravity login.',
+      warning: 'Unknown sign-in method "bogus-method" in Antigravity Settings. Using your saved Antigravity login.',
     });
     const scrubbed = buildAgySpawnEnv(
       { PATH: "/bin", GEMINI_API_KEY: "secret-key", GOOGLE_API_KEY: "google-key", GOOGLE_APPLICATION_CREDENTIALS: "/tmp/creds.json" },

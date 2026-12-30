@@ -692,7 +692,7 @@ describe("quotaBridge.token strict validation and env-lock alignment", () => {
 
     const paddedImport = importLegacyPluginOptions({ quotaBridge: { token: padded } });
     expect(paddedImport.imported.quotaBridge).toBeUndefined();
-    expect(paddedImport.warnings.some((warning) => warning.includes("quotaBridge.token"))).toBe(true);
+    expect(paddedImport.warnings.some((warning) => warning.includes("quota bridge token"))).toBe(true);
     const validImport = importLegacyPluginOptions({ quotaBridge: { token: valid } });
     expect(validImport.imported.quotaBridge).toEqual({ token: valid });
     expect(validImport.warnings).toEqual([]);
@@ -1198,7 +1198,7 @@ propTest(
 
     const legacy = importLegacyPluginOptions({ quotaBridge: { token: shortToken } });
     expect(legacy.imported.quotaBridge).toBeUndefined();
-    expect(legacy.warnings.some((warning) => warning.includes("quotaBridge.token"))).toBe(true);
+    expect(legacy.warnings.some((warning) => warning.includes("quota bridge token"))).toBe(true);
     expect(JSON.stringify(legacy.warnings)).not.toContain(shortToken);
 
     const sanitized = sanitizeStoredOverrides({ quotaBridge: { token: shortToken } });
@@ -1862,7 +1862,7 @@ propTest(
     expect(mergeImportedOverrides(result.imported, result.imported)).toEqual(result.imported);
     const tokenResult = importLegacyPluginOptions({ quotaBridge: { token: rawToken } });
     expect(tokenResult.imported.quotaBridge?.token).toBeUndefined();
-    expect(tokenResult.warnings.some((warning) => warning.includes("quotaBridge.token"))).toBe(true);
+    expect(tokenResult.warnings.some((warning) => warning.includes("quota bridge token"))).toBe(true);
     expect(JSON.stringify(tokenResult.warnings)).not.toContain(rawToken);
     expect(tokenResult.warnings.join("\n")).not.toContain(rawToken);
   }),

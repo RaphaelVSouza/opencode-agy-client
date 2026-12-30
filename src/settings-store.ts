@@ -98,7 +98,7 @@ const SPEC_HANDLERS: Record<SettingFieldKind, { sanitize: (v: unknown) => unknow
   quotaIndicator: { sanitize: (v) => (v === "auto" || typeof v === "boolean" ? v : undefined), error: (k) => ["invalid_input", `${k} must be "auto", true, or false.`] },
   guiQuotaPill: { sanitize: (v) => (v === "auto" || v === "always" || v === "off" ? v : v === true ? "auto" : v === false ? "off" : undefined), error: (k) => ["invalid_input", `${k} must be "auto", "always", "off", or a boolean.`] },
   stringList: { sanitize: (v) => (Array.isArray(v) ? normalizeStringList(v) : undefined), error: (k) => ["invalid_input", `${k} must be an array of server names.`] },
-  authMethod: { sanitize: normalizeAuthMethodValue, error: () => ["invalid_auth_method", `authMethod must be ${NON_EMPTY_AUTH_METHODS.map((method) => `"${method}"`).join(", ")}, or empty for the saved login.`] },
+  authMethod: { sanitize: normalizeAuthMethodValue, error: () => ["invalid_auth_method", `Sign-in method must be ${NON_EMPTY_AUTH_METHODS.map((method) => `"${method}"`).join(", ")}, or empty to use the saved login.`] },
   port: { sanitize: normalizeStoredPort, error: () => ["invalid_port", "Enter a whole number from 1 to 65535, or leave empty (or 0) for automatic."] },
   token: { sanitize: (v) => (typeof v === "string" && isValidQuotaBridgeToken(v) ? v : undefined), error: () => ["invalid_token", `Quota bridge token must be at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters with no leading or trailing whitespace, or empty to clear.`] },
 };
@@ -201,11 +201,11 @@ export function importLegacyPluginOptions(rawOpts: unknown): { readonly imported
     if (rawQb.port !== undefined) {
       const validPort = normalizeStoredPort(rawQb.port);
       if (validPort !== undefined) qb.port = validPort;
-      else if (rawQb.port !== 0) warnings.push("Invalid quotaBridge.port in opencode.json(c); it was not imported. Set a valid port (1-65535) in Antigravity Settings.");
+      else if (rawQb.port !== 0) warnings.push("The quota bridge port in opencode.json(c) is invalid and was not imported. Set a valid port from 1 to 65535 in Antigravity Settings.");
     }
     if (rawQb.token !== undefined) {
       if (isValidQuotaBridgeToken(rawQb.token)) qb.token = rawQb.token;
-      else warnings.push("Invalid quotaBridge.token in opencode.json(c); it was not imported. Set a valid 32+ character token in Antigravity Settings.");
+      else warnings.push("The quota bridge token in opencode.json(c) is invalid and was not imported. Set a valid token in Antigravity Settings.");
     }
     if (Object.keys(qb).length > 0) imported.quotaBridge = qb;
   }

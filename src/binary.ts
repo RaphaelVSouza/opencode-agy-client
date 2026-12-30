@@ -265,7 +265,6 @@ export async function resolveAgyBinaryAsync(env: NodeJS.ProcessEnv = process.env
 export const scrubSecrets = (text: string, secrets?: Iterable<string>): string => scrubSecretsImpl(text, secrets);
 
 const KNOWN_AUTH_METHODS = new Set<string>(AUTH_METHODS.filter((method) => method !== ""));
-const SUPPORTED_AUTH_METHODS = [...KNOWN_AUTH_METHODS].join(", ");
 export const normalizeAcpAuthMethod = (value: string): string => { const trimmed = value.trim(); return trimmed === "oauth-business" ? "oauth-personal" : trimmed; };
 export const isKnownAcpAuthMethod = (value: string): boolean => KNOWN_AUTH_METHODS.has(value);
 
@@ -277,12 +276,12 @@ export function resolveAuthMethodDetailed(
   const configuredRaw = typeof configuredMethod === "string" ? configuredMethod.trim() : "", configured = normalizeAcpAuthMethod(configuredRaw);
   if (configured) {
     if (KNOWN_AUTH_METHODS.has(configured)) return { method: configured, source: "option" };
-    warning = `Unknown sign-in method "${configuredRaw}" in Antigravity Settings (supported: ${SUPPORTED_AUTH_METHODS}). Using saved Antigravity login.`;
+    warning = `Unknown sign-in method "${configuredRaw}" in Antigravity Settings. Using your saved Antigravity login.`;
   }
   const envRaw = (findEnvValue(env, "ANTIGRAVITY_ACP_AUTH_METHOD", platform === "win32") ?? "").trim(), envVal = normalizeAcpAuthMethod(envRaw);
   if (envVal) {
     if (KNOWN_AUTH_METHODS.has(envVal)) return { method: envVal, source: "environment", ...(warning ? { warning } : {}) };
-    warning ??= `Unknown sign-in method "${envRaw}" in ANTIGRAVITY_ACP_AUTH_METHOD (supported: ${SUPPORTED_AUTH_METHODS}). Using saved Antigravity login.`;
+    warning ??= `Unknown sign-in method "${envRaw}" in the ANTIGRAVITY_ACP_AUTH_METHOD environment variable. Using your saved Antigravity login.`;
   }
   return { source: "cached-login", ...(warning ? { warning } : {}) };
 }

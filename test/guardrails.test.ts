@@ -8378,11 +8378,11 @@ propTest(
       if (configuredNorm && pbtAuthKnownSet.has(configuredNorm)) {
         expected = { method: configuredNorm, source: "option" };
       } else {
-        if (configuredTrim) warning = `Unknown sign-in method "${configuredTrim}" in Antigravity Settings (supported: oauth-personal, gemini-api-key, agent-platform). Using saved Antigravity login.`;
+        if (configuredTrim) warning = `Unknown sign-in method "${configuredTrim}" in Antigravity Settings. Using your saved Antigravity login.`;
         if (envNorm && pbtAuthKnownSet.has(envNorm)) {
           expected = { method: envNorm, source: "environment", ...(warning ? { warning } : {}) };
         } else {
-          if (envVal) warning ??= `Unknown sign-in method "${envVal}" in ANTIGRAVITY_ACP_AUTH_METHOD (supported: oauth-personal, gemini-api-key, agent-platform). Using saved Antigravity login.`;
+          if (envVal) warning ??= `Unknown sign-in method "${envVal}" in the ANTIGRAVITY_ACP_AUTH_METHOD environment variable. Using your saved Antigravity login.`;
           expected = { source: "cached-login", ...(warning ? { warning } : {}) };
         }
       }

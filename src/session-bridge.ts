@@ -2052,7 +2052,7 @@ export class AgySessionBridge {
     if (existingConn) { if (!(await isMigrated())) await persistMigrated(); return { fallbackEnabled: false }; }
     const explicitAuth = resolveAuthMethodDetailed(this.bridgeOptions.authMethod);
     if (explicitAuth.method === "gemini-api-key" && hasEnvGeminiApiKey()) {
-      this.addStartupWarning("auth", 'Using GEMINI_API_KEY from legacy settings. Run /connect -> Antigravity Client (ACP) -> Gemini API key to save it in OpenCode.');
+      this.addStartupWarning("auth", 'Using GEMINI_API_KEY from legacy settings. Run /connect and choose Gemini API key under Antigravity to save it in OpenCode.');
       return { fallbackEnabled: true };
     }
     if (await isMigrated()) {
@@ -6130,10 +6130,10 @@ export class AgySessionBridge {
           }
           return { stream: bridge.immediateStream("plugin_disposed", PLUGIN_RELOADED_NOTICE) };
         }
-        if (kind === "generate") return !sessionID ? { stream: bridge.immediateStream("session_required", "Request refused: missing session ID header (x-opencode-session-id).") } : bridge.runEphemeralGenerate({ sessionID, modelID, headers: hdrs, prompt: options?.prompt ?? [], abortSignal, compactionSummary: readAcpTurnContext(options?.providerOptions)?.compactionSummary });
+        if (kind === "generate") return !sessionID ? { stream: bridge.immediateStream("session_required", "Request refused: this request is missing an OpenCode session ID. Send it from an active OpenCode session.") } : bridge.runEphemeralGenerate({ sessionID, modelID, headers: hdrs, prompt: options?.prompt ?? [], abortSignal, compactionSummary: readAcpTurnContext(options?.providerOptions)?.compactionSummary });
         if (!kind) return { stream: bridge.immediateErrorStream(createAcpApiCallError({ message: "Antigravity supports interactive OpenCode sessions and side questions only. Stateless background requests are not supported.", statusCode: 400, errorCode: "invalid_request_error" }), "auxiliary_refused") };
         if (kind !== "primary") return { stream: bridge.immediateStream("auxiliary_refused", `Blocked background request (${kind}): Antigravity supports interactive session messages and side questions only.`) };
-        if (!sessionID) return { stream: bridge.immediateStream("session_required", "Request refused: missing session ID header (x-opencode-session-id).") };
+        if (!sessionID) return { stream: bridge.immediateStream("session_required", "Request refused: this request is missing an OpenCode session ID. Send it from an active OpenCode session.") };
 
         const rawPrompt = options?.prompt ?? [], rawTrailingMessages = extractTrailingUserMessages(rawPrompt), rawTrailingText = msgText(rawTrailingMessages.at(-1));
         const clearRefusedMarkerFlush = (targetSession?: BridgeSession): void => {
