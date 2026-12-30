@@ -183,7 +183,7 @@ const unwrapOpenCodeApiData = (raw: unknown): unknown => (isPlainRecord(raw) && 
 
 function optIntArg(raw: unknown, label: string, def: number, min: number, max: number, requireInteger = false): number {
   if (raw === undefined) return def;
-  if (typeof raw !== "number" || (requireInteger ? !Number.isInteger(raw) || raw < min || raw > max : !Number.isFinite(raw))) throw new TypeError(`${label} must be ${requireInteger ? `an integer between ${min} and ${max}` : "a finite integer"}`);
+  if (typeof raw !== "number" || (requireInteger ? !Number.isInteger(raw) || raw < min || raw > max : !Number.isFinite(raw))) throw new TypeError(`${label} must be ${requireInteger ? `an integer between ${min} and ${max}` : "a finite number"}`);
   return Math.min(max, Math.max(min, Math.trunc(raw)));
 }
 
@@ -433,7 +433,7 @@ function validateMcpToolArguments(inputSchema: Record<string, unknown>, callArgs
     if (!isPlainRecord(propRaw)) continue;
     const prop = propRaw as Record<string, unknown>;
     if (Array.isArray(prop.enum)) {
-      if (prop.enum.length === 0) throw new TypeError(`Invalid argument ${key}: expected never (empty enum)${suffix()}`);
+      if (prop.enum.length === 0) throw new TypeError(`Invalid argument ${key}: no values are allowed (empty enum)${suffix()}`);
       const matches = prop.enum.some((e) => (e !== null && typeof e === "object") || (val !== null && typeof val === "object") ? JSON.stringify(e) === JSON.stringify(val) : e === val);
       if (!matches) throw new TypeError(`Invalid argument ${key}: expected one of ${prop.enum.slice(0, 5).map((v) => JSON.stringify(v)).join(", ")}${prop.enum.length > 5 ? ", ..." : ""}${suffix()}`);
       continue;
@@ -1261,7 +1261,7 @@ export class CodeModeHost {
     const definition = {
     name: CODE_MODE_TOOL_NAME, title: "Code Mode", description:
       "Execute read-only JavaScript for batched exploration and lookup. Use `return` or a final expression for a compact JSON-serializable value. Send plain JavaScript without markdown code fences or JSON wrappers; erasable TypeScript syntax is accepted. `sessionID` is a read-only global. " +
-      "No timers (setTimeout), eval, or Node globals; use tool wait_for/timeout options. " +
+      "No timers (setTimeout), eval, or Node globals; use tool timeoutMs options. " +
       "await tools.read({ path, offset?, limit?, lineNumbers? }) -> { path, content, totalLines, truncated, next? } for files or { path, entries, totalEntries, truncated, next? } for directories (lineNumbers: true prefixes each selected line with its 1-based line number); " +
       "await tools.glob({ pattern, path?, includeStats?, sortBy?: \"path\" | \"mtime\" | \"none\", limit? }) -> { files, truncated }; " +
       "await tools.grep({ pattern, path?, include?, limit?, caseSensitive?, literal?, multiline?, filesOnly?, contextLines?, maxMatchesPerFile? }) -> { matches | files, truncated, skippedFiles }; " +
@@ -1328,7 +1328,7 @@ export class CodeModeHost {
       (compactLength * 3 > CODE_MODE_PRETTY_THRESHOLD_BYTES && !ASCII_ONLY_RE.test(compact) && Buffer.byteLength(compact, "utf8") > CODE_MODE_PRETTY_THRESHOLD_BYTES);
     if (exceedsPrettyThreshold) {
       if (!fitsUtf8Bytes(compact, CODE_MODE_MAX_OUTPUT_BYTES)) {
-        return mcpTextResult(JSON.stringify({ error: `Code Mode result exceeds the ${CODE_MODE_MAX_OUTPUT_BYTES}-byte output limit` }), true);
+        return mcpTextResult(JSON.stringify({ error: `Code Mode result exceeds the ${CODE_MODE_MAX_OUTPUT_BYTES}-byte output limit (filter or summarize in JS)` }), true);
       }
       if (payload !== null && typeof payload === "object") {
         const pretty = JSON.stringify(payload, null, 2);
@@ -1558,7 +1558,7 @@ export class CodeModeHost {
   }
 
   private async getOrConnectProxiedClient(target: CodeModeStdioMcpTarget): Promise<StdioMcpProxyClient> {
-    if (this.server.disposed) throw new Error("CodeModeHost disposed");
+    if (this.server.disposed) throw new Error("Code Mode server has been shut down");
     const sig = proxiedTargetSignature(target), staleError = () => new Error(`MCP server "${target.name}" was reconfigured or removed`);
     if (!this.isCurrentStdioTarget(target, sig)) throw staleError();
     for (;;) {
@@ -1566,7 +1566,7 @@ export class CodeModeHost {
       if (!existing) break;
       if (existing.signature === sig) { existing.lastUsedAt = Date.now(); return existing; }
       this.proxiedClients.delete(target.name); await this.trackTermination(existing.close());
-      if (this.server.disposed) throw new Error("CodeModeHost disposed");
+      if (this.server.disposed) throw new Error("Code Mode server has been shut down");
       if (!this.isCurrentStdioTarget(target, sig)) throw staleError();
     }
     const inflight = this.proxiedConnectLocks.get(target.name);
@@ -1578,12 +1578,12 @@ export class CodeModeHost {
     const connectPromise = (async () => {
       if (!this.isCurrentStdioTarget(target, sig)) throw staleError();
       const client = await StdioMcpProxyClient.connect(target, Math.max(CODE_MODE_MAX_FILE_BYTES * 2, 4 * 1024 * 1024), (exited) => { if (this.proxiedClients.get(target.name) === exited) this.proxiedClients.delete(target.name); }, this.defaultCwd, lock.controller.signal, this.lastResolvedNodeBinary);
-      if (this.server.disposed) { await client.close(); throw new Error("CodeModeHost disposed"); }
+      if (this.server.disposed) { await client.close(); throw new Error("Code Mode server has been shut down"); }
       if (lock.stale || !this.isCurrentStdioTarget(target, sig)) { await client.close(); throw staleError(); }
       const superseded = this.proxiedClients.get(target.name);
       if (superseded) {
         await this.trackTermination(superseded.close());
-        if (this.server.disposed) { await client.close(); throw new Error("CodeModeHost disposed"); }
+        if (this.server.disposed) { await client.close(); throw new Error("Code Mode server has been shut down"); }
         if (lock.stale || !this.isCurrentStdioTarget(target, sig)) { await client.close(); throw staleError(); }
       }
       client.signature = sig; this.proxiedClients.set(target.name, client); this.cacheProxiedCatalog(target, client.tools); return client;
@@ -1842,6 +1842,22 @@ export class CodeModeHost {
     return { providerID: nonEmptyStr(payload?.providerID) ?? providerID ?? "", results };
   }
 
+  private unknownOrDisallowedMcpServerError(serverName: string): Error {
+    const rootName = getRootMcpNamespace(serverName);
+    const matchesName = (candidate: string) => candidate === serverName || candidate === rootName;
+    const isKnownServer = (this.lastRegisteredNamespaces ?? []).some((ns) => matchesName(ns.trim()) || matchesName(getRootMcpNamespace(ns))) ||
+      this.getOpenCodeMcpServers().some(([entryName]) => {
+        if (typeof entryName !== "string") return false;
+        const trimmed = entryName.trim();
+        return matchesName(trimmed) || matchesName(normalizeMcpNamespace(trimmed)) || matchesName(getRootMcpNamespace(trimmed));
+      });
+    const isDenied = this.limits.mcpDeny.some(matchesName);
+    if (isReservedOrBuiltinMcpNameVariant(serverName) || isDenied || isKnownServer) {
+      return new Error(`MCP server "${serverName}" is not allowed by Code Mode policy`);
+    }
+    return new Error(`Unknown MCP server "${serverName}" (call search() to list available servers)`);
+  }
+
   private async handleProxiedSearch(input: { readonly query?: unknown; readonly server?: unknown; readonly namespace?: unknown; readonly tool?: unknown; readonly includeSchema?: unknown; readonly limit?: unknown; readonly offset?: unknown }, deadlineMs: number, cachedTargets?: readonly CodeModeProxiedMcpTarget[], cachedSecrets?: readonly string[], readOnlyOnly = false, abortSignal?: AbortSignal) {
     const searchAbortedMessage = "Code Mode search was aborted", throwIfSearchAborted = () => { if (abortSignal?.aborted) throw new Error(searchAbortedMessage); };
     const searchStep = async <T>(step: () => Promise<T>): Promise<T> => { throwIfSearchAborted(); const value = await raceWithAbort(step(), abortSignal, searchAbortedMessage); throwIfSearchAborted(); return value; };
@@ -1864,7 +1880,7 @@ export class CodeModeHost {
         toolSubPrefix = serverFilter.slice(rootFilter.length + 1) + ".";
       }
     }
-    if (serverFilter && !includeBuiltin && !includeOpenCode && selected.length === 0) throw new Error("Unknown or disallowed MCP server: " + serverFilter);
+    if (serverFilter && !includeBuiltin && !includeOpenCode && selected.length === 0) throw this.unknownOrDisallowedMcpServerError(serverFilter);
     const filterSubPrefix = (tools: readonly McpToolRecord[]): readonly McpToolRecord[] => (!toolSubPrefix ? tools : tools.filter((tool) => tool.name.startsWith(toolSubPrefix)));
     const resolved: Array<{ readonly server: string; readonly tools: readonly McpToolRecord[]; readonly identity: object; readonly stale?: true }> = [
       ...(includeBuiltin ? [{ server: BUILTIN_NAMESPACE, tools: CodeModeHost.BUILTIN_TOOL_RECORDS, identity: CodeModeHost.BUILTIN_TOOL_RECORDS }] : []), ...(includeOpenCode ? [{ server: OPENCODE_NAMESPACE, tools: openCodeTools, identity: openCodeTools }] : []),
@@ -1881,8 +1897,8 @@ export class CodeModeHost {
         const filtered = filterSubPrefix(effectiveMatch.tools.filter((tool) => !readOnlyOnly || effectiveMatch.readOnlyNames.has(tool.name)));
         return { server: t.name, tools: filtered, identity: effectiveMatch };
       }
-      if (t.type === "registered") throw new Error(`Registered MCP server "${t.name}" is not connected or has no registered tools in OpenCode`);
-      if (t.type === "remote") throw new Error(`Remote MCP server "${t.name}" is not connected or has no registered tools in OpenCode`);
+      if (t.type === "registered") throw new Error(`Registered MCP server "${t.name}" is not connected or exposes no tools in OpenCode`);
+      if (t.type === "remote") throw new Error(`Remote MCP server "${t.name}" is not connected or exposes no tools in OpenCode`);
       try {
         const existing = this.proxiedClients.get(t.name), cachedCatalog = this.proxiedCatalogCache.get(t.name);
         if (!existing && !serverFilter && cachedCatalog && cachedCatalog.tools.length > 0) return { server: t.name, tools: filterSubPrefix(cachedCatalog.tools), identity: cachedCatalog.tools };
@@ -2085,7 +2101,7 @@ export class CodeModeHost {
     }
     const targetPath = typeof msg.targetPath === "string" ? msg.targetPath : "";
     const boundaryDir = typeof msg.boundaryDir === "string" ? msg.boundaryDir : "";
-    for (const [value, label] of [[targetPath, "targetPath"], [boundaryDir, "boundaryDir"]] as const) {
+    for (const [value, label] of [[targetPath, "target path"], [boundaryDir, "approved directory"]] as const) {
       if (!value || !path.isAbsolute(value) || value.includes("\0") || hasNonDriveColon(value)) throw new TypeError(`External path permission requires a valid absolute ${label}`);
     }
     let pattern: string | undefined;
@@ -2101,7 +2117,7 @@ export class CodeModeHost {
       return { canonical, stat: await fs.promises.stat(canonical) };
     });
     ensureActive();
-    if (!boundaryStat.isDirectory()) throw new TypeError("External path permission boundaryDir must be a directory");
+    if (!boundaryStat.isDirectory()) throw new TypeError("External path permission approved directory must be a directory");
     const canonicalTarget = await cachedPromise(fsCache.targets, normalizePathKey(targetPath), async () => {
       try { return await realpathCanonical(targetPath); }
       catch (error) {
@@ -2111,10 +2127,10 @@ export class CodeModeHost {
     });
     ensureActive();
     if (!isPathInsideRoot(canonicalBoundaryDir, canonicalTarget)) {
-      throw new Error("External path target resolves outside its boundary directory");
+      throw new Error("External path target resolves outside its approved directory");
     }
     if (isSensitiveExternalPath(canonicalBoundaryDir) || isSensitiveExternalPath(canonicalTarget)) {
-      throw new Error("Refusing to read a sensitive file");
+      throw new Error("Refusing to access a sensitive path");
     }
     const boundaryPosix = toPosixPath(canonicalBoundaryDir);
     const dirResource = boundaryPosix.endsWith("/") ? `${boundaryPosix}*` : `${boundaryPosix}/*`;
@@ -2150,7 +2166,7 @@ export class CodeModeHost {
     this.assertSessionCapabilityActive(cap);
     const serverName = nonEmptyStr(input.server) ?? "", toolName = nonEmptyStr(input.tool) ?? "";
     if (!serverName || !toolName) throw new TypeError("Proxied MCP call requires non-empty server and tool names");
-    const unavailableErr = (kind: string, label: string, avail: readonly string[], readOnlyOnly = true) => {
+    const unavailableErr = (kind: string, label: string, avail: readonly string[], readOnlyOnly = false) => {
       const ranked = suggestNames(toolName, avail, 3);
       const shown = ranked.length > 0 ? ranked : [...avail].slice(0, 3);
       const remaining = Math.max(0, avail.length - shown.length);
@@ -2170,10 +2186,10 @@ export class CodeModeHost {
       throw unavailableErr("namespace", OPENCODE_NAMESPACE, this.getOpenCodeToolNames());
     }
     const target = (cachedTargets ?? this.resolveMcpTargets()).find((t) => t.name === serverName);
-    if (!target) throw new Error(`Unknown or disallowed MCP server: ${serverName}`);
+    if (!target) throw this.unknownOrDisallowedMcpServerError(serverName);
     const match = await this.getRegisteredMcpToolsForTarget(target, cachedSecrets);
-    if (target.type === "registered" && !match?.hasRegisteredTools) throw new Error(`Registered MCP server "${target.name}" is not connected or has no registered tools in OpenCode`);
-    if (target.type === "remote" && !match?.hasRegisteredTools) throw new Error(`Remote MCP server "${target.name}" is not connected or has no registered tools in OpenCode`);
+    if (target.type === "registered" && !match?.hasRegisteredTools) throw new Error(`Registered MCP server "${target.name}" is not connected or exposes no tools in OpenCode`);
+    if (target.type === "remote" && !match?.hasRegisteredTools) throw new Error(`Remote MCP server "${target.name}" is not connected or exposes no tools in OpenCode`);
     if (target.type === "registered" || target.type === "remote" || match?.hasRegisteredTools) {
       const readOnlySession = Boolean(this.isReadOnlySession?.(cap.sessionID));
       let effectiveMatch = match;
@@ -2210,7 +2226,7 @@ export class CodeModeHost {
       const onAbort = () => { removeWaiter(); entry.reject(new Error("Code Mode execution was cancelled")); };
       const cleanup = () => { if (timer) clearTimeout(timer); abortSignal?.removeEventListener("abort", onAbort); };
       entry.cleanup = cleanup;
-      timer = setTimeout(() => { removeWaiter(); entry.reject(new Error(`Code Mode execution queue timed out after ${CODE_MODE_BACKGROUND_TIMEOUT_MS}ms`)); }, CODE_MODE_BACKGROUND_TIMEOUT_MS);
+      timer = setTimeout(() => { removeWaiter(); entry.reject(new Error(`Code Mode execution queue timed out after ${Math.round(CODE_MODE_BACKGROUND_TIMEOUT_MS / 1000)}s (max ${MAX_CONCURRENT_EXECUTIONS} active runs). Wait for active jobs to finish or cancel an unused job.`)); }, CODE_MODE_BACKGROUND_TIMEOUT_MS);
       timer.unref?.();
       this.executionWaiters.push(entry);
       abortSignal?.addEventListener("abort", onAbort, { once: true });
@@ -2261,7 +2277,7 @@ export class CodeModeHost {
     const close = "</background-result>";
     const full = `${open}\n${body}\n${close}`;
     if (Buffer.byteLength(full, "utf8") <= CODE_MODE_MAX_OUTPUT_BYTES) return full;
-    const marker = `\n...[truncated: background result exceeds the ${CODE_MODE_MAX_OUTPUT_BYTES}-byte output limit]...\n`;
+    const marker = `\n...[truncated: background result exceeds the ${CODE_MODE_MAX_OUTPUT_BYTES}-byte output limit; filter or summarize in JS]...\n`;
     const budget = Math.max(0, CODE_MODE_MAX_OUTPUT_BYTES - Buffer.byteLength(`${open}\n`, "utf8") - Buffer.byteLength(`\n${close}`, "utf8"));
     return `${open}\n${truncateUtf8(body, budget, marker)}\n${close}`;
   }
@@ -2270,7 +2286,7 @@ export class CodeModeHost {
     const secrets = cachedSecrets ?? this.collectProxiedEnvSecrets();
     const payload = err ? this.buildExecutionErrorPayload(err, secrets) : (value ?? null);
     let body: string;
-    try { body = JSON.stringify(payload) ?? "null"; } catch { body = JSON.stringify({ error: "Code Mode background result is not JSON-serializable" }); }
+    try { body = JSON.stringify(payload) ?? "null"; } catch { body = JSON.stringify({ error: "Code Mode background result is not JSON-serializable (avoid BigInt, functions, or circular references)" }); }
     const text = this.buildBackgroundResultText(jobId, scrubSecrets(body, secrets));
     const sessionApi = this.openCodeCtx?.session;
     if (typeof sessionApi?.synthetic !== "function") return false;
@@ -2569,7 +2585,7 @@ export class CodeModeHost {
         emitToolEvent({ event: "detach" });
         if (foregroundTimer) { clearTimeout(foregroundTimer); foregroundTimer = undefined; }
         abortSignal.removeEventListener("abort", onAbort);
-        backgroundTimer = setTimeout(() => finish(new Error("Code Mode background execution timed out after " + CODE_MODE_BACKGROUND_TIMEOUT_MS + "ms")), Math.max(1_000, deadlineMs - Date.now()));
+        backgroundTimer = setTimeout(() => finish(new Error(`Code Mode background execution timed out after ${Math.round(CODE_MODE_BACKGROUND_TIMEOUT_MS / 1000)}s. Narrow the script or split work into smaller runs.`)), Math.max(1_000, deadlineMs - Date.now()));
         backgroundTimer.unref?.();
         resolveCall({ status: "running", jobId, elapsedMs: Math.max(0, Date.now() - startedAt), message: `Code Mode script is running in the background (jobId: ${jobId}). Call wait({ jobId }) if you have no other work, or wait for the <background-result kind="codemode"> notification when it finishes. Do not poll, sleep, or re-run it.` });
       };
@@ -2580,7 +2596,7 @@ export class CodeModeHost {
       const sendMcpValue = (id: number, value: unknown) => {
         try {
           const line = JSON.stringify({ type: "mcp_response", id, ok: true, value });
-          if (!fitsUtf8Bytes(line, CODE_MODE_MAX_FILE_BYTES)) writeLine({ type: "mcp_response", id, ok: false, error: "Proxied MCP tool result exceeded " + CODE_MODE_MAX_FILE_BYTES + "-byte intermediate limit" });
+          if (!fitsUtf8Bytes(line, CODE_MODE_MAX_FILE_BYTES)) writeLine({ type: "mcp_response", id, ok: false, error: `Proxied MCP tool result exceeded the ${CODE_MODE_MAX_FILE_BYTES}-byte per-call limit (request a smaller range or limit)` });
           else if (!workerSettled && child.stdin.writable) child.stdin.write(line + "\n");
         } catch (err) { writeLine({ type: "mcp_response", id, ok: false, error: formatError(err, getRunTargetsAndSecrets().secrets) }); }
       };
@@ -2621,13 +2637,13 @@ export class CodeModeHost {
                 : undefined;
           if (rpcCall && typeof msg.id === "number") void rpcCall.then((val) => sendMcpValue(msg.id, val), (err) => writeLine({ type: "mcp_response", id: msg.id, ok: false, ...(err instanceof TypeError ? { kind: "InvalidToolInput" } : {}), error: formatError(err, getRunTargetsAndSecrets().secrets) }));
         },
-        { maxBytes: maxLineBytes, onOverflow: () => finish(new Error("Code Mode worker output exceeded the " + maxLineBytes + "-byte line limit")) },
+        { maxBytes: maxLineBytes, onOverflow: () => finish(new Error(`Code Mode worker output exceeded the ${maxLineBytes}-byte message limit (filter or summarize in JS)`)) },
       );
       const onStdinError = () => {};
       const onStderrData = (c: Buffer) => { stderrTail = (stderrTail + c.toString("utf8")).slice(-4_000); };
       const onStdoutData = (c: Buffer) => stdoutParser.push(c);
-      const onChildError = (err: Error) => finish(new Error("Code Mode worker error: " + formatError(err)));
-      const onChildExit = (code: number | null, signal: NodeJS.Signals | null) => { const tail = summarizeProcessStderr(stderrTail); finish(new Error("Code Mode worker exited without a result (code=" + code + ", signal=" + signal + ")" + (tail ? ": " + tail : ""))); };
+      const onChildError = (err: Error) => finish(new Error("Code Mode worker error: " + formatError(err, getRunTargetsAndSecrets().secrets)));
+      const onChildExit = (code: number | null, signal: NodeJS.Signals | null) => { const tail = summarizeProcessStderr(stderrTail, getRunTargetsAndSecrets().secrets); finish(new Error("Code Mode worker exited without a result (code=" + code + ", signal=" + signal + ")" + (tail ? ": " + tail : ""))); };
       child.stdin.on("error", onStdinError);
       child.stderr.on("data", onStderrData);
       child.stdout.on("data", onStdoutData);
@@ -2662,7 +2678,7 @@ export class CodeModeHost {
           const jobId = nonEmptyStr(args.jobId);
           if (!jobId) throw new RpcError(-32602, "jobId must be a non-empty string");
           const job = this.activeJobs.get(jobId);
-          if (!job || job.sessionID !== cap.sessionID) throw new RpcError(-32602, `Code Mode background job not found: ${jobId}`);
+          if (!job || job.sessionID !== cap.sessionID) throw new RpcError(-32602, `Code Mode background job not found: ${jobId} (unknown, expired, already claimed, or from another session)`);
           if (!job.backgrounded) throw new RpcError(-32602, `Code Mode job is still running in the foreground: ${jobId}`);
           job.cancel();
           return this.formatToolResult({ jobId, cancelled: true }, false, getSecrets());
@@ -2688,7 +2704,7 @@ export class CodeModeHost {
                 this.completedJobs.delete(jobId);
                 return this.formatCompletedJobResult(completed, getSecrets());
               }
-              throw new RpcError(-32602, `Code Mode background job not found: ${jobId}`);
+              throw new RpcError(-32602, `Code Mode background job not found: ${jobId} (unknown, expired, already claimed, or from another session)`);
             }
             if (!job.backgrounded) throw new RpcError(-32602, `Code Mode job is still running in the foreground: ${jobId}`);
           } else {
@@ -2698,7 +2714,13 @@ export class CodeModeHost {
           let completed: CompletedCodeModeJob | undefined;
           try { completed = await this.waitForBackgroundJob(cap, jobId, timeoutMs, abortSignal); }
           catch (error) { return this.formatToolResult(this.buildExecutionErrorPayload(error, getSecrets()), true, getSecrets()); }
-          if (!completed) return this.formatToolResult({ status: "running", timedOut: true, ...(jobId ? { jobId } : {}), activeJobIds: [...this.activeJobs].filter(([, j]) => j.sessionID === cap.sessionID && j.backgrounded).map(([id]) => id), message: "Background Code Mode job is still running. It will notify via <background-result kind=\"codemode\"> when it finishes." }, false, getSecrets());
+          if (!completed) {
+            const activeJobIds = [...this.activeJobs].filter(([, j]) => j.sessionID === cap.sessionID && j.backgrounded).map(([id]) => id);
+            const message = activeJobIds.length === 1
+              ? "Background Code Mode job is still running. It will notify via <background-result kind=\"codemode\"> when it finishes."
+              : "Background Code Mode jobs are still running. They will notify via <background-result kind=\"codemode\"> when they finish.";
+            return this.formatToolResult({ status: "running", timedOut: true, ...(jobId ? { jobId } : {}), activeJobIds, message }, false, getSecrets());
+          }
           return this.formatCompletedJobResult(completed, getSecrets());
         }
         if (toolName !== CODE_MODE_TOOL_NAME) throw new RpcError(-32602, `Unknown tool: ${toolName}`);
