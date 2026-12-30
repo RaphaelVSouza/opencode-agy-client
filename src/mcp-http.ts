@@ -253,7 +253,9 @@ export function assertCapabilityActive<TCap extends McpSessionCapability>(
   if (registry.disposed) throw typeof onDisposed === "function" ? onDisposed() : new Error(onDisposed);
   const current = registry.capabilities.get(capability.sessionID);
   if (current && current.token === capability.token) return;
-  throw typeof onRevoked === "function" ? onRevoked() : new Error(typeof onRevoked === "string" ? onRevoked : String(onDisposed));
+  if (typeof onRevoked === "function") throw onRevoked();
+  if (typeof onRevoked === "string") throw new Error(onRevoked);
+  throw typeof onDisposed === "function" ? onDisposed() : new Error(onDisposed);
 }
 
 export function revokeSessionCapability<TCap extends McpSessionCapability>(
@@ -302,9 +304,9 @@ export function guardLoopbackHttpRequest<T>(
   req: Pick<http.IncomingMessage, "headers" | "method" | "url">, options: { readonly authorize: (pathname: string) => LoopbackHttpGuardAuthorization<T>; readonly allowedMethods: readonly string[]; readonly invalidUrl?: { readonly status: number; readonly error: string } },
 ): LoopbackHttpGuardSuccess<T> | LoopbackHttpGuardFailure {
   const host = Array.isArray(req.headers.host) ? req.headers.host[0] : req.headers.host;
-  if (!isLoopbackHostHeader(host)) return { ok: false, status: 403, error: "Forbidden host" };
+  if (!isLoopbackHostHeader(host)) return { ok: false, status: 403, error: "Forbidden host (loopback only)" };
   const origin = Array.isArray(req.headers.origin) ? req.headers.origin[0] : req.headers.origin;
-  if (!isAllowedLoopbackOrigin(origin)) return { ok: false, status: 403, error: "Forbidden origin" };
+  if (!isAllowedLoopbackOrigin(origin)) return { ok: false, status: 403, error: "Forbidden origin (loopback only)" };
   let pathname: string; try { pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname; } catch { return { ok: false, status: options.invalidUrl?.status ?? 400, error: options.invalidUrl?.error ?? "Invalid request URL" }; }
   const authorization = options.authorize(pathname);
   if ("error" in authorization) return authorization;
@@ -322,11 +324,13 @@ export function writeJsonHttpResponse(res: http.ServerResponse, status: number, 
   res.end(body);
 }
 
+const httpServerSubject = (label: string): string => (/server$/i.test(label) ? label : `${label} HTTP server`);
+
 export function listenLoopback(server: http.Server, port: number, label = "Loopback HTTP server"): Promise<number> {
   return new Promise<number>((resolve, reject) => {
     const done = (fn: () => void) => { server.off("error", onErr); server.off("close", onClose); server.off("listening", onListen); fn(); };
     const onErr = (err: Error) => done(() => reject(err));
-    const onClose = () => done(() => reject(new Error(`${label} HTTP server closed during startup`)));
+    const onClose = () => done(() => reject(new Error(`${httpServerSubject(label)} closed during startup`)));
     const onListen = () => done(() => {
       const addr = server.address();
       if (!addr || typeof addr === "string") reject(new Error(`${label} failed to bind loopback port`));
@@ -390,7 +394,7 @@ export class LoopbackMcpHttpServer<TCap extends McpSessionCapability> {
 
   urlForSession(sessionID: string): string {
     if (this.isDisposed) throw new Error(`${this.options.label} has been disposed`);
-    if (this.boundPort <= 0) throw new Error(`${this.options.label} HTTP server is not started`);
+    if (this.boundPort <= 0) throw new Error(`${httpServerSubject(this.options.label)} is not started`);
     return `http://127.0.0.1:${this.boundPort}/mcp/${encodeURIComponent(sessionID)}`;
   }
 
@@ -538,7 +542,10 @@ export class LoopbackMcpHttpServer<TCap extends McpSessionCapability> {
         this.revokeSession(sessionID);
         return writeJsonHttpResponse(res, 200, {});
       }
-      if (req.method === "GET") return writeJsonHttpResponse(res, 405, {});
+      if (req.method === "GET") {
+        res.setHeader("Allow", "POST");
+        return jsonErr(405, "Method not allowed");
+      }
 
       const chunks: Buffer[] = [];
       let totalBytes = 0;
@@ -547,7 +554,7 @@ export class LoopbackMcpHttpServer<TCap extends McpSessionCapability> {
           const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
           if ((totalBytes += buf.byteLength) > this.maxBodyBytes) {
             res.setHeader("Connection", "close");
-            return jsonErr(413, "Payload too large");
+            return jsonErr(413, `Payload exceeds the ${this.maxBodyBytes}-byte limit`);
           }
           chunks.push(buf);
         }

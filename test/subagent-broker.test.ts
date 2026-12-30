@@ -525,8 +525,8 @@ describe("SubagentBroker node tests", () => {
       prepareContext!(contextEvent);
       expect(Object.keys(contextEvent.tools).sort()).toEqual(["glob", "read", "shell"]);
 
-      await expect(beforeTool!({ sessionID: childID, tool: "edit", args: {} })).rejects.toThrow(/disabled for read-only OpenCode subagent sessions/);
-      await expect(beforeTool!({ sessionID: childID, tool: "mcp_custom", info: { options: { namespace: "opencode-subagent" } } })).rejects.toThrow(/disabled for OpenCode subagent sessions/);
+      await expect(beforeTool!({ sessionID: childID, tool: "edit", args: {} })).rejects.toThrow(/blocked for read-only OpenCode subagent sessions/);
+      await expect(beforeTool!({ sessionID: childID, tool: "mcp_custom", info: { options: { namespace: "opencode-subagent" } } })).rejects.toThrow(/blocked by subagent safety policy/);
       await expect(beforeTool!({ sessionID: childID, tool: "shell", args: { command: "agy status" } })).rejects.toThrow(/cannot invoke agy/);
       await expect(beforeTool!({ sessionID: childID, tool: "shell", args: { command: "cat .env" } })).rejects.toThrow(/credential or secret paths/);
       await expect(beforeTool!({ sessionID: childID, tool: "read", args: { path: ".env" } })).rejects.toThrow(/credential or secret paths/);
@@ -553,7 +553,7 @@ describe("SubagentBroker node tests", () => {
         expect(Object.keys(contextEvent.tools)).toEqual(["read"]);
 
         for (const tool of ["opencode_worktree_remove", "antigravity.opencode_worktree_remove"]) {
-          await expect(beforeTool!({ sessionID: childID, tool, args: {} })).rejects.toThrow(/disabled for OpenCode subagent sessions/);
+          await expect(beforeTool!({ sessionID: childID, tool, args: {} })).rejects.toThrow(/blocked by subagent safety policy/);
           const permEvent: any = { sessionID: childID, action: tool, resources: [], effect: undefined };
           await evaluate!(permEvent);
           expect(permEvent.effect).toBe("deny");
@@ -755,7 +755,7 @@ describe("SubagentBroker node tests", () => {
       await withGatedChildRun({ description: "git link task", prompt: "do work", agent: "explore" }, async ({ harness, childID, run, release }) => {
         const beforeTool = harness.hookRefs.beforeTool;
         expect(typeof beforeTool).toBe("function");
-        await expect(beforeTool!({ sessionID: childID, tool: "read", args: { path: "gitlink/config" } })).rejects.toThrow(/credential or secret files/);
+        await expect(beforeTool!({ sessionID: childID, tool: "read", args: { path: "gitlink/config" } })).rejects.toThrow(/credential or secret paths/);
         release();
         expect((await run).ok).toBe(true);
       }, { harness, capRoot: root });
@@ -854,8 +854,8 @@ describe("SubagentBroker node tests", () => {
     await withGatedChildRun({ description: "readonly guard task", prompt: "do work", agent: "explore" }, async ({ harness, childID, run, release }) => {
       const beforeTool = harness.hookRefs.beforeTool;
       expect(typeof beforeTool).toBe("function");
-      await expect(beforeTool!({ sessionID: childID, tool: "custom_tool", info: { options: { permission: "edit" } }, args: {} })).rejects.toThrow(/disabled for read-only OpenCode subagent sessions/);
-      await expect(beforeTool!({ sessionID: childID, tool: "custom_tool", info: { options: { permission: "write" } }, args: {} })).rejects.toThrow(/disabled for read-only OpenCode subagent sessions/);
+      await expect(beforeTool!({ sessionID: childID, tool: "custom_tool", info: { options: { permission: "edit" } }, args: {} })).rejects.toThrow(/blocked for read-only OpenCode subagent sessions/);
+      await expect(beforeTool!({ sessionID: childID, tool: "custom_tool", info: { options: { permission: "write" } }, args: {} })).rejects.toThrow(/blocked for read-only OpenCode subagent sessions/);
       for (const command of ["cat *.env", "cat foo/*.env", "cat *credentials*", "cat *id_rsa*", "cat .git*"]) {
         await expect(beforeTool!({ sessionID: childID, tool: "shell", args: { command } })).rejects.toThrow(/credential or secret paths/);
       }
@@ -1026,9 +1026,9 @@ describe("SubagentBroker node tests", () => {
     await withGatedChildRun({ description: "session guard task", prompt: "do work", agent: "explore" }, async ({ harness, childID, run, release }) => {
       const beforeTool = harness.hookRefs.beforeTool;
       expect(typeof beforeTool).toBe("function");
-      await expect(beforeTool!({ sessionID: childID, tool: "mcp_custom", info: { options: { namespace: "opencode.session" } }, args: {} })).rejects.toThrow(/disabled for OpenCode subagent sessions/);
-      await expect(beforeTool!({ sessionID: childID, tool: "opencode.session.create", args: {} })).rejects.toThrow(/disabled for OpenCode subagent sessions/);
-      await expect(beforeTool!({ sessionID: childID, tool: "opencode.session.prompt", args: {} })).rejects.toThrow(/disabled for OpenCode subagent sessions/);
+      await expect(beforeTool!({ sessionID: childID, tool: "mcp_custom", info: { options: { namespace: "opencode.session" } }, args: {} })).rejects.toThrow(/blocked by subagent safety policy/);
+      await expect(beforeTool!({ sessionID: childID, tool: "opencode.session.create", args: {} })).rejects.toThrow(/blocked by subagent safety policy/);
+      await expect(beforeTool!({ sessionID: childID, tool: "opencode.session.prompt", args: {} })).rejects.toThrow(/blocked by subagent safety policy/);
       release();
       expect((await run).ok).toBe(true);
     });
@@ -4367,6 +4367,8 @@ describe("SubagentBroker Round 1 reliability and helper regressions", () => {
       expect(server.revokeSession("s1")).toBe(true);
       expect(server.revokeSession("s1")).toBe(false);
       expect(() => assertCapabilityActive(server, first, "unit disposed", "unit revoked")).toThrow("unit revoked");
+      expect(() => assertCapabilityActive(server, first, () => new Error("unit disposed fn"))).toThrow("unit disposed fn");
+      expect(() => assertCapabilityActive(server, first, "unit disposed str")).toThrow("unit disposed str");
       await expect(server.issueCapability({ sessionID: "s1", create: (base) => base })).resolves.toBeDefined();
       server.revokeSession("s1");
 
@@ -4701,7 +4703,7 @@ describe("SubagentBroker Round 1 reliability and helper regressions", () => {
           const beforeTool = harness.hookRefs.beforeTool!;
           expect(typeof beforeTool).toBe("function");
           await expect(beforeTool({ sessionID: childID, tool: "read", args: { path: "credlink/secret.dat" } })).rejects.toThrow(
-            /credential or secret files/,
+            /credential or secret paths/,
           );
           release();
           const outcome = await run;
@@ -4990,6 +4992,42 @@ describe("SubagentBroker Round 1 reliability and helper regressions", () => {
     );
   });
 
+  test("cancel lookup on failed completedRuns entry includes failure reason", async () => {
+    await withBrokerHarness(async (harness) => {
+      const broker = brokerInternals(harness.broker);
+      const childID = "failed-cancel-lookup";
+      broker.waitForChild = async () => {
+        throw new Error("child exploded: upstream timeout");
+      };
+      const run: any = makeSubagentRunRecord({
+        runID: "failed-cancel-lookup-run",
+        parentAgent: "build",
+        description: "failing task",
+        autoAllowedByParentAgent: false,
+        controller: new AbortController(),
+        backgroundJobs: new Map(),
+        activeJobs: new Map(),
+        persistentShellIds: new Set(),
+        awaitingBackground: false,
+        detached: false,
+        succeeded: false,
+        childSettled: true,
+        childSessionID: childID,
+      });
+      await broker.completeBackgroundRun(run, childID, 0);
+      expect(broker.completedRuns.get(childID)?.status).toBe("failed");
+      expect(broker.completedRuns.get(childID)?.error).toBe("child exploded: upstream timeout");
+      const cancelResult = (await broker.handleMcpRpc(
+        harness.cap,
+        { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "cancel", arguments: { sessionID: childID } } },
+        new AbortController().signal,
+      )) as { content?: Array<{ type?: string; text?: string }>; isError?: boolean };
+      const cancelText = (cancelResult.content ?? []).map((part) => part.text ?? "").join("\n");
+      expect(cancelResult.isError).not.toBe(true);
+      expect(cancelText).toBe(`OpenCode subagent child session "${childID}" already finished with status "failed": child exploded: upstream timeout.`);
+    });
+  });
+
   test("child shell guard blocks ANSI-C quotes, glob bypasses, eval wrappers, caret escapes, and agy resolvers", () => {
     for (const command of [
       "cat $'.env'",
@@ -5152,11 +5190,11 @@ describe("SubagentBroker Round 1 reliability and helper regressions", () => {
             expect(event.effect).toBe("deny");
             expect(String(event.message ?? "")).toMatch(/read-only OpenCode subagent/);
             await expect(beforeTool({ sessionID: childID, tool: action, args: { path: "src/index.ts" } })).rejects.toThrow(
-              /disabled for read-only OpenCode subagent sessions/,
+              /blocked for read-only OpenCode subagent sessions/,
             );
             await expect(
               beforeTool({ sessionID: childID, tool: "other", info: { options: { permission: alias } }, args: {} }),
-            ).rejects.toThrow(/disabled for read-only OpenCode subagent sessions/);
+            ).rejects.toThrow(/blocked for read-only OpenCode subagent sessions/);
           }
           const metaEvent: any = { sessionID: childID, action: "other", metadata: { tool: "write_to_file" }, effect: undefined };
           await evaluate(metaEvent);
@@ -5205,11 +5243,11 @@ describe("SubagentBroker Round 1 reliability and helper regressions", () => {
         const ctxEvent: any = { sessionID: childID, tools: { edit: {}, read: {} } };
         prepare(ctxEvent);
         expect(Object.keys(ctxEvent.tools)).toEqual(["read"]);
-        await expect(beforeTool({ sessionID: childID, tool: "edit", args: { path: "src/index.ts" } })).rejects.toThrow(/disabled for read-only OpenCode subagent sessions/);
+        await expect(beforeTool({ sessionID: childID, tool: "edit", args: { path: "src/index.ts" } })).rejects.toThrow(/blocked for read-only OpenCode subagent sessions/);
         await expect(beforeTool({ sessionID: childID, tool: "shell", args: { command: "agy status" } })).rejects.toThrow(/cannot invoke agy/);
         await expect(beforeTool({ sessionID: childID, tool: "shell", args: { command: "cat .env" } })).rejects.toThrow(/credential or secret/);
         await expect(beforeTool({ sessionID: childID, tool: "read", args: { path: ".env" } })).rejects.toThrow(/credential or secret/);
-        await expect(beforeTool({ sessionID: childID, tool: "opencode_worktree", args: {} })).rejects.toThrow(/disabled/);
+        await expect(beforeTool({ sessionID: childID, tool: "opencode_worktree", args: {} })).rejects.toThrow(/blocked by subagent safety policy/);
         restoreGate.release();
         await restoreP;
       } finally {
@@ -5252,7 +5290,7 @@ describe("SubagentBroker Round 1 reliability and helper regressions", () => {
       await harness.broker.reconcileActiveRuns("p1");
       expect(harness.broker.isReadOnlyChildSession(child.id)).toBe(true);
       expect(broker.childRuns.get(child.id)?.readOnly).toBe(true);
-      await expect(harness.hookRefs.beforeTool!({ sessionID: child.id, tool: "edit", args: { path: "src/index.ts" } })).rejects.toThrow(/disabled for read-only OpenCode subagent sessions/);
+      await expect(harness.hookRefs.beforeTool!({ sessionID: child.id, tool: "edit", args: { path: "src/index.ts" } })).rejects.toThrow(/blocked for read-only OpenCode subagent sessions/);
       child.messages.push({ type: "assistant", finish: "stop", content: [{ type: "text", text: "done" }] });
       child.inFlightPrompts = 0;
       flushWaiters(child);
@@ -5271,7 +5309,7 @@ describe("SubagentBroker Round 1 reliability and helper regressions", () => {
       await harness.broker.restoreInterruptedRuns();
       expect(broker.childRuns.get(child.id)?.readOnly).toBe(true);
       expect(harness.broker.isReadOnlyChildSession(child.id)).toBe(true);
-      await expect(harness.hookRefs.beforeTool!({ sessionID: child.id, tool: "edit", args: { path: "src/index.ts" } })).rejects.toThrow(/disabled for read-only OpenCode subagent sessions/);
+      await expect(harness.hookRefs.beforeTool!({ sessionID: child.id, tool: "edit", args: { path: "src/index.ts" } })).rejects.toThrow(/blocked for read-only OpenCode subagent sessions/);
     }, (child) => { child.messages.push({ type: "assistant", finish: "stop", content: [{ type: "text", text: "done" }] }); });
   });
 
@@ -5651,7 +5689,7 @@ describe("SubagentBroker B33-B35 regressions", () => {
         };
         disposedP = broker.cancelRun(run, "DISPOSED", "Subagent broker has been shut down", { removeIfUnsettled: false });
         await gate.enteredPromise;
-        cancelledP = broker.cancelRun(run, "CANCELLED", "SubagentRun cancelled by request");
+        cancelledP = broker.cancelRun(run, "CANCELLED", "OpenCode subagent cancelled by request");
         await cancelledP;
         gate.release();
         await disposedP;
