@@ -2870,8 +2870,10 @@ export class AgySessionBridge {
   private isSkillBridgeEnabled = () => this.skillsEnabled && Boolean(this.skillBridgeHost?.isEnabled);
 
   private async revokeSessionCapabilities(sid: string, options?: { readonly preserveSubagentRuns?: boolean }): Promise<void> {
-    for (const h of [this.codeModeHost, this.skillBridgeHost, this.worktreeBridgeHost]) await h?.revokeSession(sid).catch(() => {});
-    await this.bridgeOptions.subagentBroker?.revokeSession(sid, options?.preserveSubagentRuns ? { cancelActiveRuns: false } : undefined).catch(() => {});
+    await Promise.allSettled([
+      ...[this.codeModeHost, this.skillBridgeHost, this.worktreeBridgeHost].map(async (h) => h?.revokeSession(sid)),
+      (async () => this.bridgeOptions.subagentBroker?.revokeSession(sid, options?.preserveSubagentRuns ? { cancelActiveRuns: false } : undefined))(),
+    ]);
   }
 
   private recordSessionConfigOptions(s: BridgeSession, res?: { readonly models?: any; readonly configOptions?: any }): void {
@@ -3289,14 +3291,14 @@ export class AgySessionBridge {
     return Array.isArray(raw) ? normalizeKnownAcpSessionIds(raw).slice(-KNOWN_ACP_SESSION_IDS_MAX) : [];
   }
 
-  private async recordKnownAcpSessionId(s: BridgeSession, acpSessionId: string, existing?: readonly string[]): Promise<void> {
+  private recordKnownAcpSessionId(s: BridgeSession, acpSessionId: string, existing?: readonly string[]): void {
     const id = acpSessionId.trim();
     if (!id) return;
     const next = normalizeKnownAcpSessionIds([...(existing ?? []), ...(s.knownAcpSessionIds ?? [])], id);
     next.push(id);
     while (next.length > KNOWN_ACP_SESSION_IDS_MAX) next.shift();
     s.knownAcpSessionIds = next;
-    await this.storeSet(`${KEY_PREFIX.knownSessions}${s.sessionID}`, next).catch(() => {});
+    void this.storeSet(`${KEY_PREFIX.knownSessions}${s.sessionID}`, next);
   }
 
   invalidateManualSkillsCache = () => {
@@ -3452,6 +3454,10 @@ export class AgySessionBridge {
           const effectiveStoredCtx = storedCtx ?? this.sessionStoredTurnContext(s);
           const activeAgent = turnCtx?.agent || (s.agentExplicit ? s.agent : undefined) || effectiveStoredCtx.agent || s.agent;
           const baseIns = (turnCtx?.instructions ?? effectiveStoredCtx.instructions)?.trim() || undefined;
+          // Only a warm process reveals append support before setup; never call agent.get speculatively otherwise.
+          const prefetchedAgentSystemPromise = (warmProc ?? claimedWarmProc)?.supportsSystemPromptAppend?.()
+            ? turnCtx?.agentSystem !== undefined ? Promise.resolve(turnCtx.agentSystem) : this.loadAgentSystem(s.cwd, activeAgent).catch(() => undefined)
+            : undefined;
           const [storedId, storedKnownIds, ins] = await Promise.all([
             this.storeGet<string>(`${KEY_PREFIX.session}${s.sessionID}`),
             this.loadStoredKnownAcpSessionIds(s.sessionID),
@@ -3477,7 +3483,7 @@ export class AgySessionBridge {
             : [undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined];
           const prefetchedAgent = prefetchOwnResumeKeys ? storedSourceAgent : undefined;
           const prefetchedAgentHash = prefetchOwnResumeKeys ? storedSourceAgentHash : undefined;
-          return { mcp, storedId, storedKnownIds, storedFullInsHash, storedBaseInsHash, storedBridgeInsHash, storedBaseChunkHashes, prefetchOwnResumeKeys, prefetchedAgent, prefetchedAgentHash, prefetchedDate, prefetchedContextBaseline, ins, activeAgent, baseIns, storedSourceAgent, storedSourceAgentHash, storedSourceSysPromptAgent, storedSourceSysPromptAgentHash, storedSourceSysPromptIns };
+          return { mcp, storedId, storedKnownIds, storedFullInsHash, storedBaseInsHash, storedBridgeInsHash, storedBaseChunkHashes, prefetchOwnResumeKeys, prefetchedAgent, prefetchedAgentHash, prefetchedDate, prefetchedContextBaseline, ins, activeAgent, baseIns, storedSourceAgent, storedSourceAgentHash, storedSourceSysPromptAgent, storedSourceSysPromptAgentHash, storedSourceSysPromptIns, prefetchedAgentSystemPromise };
         };
 
         try {
@@ -3527,19 +3533,19 @@ export class AgySessionBridge {
             }
           }
           if (!proc) throw new Error("Failed to establish Antigravity ACP process");
-          const { storedId, storedKnownIds, storedFullInsHash, storedBaseInsHash, storedBridgeInsHash, storedBaseChunkHashes, prefetchOwnResumeKeys, prefetchedAgent, prefetchedAgentHash, prefetchedDate, prefetchedContextBaseline, ins, activeAgent, baseIns, storedSourceAgent, storedSourceAgentHash, storedSourceSysPromptAgent, storedSourceSysPromptAgentHash, storedSourceSysPromptIns } = prepRes;
+          const { storedId, storedKnownIds, storedFullInsHash, storedBaseInsHash, storedBridgeInsHash, storedBaseChunkHashes, prefetchOwnResumeKeys, prefetchedAgent, prefetchedAgentHash, prefetchedDate, prefetchedContextBaseline, ins, activeAgent, baseIns, storedSourceAgent, storedSourceAgentHash, storedSourceSysPromptAgent, storedSourceSysPromptAgentHash, storedSourceSysPromptIns, prefetchedAgentSystemPromise } = prepRes;
           computedInstructions = ins;
           let agentAppendBlock: string | undefined;
           let nextAgentHash: string | undefined;
           if (s.supportsSystemPromptAppend) {
-            const customAgentSys = turnCtx?.agentSystem !== undefined
-              ? turnCtx.agentSystem
-              : await this.loadAgentSystem(s.cwd, activeAgent).catch(() => undefined);
-            const customContained = Boolean(customAgentSys && isPromptTextAlreadyContained(customAgentSys, baseIns));
-            if (customAgentSys && !customContained) {
-              agentAppendBlock = wrapActiveAgentInstructions(activeAgent, customAgentSys, subagentAttached);
+            const prefetchedAgentSystem = prefetchedAgentSystemPromise
+              ? await raceAbortWithSignal(prefetchedAgentSystemPromise, setupAbort.signal, true)
+              : turnCtx?.agentSystem !== undefined ? turnCtx.agentSystem : await raceAbortWithSignal(this.loadAgentSystem(s.cwd, activeAgent).catch(() => undefined), setupAbort.signal, true);
+            const customContained = Boolean(prefetchedAgentSystem && isPromptTextAlreadyContained(prefetchedAgentSystem, baseIns));
+            if (prefetchedAgentSystem && !customContained) {
+              agentAppendBlock = wrapActiveAgentInstructions(activeAgent, prefetchedAgentSystem, subagentAttached);
             }
-            nextAgentHash = customAgentSys && !customContained ? hashAgentSystemText(customAgentSys) : undefined;
+            nextAgentHash = prefetchedAgentSystem && !customContained ? hashAgentSystemText(prefetchedAgentSystem) : undefined;
           }
           const agentPromptChangedOnResume = Boolean(nextAgentHash && storedSourceAgentHash && storedSourceAgentHash !== nextAgentHash);
           assertActive();
@@ -3595,7 +3601,7 @@ export class AgySessionBridge {
           }
           s.proc = proc; s.authIdentity = auth.identity; this.authStatusReported = false; void this.publishConnectionStatus(undefined);
           s.acpSessionId = String(res.sessionId); this.deletedSessionIds.delete(s.sessionID);
-          await this.recordKnownAcpSessionId(s, s.acpSessionId, [...storedKnownIds, ...(typeof storedId === "string" && storedId ? [storedId] : [])]);
+          this.recordKnownAcpSessionId(s, s.acpSessionId, [...storedKnownIds, ...(typeof storedId === "string" && storedId ? [storedId] : [])]);
           s.hasConfigModelOption = false; this.recordSessionConfigOptions(s, res);
           if (sessionState === "resumed") {
             const reusedOwnHashes = Boolean(typeof storedId === "string" && storedId && !forkedFromParentId);
@@ -6207,6 +6213,9 @@ export class AgySessionBridge {
             throw toUpstreamApiCallError(bridge.scrubError(err, secrets));
           }
           if (abortSignal?.aborted) throw new Error("Aborted");
+          const historyPromise = raceAbort(bridge.inspectExternalHistory(sessionID, effectivePrompt, ensured.sessionState));
+          // Model selection failures take precedence; this keeps an early exit from leaving the rejection unhandled.
+          historyPromise.catch(() => {});
           const modelErr = await bridge.applyModelSelection(s, ensured.proc, ensured.acpSessionId, target, raceAbort, abortSignal);
           if (modelErr) {
             clearPreparing();
@@ -6218,7 +6227,7 @@ export class AgySessionBridge {
             return refuseText("model_select_failed", safeModelErr, s);
           }
           if (abortSignal?.aborted) throw new Error("Aborted");
-          history = await raceAbort(bridge.inspectExternalHistory(sessionID, effectivePrompt, ensured.sessionState));
+          history = await historyPromise;
           if (abortSignal?.aborted) throw new Error("Aborted");
           turnFlushed = s.bufferedBackgroundResults ? [...s.bufferedBackgroundResults] : [];
           promptBlocks = await raceAbort(bridge.assembleTurnContextBlocks(s, sessionID, agentForTurn, turnContext, storedCtx, ensured.sessionState, historyDecision, history, priorPrompt, effectivePrompt, flushBufferedOnly, ensured.computedInstructions, reconciledSubagentsThisTurn, deferredRestartFlushNotice, abortSignal));

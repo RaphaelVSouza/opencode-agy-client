@@ -7318,6 +7318,75 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
     });
   });
 
+  test("doStream inspects external history while model selection is pending and keeps the model error on a history rejection", async () => {
+    await withHarness("agy-overlap-history-", (directory) => createAg151Harness(directory), async (_directory, harness) => {
+      // SAFETY: test stubs private bridge members.
+      const bridgeAny = harness.bridge as any;
+      let markStarted!: () => void;
+      const started = new Promise<void>((resolve) => { markStarted = resolve; });
+      bridgeAny.inspectExternalHistory = async () => { markStarted(); throw new Error("history boom"); };
+      bridgeAny.applyModelSelection = async () => { await started; return "model boom"; };
+      const parts = await streamTurn(harness.bridge.createLanguageModel("gemini-4-neon"), "ses_overlap_history");
+      expect(JSON.stringify(parts)).toContain("model boom");
+      expect(JSON.stringify(parts)).not.toContain("history boom");
+      expect(harness.promptCalls).toHaveLength(0);
+    });
+  });
+
+  test("session setup never calls agent.get before newSession when append is unsupported", async () => {
+    await withHarness("agy-noload-agent-", (directory) => createAg151Harness(directory, { supportsSystemPromptAppend: false }), async (_directory, harness) => {
+      // SAFETY: test stubs private bridge members.
+      const bridgeAny = harness.bridge as any;
+      let loads = 0, loadsAtNewSession = -1;
+      bridgeAny.loadAgentSystem = async () => { loads++; return "LATE SYSTEM"; };
+      const createProc = bridgeAny.createProcFn;
+      bridgeAny.createProcFn = (opts: any) => {
+        const proc = createProc(opts), newSession = proc.newSession;
+        return Object.assign(proc, { newSession: async (...args: any[]) => { loadsAtNewSession = loads; return newSession(...args); } });
+      };
+      await streamTurn(harness.bridge.createLanguageModel("gemini-4-neon"), "ses_noload_agent", { agent: "alpha" });
+      expect(loadsAtNewSession).toBe(0);
+      expect(promptText(harness.promptCalls)).toContain("LATE SYSTEM");
+    });
+  });
+
+  test("session setup on a warm process loads the agent system prompt while stored state is still loading", async () => {
+    await withHarness("agy-overlap-agent-", (directory) => createAg151Harness(directory, { supportsSystemPromptAppend: true }), async (directory, harness) => {
+      // SAFETY: test stubs private bridge members.
+      const bridgeAny = harness.bridge as any;
+      let markLoaded!: () => void;
+      const loaded = new Promise<void>((resolve) => { markLoaded = resolve; });
+      bridgeAny.loadAgentSystem = async () => { markLoaded(); return "PREFETCHED SYSTEM"; };
+      bridgeAny.loadStoredKnownAcpSessionIds = async () => { await loaded; return []; };
+      bridgeAny.claimWarmProc = async () => {
+        const proc = Object.assign(bridgeAny.createProcFn({}), { rebindHandlers: () => {} });
+        bridgeAny.addActiveProc(proc);
+        return { proc, canonicalCwd: directory };
+      };
+      await streamTurn(harness.bridge.createLanguageModel("gemini-4-neon"), "ses_overlap_agent", { agent: "alpha" });
+      expect(harness.newSessionCalls[0][1]?.antigravity?.systemPrompt?.append).toContain("PREFETCHED SYSTEM");
+    });
+  });
+
+  test("revokeSessionCapabilities starts every host revocation concurrently and tolerates failures", async () => {
+    await withHarness("agy-revoke-parallel-", (directory) => createAg151Harness(directory), async (_directory, harness) => {
+      // SAFETY: test stubs private bridge members.
+      const bridgeAny = harness.bridge as any;
+      const calls: string[] = [];
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      const host = (name: string) => ({ revokeSession: async () => { calls.push(name); await gate; throw new Error(name); }, dispose: async () => {} });
+      bridgeAny.codeModeHost = host("code");
+      bridgeAny.skillBridgeHost = host("skill");
+      bridgeAny.worktreeBridgeHost = host("worktree");
+      bridgeAny.bridgeOptions.subagentBroker = host("broker");
+      const pending = bridgeAny.revokeSessionCapabilities("ses_revoke_parallel");
+      expect(calls).toEqual(["code", "skill", "worktree", "broker"]);
+      release();
+      await pending;
+    });
+  });
+
   test("empty rawOutput emits non-empty error fallback when isErr is true and preserves empty string on success", async () => {
     await withTempDir("agy-empty-tool-error-", async (directory) => {
       const harness = createBridgeHarness(directory, {
