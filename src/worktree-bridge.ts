@@ -30,7 +30,7 @@ interface RecordedWorktree { readonly name?: string; readonly directory: string;
 
 interface WorktreeSessionCapability extends McpSessionCapability { cwd: string; }
 interface ActiveCall { run<T>(start: () => Promise<T> | T): Promise<T>; check(): void; }
-type ValidatePathOptions = { readonly canonicalize?: (value: string) => Promise<string>; readonly destination?: boolean };
+type ValidatePathOptions = { readonly canonicalize?: (value: string) => Promise<string>; readonly destination?: boolean; readonly resolved?: string };
 
 export function buildOpenCodeWorktreeInstructionBlock(toolNames: readonly string[]): string | undefined {
   const available = toolNames.filter((name) => name.trim().length > 0);
@@ -265,7 +265,7 @@ export class WorktreeBridgeHost extends LoopbackMcpBridgeHost<WorktreeSessionCap
   private async validatePathArg(raw: unknown, field: string, cwd: string, active?: ActiveCall, options?: ValidatePathOptions): Promise<{ readonly resolved: string; readonly canonical: string } | McpTextToolResult> {
     const v = validateMcpStringArg(raw, field);
     if ("error" in v) return fail(v.error);
-    const resolved = expandDir(v.value, cwd), canonicalize = options?.canonicalize ?? canonicalizePathAsync;
+    const resolved = options?.resolved ?? expandDir(v.value, cwd), canonicalize = options?.canonicalize ?? canonicalizePathAsync;
     const canonical = active ? await active.run(() => canonicalize(resolved)) : await canonicalize(resolved);
     if (isSensitiveResource(resolved) || isSensitiveResource(canonical)) return fail(options?.destination ? `Refused sensitive destination "${resolved}".` : `Refused sensitive path "${field}": "${resolved}".`);
     return { resolved, canonical };
@@ -415,7 +415,7 @@ export class WorktreeBridgeHost extends LoopbackMcpBridgeHost<WorktreeSessionCap
     if (!stat) return fail(`Directory "${resolved}" does not exist.`);
     if (!stat.isDirectory()) return fail(`Path "${resolved}" is not a directory.`);
     const canonicalizeCached = createCanonicalizeCache();
-    const checked = await this.validatePathArg(dirArg.value, "directory", cap.cwd, call, { canonicalize: canonicalizeCached, destination: true });
+    const checked = await this.validatePathArg(dirArg.value, "directory", cap.cwd, call, { canonicalize: canonicalizeCached, destination: true, resolved });
     if ("content" in checked) return checked;
     const resolvedDir = checked.canonical;
     const session = await call.run(() => this.openCodeCtx.session?.get?.({ sessionID: cap.sessionID }).catch(() => undefined));

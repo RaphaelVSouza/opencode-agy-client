@@ -109,7 +109,7 @@ function stepParent(cur: string, missing: string[]): string | undefined {
 
 let cachedRealpathNative: typeof fs.realpath.native | undefined;
 let cachedRealpathNativeAsync: ((value: string) => Promise<string>) | undefined;
-function realpathAsync(value: string): Promise<string> {
+export function realpathCanonical(value: string): Promise<string> {
   const native = fs.realpath.native;
   if (typeof native !== "function") return fs.promises.realpath(value);
   if (native !== cachedRealpathNative || !cachedRealpathNativeAsync) {
@@ -139,7 +139,7 @@ export async function canonicalizePathAsync(value: string): Promise<string> {
   const missing: string[] = [];
   for (let cur: string | undefined = resolved; cur !== undefined; cur = stepParent(cur, missing)) {
     try {
-      const real = await realpathAsync(cur);
+      const real = await realpathCanonical(cur);
       return missing.length === 0 ? real : path.join(real, ...missing);
     } catch (err) {
       if (!isEnoent(err)) return resolved;
@@ -254,6 +254,23 @@ export function isAllowedLoopbackOrigin(origin: string | undefined): boolean {
 export function verifyBearerAuthorization(authHeader: unknown, expectedHash: Buffer): boolean {
   const bearer = typeof authHeader === "string" && authHeader.startsWith("Bearer ") ? authHeader.slice(7) : "";
   return Boolean(bearer && crypto.timingSafeEqual(sha256(bearer), expectedHash));
+}
+
+export interface LoopbackHttpGuardFailure { readonly ok: false; readonly status: number; readonly error: string; }
+export type LoopbackHttpGuardSuccess<T> = { readonly ok: true; readonly pathname: string; readonly value: T };
+export type LoopbackHttpGuardAuthorization<T> = { readonly ok: true; readonly value: T } | LoopbackHttpGuardFailure;
+export function guardLoopbackHttpRequest<T>(
+  req: Pick<http.IncomingMessage, "headers" | "method" | "url">, options: { readonly authorize: (pathname: string) => LoopbackHttpGuardAuthorization<T>; readonly allowedMethods: readonly string[]; readonly invalidUrl?: { readonly status: number; readonly error: string } },
+): LoopbackHttpGuardSuccess<T> | LoopbackHttpGuardFailure {
+  const host = Array.isArray(req.headers.host) ? req.headers.host[0] : req.headers.host;
+  if (!isLoopbackHostHeader(host)) return { ok: false, status: 403, error: "Forbidden host" };
+  const origin = Array.isArray(req.headers.origin) ? req.headers.origin[0] : req.headers.origin;
+  if (!isAllowedLoopbackOrigin(origin)) return { ok: false, status: 403, error: "Forbidden origin" };
+  let pathname: string; try { pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname; } catch { return { ok: false, status: options.invalidUrl?.status ?? 400, error: options.invalidUrl?.error ?? "Invalid request URL" }; }
+  const authorization = options.authorize(pathname);
+  if ("error" in authorization) return authorization;
+  if (!options.allowedMethods.includes(req.method ?? "")) return { ok: false, status: 405, error: "Method not allowed" };
+  return { ok: true, pathname, value: authorization.value };
 }
 
 export function writeJsonHttpResponse(res: http.ServerResponse, status: number, payload: unknown, utf8ContentType = false): void {
@@ -467,24 +484,23 @@ export class LoopbackMcpHttpServer<TCap extends McpSessionCapability> {
     const rpcErr = (status: number, id: unknown, code: number, message: string, data?: unknown) =>
       writeJsonHttpResponse(res, status, { jsonrpc: "2.0", id: id ?? null, error: { code, message, ...(data ? { data } : {}) } });
     try {
-      const host = Array.isArray(req.headers.host) ? req.headers.host[0] : req.headers.host;
-      if (!isLoopbackHostHeader(host)) return jsonErr(403, "Forbidden host");
-      const origin = Array.isArray(req.headers.origin) ? req.headers.origin[0] : req.headers.origin;
-      if (!isAllowedLoopbackOrigin(origin)) return jsonErr(403, "Forbidden origin");
-      let pathname: string;
-      try { pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname; } catch { return jsonErr(400, "Invalid request URL"); }
-      const match = /^\/mcp\/([^/]+)$/.exec(pathname);
-      if (!match) return jsonErr(404, "Not found");
-      let sessionID: string;
-      try { sessionID = decodeURIComponent(match[1]); } catch { return jsonErr(400, "Invalid session path"); }
-      const cap = this.capabilities.get(sessionID);
-      if (!cap || !verifyBearerAuthorization(req.headers.authorization, cap.tokenHash)) return jsonErr(401, "Unauthorized");
+      const guarded = guardLoopbackHttpRequest<{ readonly sessionID: string; readonly cap: TCap }>(req, {
+        allowedMethods: ["DELETE", "GET", "POST"],
+        authorize: (pathname) => {
+          const match = /^\/mcp\/([^/]+)$/.exec(pathname); if (!match) return { ok: false, status: 404, error: "Not found" };
+          let sessionID: string;
+          try { sessionID = decodeURIComponent(match[1]); } catch { return { ok: false, status: 400, error: "Invalid session path" }; }
+          const cap = this.capabilities.get(sessionID); if (!cap || !verifyBearerAuthorization(req.headers.authorization, cap.tokenHash)) return { ok: false, status: 401, error: "Unauthorized" };
+          return { ok: true, value: { sessionID, cap } };
+        },
+      });
+      if ("error" in guarded) return jsonErr(guarded.status, guarded.error);
+      const sessionID = guarded.value.sessionID, cap = guarded.value.cap;
       if (req.method === "DELETE") {
         this.revokeSession(sessionID);
         return writeJsonHttpResponse(res, 200, {});
       }
       if (req.method === "GET") return writeJsonHttpResponse(res, 405, {});
-      if (req.method !== "POST") return jsonErr(405, "Method not allowed");
 
       const chunks: Buffer[] = [];
       let totalBytes = 0;
@@ -586,15 +602,18 @@ export function createNdjsonLineParser(
   options?: { readonly maxBytes?: number; readonly onOverflow?: () => void; readonly raw?: boolean; readonly maxLineChars?: number },
 ): { push(chunk: Buffer): void; flush(): void } {
   const decoder = new StringDecoder("utf8"), maxBytes = options?.maxBytes, raw = options?.raw === true, maxChars = options?.maxLineChars;
-  let chunks: string[] = [], pendingBytes = 0;
+  let chunks: string[] = [], pendingBytes = 0, pendingChars = 0;
   const utf8Bytes = (s: string) => Buffer.byteLength(s, "utf8");
   const exceedsMax = (s: string, limit: number) => s.length > limit || (s.length * 3 > limit && utf8Bytes(s) > limit);
-  const reset = () => { chunks = []; pendingBytes = 0; };
+  const reset = () => { chunks = []; pendingBytes = 0; pendingChars = 0; };
   const capTail = (s: string) => (maxChars !== undefined && s.length > maxChars ? s.slice(-maxChars) : s);
   const append = (s: string, accumulate = true) => {
     chunks.push(s);
-    pendingBytes = accumulate ? pendingBytes + utf8Bytes(s) : utf8Bytes(s);
-    if (raw) { const joined = capTail(chunks.join("")); chunks = joined ? [joined] : []; pendingBytes = utf8Bytes(joined); }
+    if (raw) {
+      pendingChars = accumulate ? pendingChars + s.length : s.length;
+      if (maxChars !== undefined && pendingChars > maxChars) { const joined = capTail(chunks.join("")); chunks = joined ? [joined] : []; pendingChars = joined.length; if (maxBytes !== undefined) pendingBytes = utf8Bytes(joined); }
+      else if (maxBytes !== undefined) pendingBytes = accumulate ? pendingBytes + utf8Bytes(s) : utf8Bytes(s);
+    } else if (maxBytes !== undefined) pendingBytes = accumulate ? pendingBytes + utf8Bytes(s) : utf8Bytes(s);
     if (maxBytes !== undefined && pendingBytes > maxBytes) { reset(); options?.onOverflow?.(); }
   };
   const writeLine = (rawLine: string): boolean => {

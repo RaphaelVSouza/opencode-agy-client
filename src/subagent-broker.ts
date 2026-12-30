@@ -9,7 +9,7 @@ import {
   type McpSessionCapability,
 } from "./mcp-http.js";
 import { ACP_PROVIDER_ID, isOrchestratorModel, parseBackgroundResultTags } from "./prompt-guard.js";
-import { isPathInsideRoot, isSensitiveExternalPath, isSensitiveRelativePath, isSensitiveResource, matchesSensitiveGlobToken, scrubSecrets } from "./security.mjs";
+import { ANSI_ESCAPE_RE, CONTROL_CHAR_RE, SENSITIVE_GLOB_NAMES, isPathInsideRoot, isSensitiveExternalPath, isSensitiveRelativePath, isSensitiveResource, matchesSensitiveGlobToken, scrubSecrets } from "./security.mjs";
 
 const SUBAGENT_SERVER_NAME = "opencode-subagent";
 const SUBAGENT_TOOL_NAME = "run";
@@ -40,7 +40,7 @@ interface AgentCatalogData {
   readonly filteredByParent: Map<string, ReadonlyMap<string, SubagentTarget>>;
 }
 interface SubagentTarget { readonly id: string; readonly model?: SubagentModel; readonly readOnly: boolean; readonly description: string; }
-interface ResolvedSubagentTarget extends SubagentTarget { readonly model: SubagentModel; }
+interface ResolvedSubagentTarget extends SubagentTarget { readonly model: SubagentModel; readonly verifiedChild?: SessionInfo; }
 interface BackgroundJobEntry { readonly kind: string; readonly label: string; readonly shellID?: string; }
 interface SubagentRun {
   readonly runID: string; readonly parentSessionID: string; readonly parentAgent: string; readonly parentCwd: string;
@@ -86,6 +86,7 @@ const BLOCKED_SUBAGENT_NAMES = new Set([
   "mcp_opencode-subagent_run", "mcp_opencode-subagent_status", "mcp_opencode-subagent_cancel",
   "opencode-delegate", "opencode_delegate", "opencode-worktree", "opencode_worktree", "opencode_agy_client.delegate",
   "mcp_opencode-delegate_run", "mcp_opencode-delegate_status", "mcp_opencode-delegate_cancel",
+  "opencode_api", "handoff",
 ]);
 const BLOCKED_SUBAGENT_NAMESPACES = new Set(["opencode-subagent", "opencode_subagent", "opencode-delegate", "opencode_delegate", "opencode-agy-client", "agy-client", "subagent", "opencode-worktree", "opencode_worktree", "opencode.session", "opencode_session", "opencode-session"]);
 const BLOCKED_PREFIXES = [
@@ -138,12 +139,6 @@ const MAX_SHELL_RECURSION_DEPTH = 4;
 const ANSI_C_ESCAPES: Readonly<Record<string, string>> = {
   a: "\x07", b: "\b", e: "\x1b", E: "\x1b", f: "\f", n: "\n", r: "\r", t: "\t", v: "\v", "\\": "\\", "'": "'", '"': '"', "?": "?",
 };
-const SENSITIVE_GLOB_NAMES = [
-  ".env", ".envrc", ".git", ".git-credentials", ".htpasswd", ".my.cnf", ".netrc", ".npmrc", ".pgpass", ".pypirc", ".vault-token",
-  ".agy", ".antigravity", ".aws", ".azure", ".docker", ".gemini", ".gnupg", ".kube", ".secrets", ".ssh",
-  "application_default_credentials", "auth", "credential", "credentials", "gcloud", "id_dsa", "id_ecdsa", "id_ed25519", "id_rsa",
-  "known_hosts", "ntuser.dat", "oauth_creds", "secret", "secrets", "service-account", "service_account", "token",
-] as const;
 const SENSITIVE_GLOB_PROBES = SENSITIVE_GLOB_NAMES.flatMap((name) => [name, `${name}.local`]);
 
 export function isBlockedSubagentName(name: string, namespace?: string): boolean {
@@ -787,7 +782,7 @@ const delay = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 const formatModel = (m: SubagentModel) => `${m.providerID}/${m.id}${m.variant ? `#${m.variant}` : ""}`;
 const agentDriftMessage = (expected: string, actual: string) => `OpenCode subagent child switched from "${expected}" to "${actual || "none"}"`;
 const stripTerminalText = (text: string, maxChars = 1_000_000) =>
-  text.slice(0, maxChars).replace(/\u001b\][^\u0007]*(?:\u0007|\u001b\\)|\u001b\[[0-?]*[ -/]*[@-~]|\u001b[@-_]/g, "").replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g, "").replace(/\r\n?/g, "\n");
+  text.slice(0, maxChars).replace(ANSI_ESCAPE_RE, "").replace(CONTROL_CHAR_RE, "").replace(/\r\n?/g, "\n");
 const sanitizeText = (text: string, secrets: string[] = [], maxChars = MAX_ERROR_CHARS) =>
   scrubSecrets(stripTerminalText(text), secrets).trim().slice(0, maxChars);
 const hasVisibleText = (text: string, maxChars = 1_000_000): boolean => stripTerminalText(text, maxChars).trim().length > 0;
@@ -852,6 +847,12 @@ function normalizeResourceTarget(cwd: string, resource: string, homeDir: string)
 const MAX_RESOURCE_PATH_CACHE = 256;
 const RESOURCE_PATH_CACHE_TTL_MS = 5_000;
 const resourcePathCache = new Map<string, { readonly expiresAt: number; readonly value: string | undefined }>();
+const workspaceCanonicalCache = new Map<string, { readonly expiresAt: number; readonly value: string }>();
+async function canonicalizeWorkspaceDirCached(dir: string): Promise<string> {
+  const key = normalizePathKey(dir), hit = workspaceCanonicalCache.get(key); if (hit && hit.expiresAt > Date.now()) return hit.value;
+  const value = await canonicalizePathAsync(dir);
+  setBoundedMapEntry(workspaceCanonicalCache, key, { expiresAt: Date.now() + RESOURCE_PATH_CACHE_TTL_MS, value }, MAX_RESOURCE_PATH_CACHE); return value;
+}
 
 export function clearResolveResourcePathCache(): void {
   resourcePathCache.clear();
@@ -1360,42 +1361,17 @@ export class SubagentBroker {
     this.onParentRunsDrainedCb = callback;
   }
 
-  countOtherActiveRuns(parentSessionID: string, completedChildIds: readonly string[]): number {
-    const ids = this.parentRuns.get(parentSessionID);
-    if (!ids?.size) return 0;
-    const completed = new Set(completedChildIds);
-    let count = 0;
+  private collectOtherActiveRuns(parentSessionID: string, completedChildIds: readonly string[]): Array<{ readonly sessionID?: string; readonly agent: string; readonly description: string }> {
+    const ids = this.parentRuns.get(parentSessionID), completed = new Set(completedChildIds), out: Array<{ readonly sessionID?: string; readonly agent: string; readonly description: string }> = [];
+    if (!ids?.size) return out;
     for (const id of ids) {
-      const r = this.runs.get(id);
-      if (r && !r.childSettled && !r.awaitingBackground && (!r.childSessionID || !completed.has(r.childSessionID))) count += 1;
-    }
-    return count;
-  }
-
-  listOtherActiveRuns(parentSessionID: string, completedChildIds: readonly string[]): ReadonlyArray<{ readonly sessionID?: string; readonly agent: string; readonly description: string }> {
-    const ids = this.parentRuns.get(parentSessionID);
-    if (!ids?.size) return [];
-    const completed = new Set(completedChildIds);
-    const out: Array<{ readonly sessionID?: string; readonly agent: string; readonly description: string }> = [];
-    for (const id of ids) {
-      const r = this.runs.get(id);
-      if (r && !r.childSettled && !r.awaitingBackground && (!r.childSessionID || !completed.has(r.childSessionID))) {
-        out.push({ ...(r.childSessionID ? { sessionID: r.childSessionID } : {}), agent: r.agent, description: r.description });
-      }
+      const r = this.runs.get(id); if (r && !r.childSettled && !r.awaitingBackground && (!r.childSessionID || !completed.has(r.childSessionID))) out.push({ ...(r.childSessionID ? { sessionID: r.childSessionID } : {}), agent: r.agent, description: r.description });
     }
     return out;
   }
-
-  hasOtherActiveRuns(parentSessionID: string, completedChildIds: readonly string[]): boolean {
-    const ids = this.parentRuns.get(parentSessionID);
-    if (!ids?.size) return false;
-    const completed = new Set(completedChildIds);
-    for (const id of ids) {
-      const r = this.runs.get(id);
-      if (r && !r.childSettled && !r.awaitingBackground && (!r.childSessionID || !completed.has(r.childSessionID))) return true;
-    }
-    return false;
-  }
+  countOtherActiveRuns(parentSessionID: string, completedChildIds: readonly string[]): number { return this.collectOtherActiveRuns(parentSessionID, completedChildIds).length; }
+  listOtherActiveRuns(parentSessionID: string, completedChildIds: readonly string[]): ReadonlyArray<{ readonly sessionID?: string; readonly agent: string; readonly description: string }> { return this.collectOtherActiveRuns(parentSessionID, completedChildIds); }
+  hasOtherActiveRuns(parentSessionID: string, completedChildIds: readonly string[]): boolean { return this.collectOtherActiveRuns(parentSessionID, completedChildIds).length > 0; }
 
   listActiveRuns(parentSessionID: string): ReadonlyArray<{ readonly sessionID: string; readonly agent: string; readonly description: string }> {
     this.pruneMapByAge(this.pendingReloadRuns, SHUTDOWN_RESUME_TTL_MS, (r) => r.savedAt);
@@ -1432,7 +1408,7 @@ export class SubagentBroker {
     }
     if (candidates.length === 0) return [];
     const canonicalDirs = new Map<string, string>();
-    await Promise.all([...uniqueDirs.entries()].map(async ([key, dir]) => { canonicalDirs.set(key, await canonicalizePathAsync(dir)); }));
+    await Promise.all([...uniqueDirs.entries()].map(async ([key, dir]) => { canonicalDirs.set(key, await canonicalizeWorkspaceDirCached(dir)); }));
     const out: Array<{ readonly child: any; readonly subMeta: Record<string, unknown>; readonly canonicalDir?: string }> = [];
     for (const candidate of candidates) {
       const dir = candidate.child.location?.directory;
@@ -2177,13 +2153,13 @@ export class SubagentBroker {
             const dup = this.findDuplicateActiveRun(capability.parentSessionID, target.id, validated.description, promptHash);
             if (dup) throw this.duplicateActiveRunFailure(dup);
           }
-          const run = this.beginRun(capability, validated.description, target, { continueSessionID: validated.sessionID, autoAllowedByParentAgent: autoAllowed, promptHash });
+          const run = this.beginRun(capability, validated.description, target, { continueSessionID: validated.sessionID, autoAllowedByParentAgent: autoAllowed, promptHash, duplicateChecked: !validated.sessionID });
           const onDisconnect = () => { if (!run.detached && !run.succeeded && !run.childSettled) void this.cancelRun(run, "SHIM_DISCONNECTED", "Subagent client disconnected").catch(() => {}); };
           abortSignal.addEventListener("abort", onDisconnect, { once: true });
           if (abortSignal.aborted) onDisconnect();
           let launched = false;
           try {
-            const started = await this.startChildPrompt(run, validated.prompt);
+            const started = await this.startChildPrompt(run, validated.prompt, target.verifiedChild);
             run.detached = launched = true;
             run.completionPromise = this.completeBackgroundRun(run, started.childSessionID, started.priorAssistantCount);
             return this.formatMcpSuccessResult(
@@ -2228,9 +2204,9 @@ export class SubagentBroker {
     return { action: "run", description, prompt, agent, model: raw.model === undefined || isBlankOptional(raw.model) ? undefined : parseSubagentModel(reqStr("model")), sessionID };
   }
 
-  private beginRun(cap: Pick<Capability, "parentSessionID" | "parentAgent" | "cwd">, description: string, target: ResolvedSubagentTarget, options?: { readonly runID?: string; readonly continueSessionID?: string; readonly childSessionID?: string; readonly autoAllowedByParentAgent?: boolean; readonly detached?: boolean; readonly awaitingBackground?: boolean; readonly promptHash?: string; readonly persistedSavedAt?: number }): SubagentRun {
+  private beginRun(cap: Pick<Capability, "parentSessionID" | "parentAgent" | "cwd">, description: string, target: ResolvedSubagentTarget, options?: { readonly runID?: string; readonly continueSessionID?: string; readonly childSessionID?: string; readonly autoAllowedByParentAgent?: boolean; readonly detached?: boolean; readonly awaitingBackground?: boolean; readonly promptHash?: string; readonly persistedSavedAt?: number; readonly duplicateChecked?: boolean }): SubagentRun {
     if (this.disposed) throw new SubagentFailure("DISPOSED", "Subagent broker has been shut down");
-    if (!options?.continueSessionID && !options?.childSessionID) {
+    if (!options?.duplicateChecked && !options?.continueSessionID && !options?.childSessionID) {
       const dup = this.findDuplicateActiveRun(cap.parentSessionID, target.id, description, options?.promptHash);
       if (dup) throw this.duplicateActiveRunFailure(dup);
     }
@@ -2258,7 +2234,7 @@ export class SubagentBroker {
     return run;
   }
 
-  private async verifyOwnedChildSession(parentSessionID: string, childSessionID: string, expectedRun?: SubagentRun): Promise<SessionInfo> {
+  private async verifyOwnedChildSession(parentSessionID: string, childSessionID: string, expectedRun?: Pick<SubagentRun, "parentCwd">): Promise<SessionInfo> {
     const child = await this.ctx.session.get({ sessionID: childSessionID }).catch(() => undefined);
     if (!child || child.id !== childSessionID) throw new SubagentFailure("INVALID_INPUT", `OpenCode subagent child session "${childSessionID}" was not found`);
     if (child.time?.archived) throw new SubagentFailure("INVALID_INPUT", `OpenCode subagent child session "${childSessionID}" is archived`);
@@ -2280,7 +2256,7 @@ export class SubagentBroker {
     return child;
   }
 
-  private async startChildPrompt(run: SubagentRun, prompt: string): Promise<{ readonly childSessionID: string; readonly priorAssistantCount: number }> {
+  private async startChildPrompt(run: SubagentRun, prompt: string, verifiedChild?: SessionInfo): Promise<{ readonly childSessionID: string; readonly priorAssistantCount: number }> {
     try {
       this.throwIfAborted(run);
       const initialParent = await this.revalidateParent(run);
@@ -2295,7 +2271,7 @@ export class SubagentBroker {
       const nextSubagentMeta = { runID: run.runID, parentSessionID: run.parentSessionID, agent: run.agent, model: formatModel(run.model), description: run.description, readOnly: run.readOnly, ...(run.promptHash ? { promptHash: run.promptHash } : {}) };
       let child: SessionInfo, priorAssistantCount = 0;
       if (run.continueSessionID) {
-        child = await this.verifyOwnedChildSession(run.parentSessionID, run.continueSessionID, run);
+        child = verifiedChild?.id === run.continueSessionID ? verifiedChild : await this.verifyOwnedChildSession(run.parentSessionID, run.continueSessionID, run);
         priorAssistantCount = scanLatestAssistant((await this.ctx.session.context({ sessionID: child.id }).catch(() => [])) as any[], 0).assistantCount;
       } else {
         const rawPerms = Array.isArray(parent.permissions) ? parent.permissions : [];
@@ -2353,7 +2329,7 @@ export class SubagentBroker {
       if (validated.model) this.assertExplicitChatModel(validated.model, chatModels);
       return { ...base, model };
     }
-    const child = await this.verifyOwnedChildSession(capability.parentSessionID, validated.sessionID);
+    const child = await this.verifyOwnedChildSession(capability.parentSessionID, validated.sessionID, { parentCwd: capability.cwd });
     const subMeta = isPlainRecord(child.metadata?.opencodeAgyClientSubagent) ? child.metadata.opencodeAgyClientSubagent : undefined;
     const recordedAgent = nonEmpty(subMeta?.agent), liveAgent = nonEmpty(child.agent);
     if (recordedAgent && liveAgent && recordedAgent !== liveAgent) throw new SubagentFailure("AGENT_DRIFT", agentDriftMessage(recordedAgent, liveAgent));
@@ -2369,7 +2345,7 @@ export class SubagentBroker {
     if ((child.model !== undefined && !liveModel) || (liveModel && (!isAllowedSubagentModel(liveModel) || !isModelSame(expectedModel, liveModel)))) {
       throw new SubagentFailure("MODEL_DRIFT", "OpenCode subagent child changed away from the configured model");
     }
-    return { ...target, model: expectedModel };
+    return { ...target, model: expectedModel, verifiedChild: child };
   }
 
   private async completeBackgroundRun(
@@ -2470,10 +2446,8 @@ export class SubagentBroker {
     try {
       const req = Promise.resolve(this.ctx.permission.list({ sessionID }));
       const pending = timeoutMs ? await this.withTimeout(req, timeoutMs) : await req;
-      for (const p of Array.isArray(pending) ? pending : []) {
-        if (!p?.id || (runID && (p.action !== SUBAGENT_PERMISSION_ACTION || p.metadata?.runID !== runID))) continue;
-        await this.ctx.permission.reply({ sessionID, requestID: p.id, decision: "reject", message }).catch(() => {});
-      }
+      const matches = (Array.isArray(pending) ? pending : []).filter((p: any) => p?.id && (!runID || (p.action === SUBAGENT_PERMISSION_ACTION && p.metadata?.runID === runID)));
+      await Promise.all(matches.map((p: any) => this.ctx.permission.reply({ sessionID, requestID: p.id, decision: "reject", message }).catch(() => {})));
     } catch {}
   }
 
@@ -2759,18 +2733,16 @@ export class SubagentBroker {
         ? (metaPath ? [metaPath] : [])
         : typeof rawMetaPath === "string" && metaPath !== undefined ? checked : [...new Set([...resources, ...(metaPath ? [metaPath] : [])])];
       if (action === "grep" && metaIncludes.some((inc) => isSensitiveResource(inc) || isSensitiveGlobToken(inc))) { event.effect = "deny"; event.message = "OpenCode subagent sessions cannot access credential or secret paths."; return; }
-      const resolvedTargets = new Map<string, string | undefined>();
-      for (const r of pathTargets) {
-        const rawSensitive = isSensitiveResource(r) || (action === "glob" && typeof r === "string" && isSensitiveGlobToken(r));
-        const resolved = typeof r === "string" ? await resolveResourcePathAsync(run.parentCwd, r, this.homeDir) : undefined;
-        if (typeof r === "string") resolvedTargets.set(r, resolved);
-        const resolvedSensitive = Boolean(resolved && isSensitiveExternalPath(resolved));
-        if ((rawSensitive || resolvedSensitive) && !(isReadOnlyAction && typeof r === "string" && await this.isChildStepOutputPathForRun(run, r))) { event.effect = "deny"; event.message = "OpenCode subagent sessions cannot access credential or secret paths."; return; }
+      const resolvedList = await Promise.all(pathTargets.map((r) => typeof r === "string" ? resolveResourcePathAsync(run.parentCwd, r, this.homeDir) : undefined));
+      const resolvedTargets = new Map<string, string | undefined>(), stepOutputMemo = new Map<string, Promise<boolean>>(); pathTargets.forEach((r, i) => { if (typeof r === "string") resolvedTargets.set(r, resolvedList[i]); });
+      const isStepOutput = (r: string) => stepOutputMemo.get(r) ?? stepOutputMemo.set(r, this.isChildStepOutputPathForRun(run, r)).get(r)!;
+      for (let i = 0; i < pathTargets.length; i++) { const r = pathTargets[i], resolved = resolvedList[i], rawSensitive = isSensitiveResource(r) || (action === "glob" && typeof r === "string" && isSensitiveGlobToken(r));
+        if ((rawSensitive || Boolean(resolved && isSensitiveExternalPath(resolved))) && !(isReadOnlyAction && typeof r === "string" && await isStepOutput(r))) { event.effect = "deny"; event.message = "OpenCode subagent sessions cannot access credential or secret paths."; return; }
       }
       if (isReadOnlyAction && event.effect !== "deny" && !(resourceIsTitle && action !== "grep" && pathTargets.length === 0)) {
         let inside = true;
         for (const r of pathTargets.length > 0 ? pathTargets : ["."]) {
-          if (typeof r === "string" && await this.isChildStepOutputPathForRun(run, r)) continue;
+          if (typeof r === "string" && await isStepOutput(r)) continue;
           const p = typeof r === "string" && resolvedTargets.has(r) ? resolvedTargets.get(r) : await resolveResourcePathAsync(run.parentCwd, r, this.homeDir);
           if (p && !isPathInsideRoot(run.parentCwd, p)) { inside = false; break; }
         }
@@ -2825,27 +2797,26 @@ export class SubagentBroker {
     });
   }
 
+  private applyUnsettledPolicy(run: SubagentRun, removeIfUnsettled?: boolean): boolean {
+    if (removeIfUnsettled === false || (run.abortCode === "DISPOSED" && run.promptDispatched === true)) run.preserveUnsettled = true;
+    return run.preserveUnsettled ? false : (removeIfUnsettled ?? (run.abortCode !== "DISPOSED" || run.promptDispatched !== true));
+  }
+
   private async cancelRun(run: SubagentRun, code: string, message: string, options?: { readonly removeIfUnsettled?: boolean }): Promise<void> {
-    if (run.succeeded) return;
-    if (!run.abortCode) { run.abortCode = code; run.abortMessage = message; }
-    if (options?.removeIfUnsettled === false || (run.abortCode === "DISPOSED" && run.promptDispatched === true)) run.preserveUnsettled = true;
-    if (!run.controller.signal.aborted) run.controller.abort();
+    if (run.succeeded) return; if (!run.abortCode) { run.abortCode = code; run.abortMessage = message; }
+    const removeIfUnsettled = this.applyUnsettledPolicy(run, options?.removeIfUnsettled); if (!run.controller.signal.aborted) run.controller.abort();
     await this.rejectPendingPermissions(run.parentSessionID, message, run.runID, 500);
-    if (run.childSessionID && !run.childSettled && code !== "CHILD_INTERRUPTED" && code !== "CHILD_DELETED") await this.settleChild(run, { removeIfUnsettled: run.preserveUnsettled ? false : (options?.removeIfUnsettled ?? (run.abortCode !== "DISPOSED" || run.promptDispatched !== true)) });
+    if (run.childSessionID && !run.childSettled && code !== "CHILD_INTERRUPTED" && code !== "CHILD_DELETED") await this.settleChild(run, { removeIfUnsettled });
     this.finishRun(run);
   }
 
   private async settleChild(run: SubagentRun, options?: { readonly removeIfUnsettled?: boolean }): Promise<void> {
-    const childID = run.childSessionID;
-    if (!childID || run.childSettled) return;
-    if (options?.removeIfUnsettled === false || (run.abortCode === "DISPOSED" && run.promptDispatched === true)) run.preserveUnsettled = true;
-    if (run.settlePromise) return run.settlePromise;
+    const childID = run.childSessionID; if (!childID || run.childSettled) return;
+    const removeIfUnsettled = this.applyUnsettledPolicy(run, options?.removeIfUnsettled); if (run.settlePromise) return run.settlePromise;
     run.settlePromise = (async () => {
-      const removeIfUnsettled = run.preserveUnsettled ? false : (options?.removeIfUnsettled ?? (run.abortCode !== "DISPOSED" || run.promptDispatched !== true));
       await this.rejectPendingPermissions(childID, "Parent subagent run cancelled", undefined, 500);
       await this.withTimeout(Promise.resolve(this.ctx.session.interrupt({ sessionID: childID })), CHILD_INTERRUPT_MS).catch(() => {});
-      const waitOutcome = await this.withTimeout(Promise.resolve(this.ctx.session.wait({ sessionID: childID })).then(() => true, () => false), CHILD_SETTLE_MS);
-      const settled = waitOutcome === true;
+      const settled = (await this.withTimeout(Promise.resolve(this.ctx.session.wait({ sessionID: childID })).then(() => true, () => false), CHILD_SETTLE_MS)) === true;
       if (!settled && removeIfUnsettled && !run.preserveUnsettled) await this.withTimeout(Promise.resolve(this.ctx.session.remove({ sessionID: childID })), CHILD_SETTLE_MS).catch(() => {});
       run.childSettled = true;
     })().finally(() => { run.settlePromise = undefined; });

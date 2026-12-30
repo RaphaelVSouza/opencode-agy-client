@@ -4,7 +4,6 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { promisify } from "node:util";
 import type { Plugin } from "@opencode/plugin";
 import { terminateProcessTree } from "./binary.js";
 import {
@@ -16,10 +15,10 @@ import {
 } from "./code-mode-config.js";
 import {
   LoopbackMcpHttpServer, MCP_SERVER_VERSION, RpcError, assertCapabilityActive, canonicalizePathAsync, createNdjsonLineParser,
-  dispatchMcpRpc, isPlainRecord, mcpObjectSchema, mcpTextResult, normalizePathKey, revokeSessionCapability, setBoundedMapEntry, type McpSessionCapability,
+  dispatchMcpRpc, isPlainRecord, mcpObjectSchema, mcpTextResult, normalizePathKey, realpathCanonical, revokeSessionCapability, setBoundedMapEntry, type McpSessionCapability,
 } from "./mcp-http.js";
 import { ACP_PROVIDER_ID } from "./prompt-guard.js";
-import { SECRET_ENV_KEY_RE, buildSanitizedEnv, formatError, hasNonDriveColon, isPathInsideRoot, isSensitiveExternalPath, scrubDeepValue, scrubSecrets, suggestNames, toPosixPath, truncateUtf8 } from "./security.mjs";
+import { ANSI_ESCAPE_RE, CONTROL_CHAR_RE, SECRET_ENV_KEY_RE, buildSanitizedEnv, formatError, hasNonDriveColon, isPathInsideRoot, isSensitiveExternalPath, scrubDeepValue, scrubSecrets, suggestNames, toPosixPath, truncateUtf8 } from "./security.mjs";
 import { isVirtualSkillPath } from "./skill-bridge.js";
 import { buildCodeModeInstructionBlock } from "./session-tools.js";
 import { normalizeRecordedWorktrees } from "./worktree-bridge.js";
@@ -35,14 +34,6 @@ const MAX_SEARCH_CATALOG_CACHE_ENTRIES = 32;
 const MAX_OPENCODE_LIST_CACHE_ENTRIES = 64;
 const MAX_HOST_MCP_CACHE_ENTRIES = 128;
 const CODE_MODE_PRETTY_THRESHOLD_BYTES = 16_000;
-const realpathNativeInitial = typeof fs.realpath?.native === "function" ? fs.realpath.native : undefined;
-const realpathNativePromisified = realpathNativeInitial ? promisify(realpathNativeInitial) : undefined;
-const realpathCanonical = (targetPath: string): Promise<string> => {
-  const nativeFn = fs.realpath?.native;
-  if (typeof nativeFn !== "function") return fs.promises.realpath(targetPath);
-  if (nativeFn === realpathNativeInitial) return realpathNativePromisified!(targetPath);
-  return new Promise<string>((resolve, reject) => { nativeFn(targetPath, (err, resolved) => { if (err) reject(err); else resolve(String(resolved)); }); });
-};
 
 interface WarmWorkerSlot {
   readonly child: ChildProcessWithoutNullStreams;
@@ -212,7 +203,8 @@ function assertObjectWithKeys(raw: unknown, label: string, allowed: readonly str
 }
 
 const normalizeToolInputSchema = (raw: unknown): Record<string, unknown> => {
-  const schema: Record<string, unknown> = isPlainRecord(raw) && typeof raw.type === "string" ? { ...raw } : { type: "object", properties: {} };
+  const schema: Record<string, unknown> = isPlainRecord(raw) && (typeof raw.type === "string" || (raw.type === undefined && isPlainRecord(raw.properties))) ? { ...raw } : { type: "object", properties: {} };
+  if (schema.type === undefined) schema.type = "object";
   delete schema.$schema; return schema;
 };
 
@@ -626,11 +618,9 @@ function registeredToolListSignature(tools: readonly RegisteredOpenCodeTool[]): 
 const PROCESS_STDERR_ERROR_LINE_RE = /^(?:[A-Z][A-Za-z0-9_]*Error|Error|DOMException|AggregateError|AssertionError)\b(?:\s*\[[^\]]+\])?:/;
 const PROCESS_STDERR_NOISE_LINE_RE = /^(?:Node\.js v\d+|at\s+|\^+$|[{}]+$)/;
 const PROCESS_STDERR_MAX_CHARS = 500;
-const PROCESS_STDERR_ANSI_RE = /\u001b\][^\u0007]*(?:\u0007|\u001b\\)|\u001b\[[0-?]*[ -/]*[@-~]|\u001b[@-_]/g;
-const PROCESS_STDERR_CTRL_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g;
 
 export function summarizeProcessStderr(stderrTail: string, extraSecrets?: readonly string[]): string {
-  const cleaned = stderrTail.replace(PROCESS_STDERR_ANSI_RE, "").replace(PROCESS_STDERR_CTRL_RE, "");
+  const cleaned = stderrTail.replace(ANSI_ESCAPE_RE, "").replace(CONTROL_CHAR_RE, "");
   const lines = cleaned.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
   if (lines.length === 0) return "";
   const picked = lines.findLast((line) => PROCESS_STDERR_ERROR_LINE_RE.test(line)) ?? lines.findLast((line) => !PROCESS_STDERR_NOISE_LINE_RE.test(line)) ?? "";
@@ -654,7 +644,7 @@ class StdioMcpProxyClient {
   private readonly pending = new Map<number, { readonly resolve: (v: unknown) => void; readonly reject: (e: Error) => void; readonly timer: ReturnType<typeof setTimeout>; readonly cleanup?: () => void }>();
   private nextId = 1; private stderrTail = ""; private closed = false; private toolsStale = false; private toolsGeneration = 0; private toolsRefreshPromise?: Promise<void>;
   private readonly envSecrets: readonly string[];
-  lastUsedAt = Date.now(); tools: readonly McpToolRecord[] = []; allowedNames: ReadonlySet<string> = new Set(); allAnnotations: ReadonlyMap<string, McpToolAnnotations> = new Map();
+  lastUsedAt = Date.now(); signature = ""; tools: readonly McpToolRecord[] = []; allowedNames: ReadonlySet<string> = new Set(); allAnnotations: ReadonlyMap<string, McpToolAnnotations> = new Map();
 
   get busy(): boolean { return this.pending.size > 0; }
 
@@ -1584,7 +1574,7 @@ export class CodeModeHost {
     for (;;) {
       const existing = this.proxiedClients.get(target.name);
       if (!existing) break;
-      if (proxiedTargetSignature(existing.target) === sig) { existing.lastUsedAt = Date.now(); return existing; }
+      if (existing.signature === sig) { existing.lastUsedAt = Date.now(); return existing; }
       this.proxiedClients.delete(target.name); await this.trackTermination(existing.close());
       if (this.server.disposed) throw new Error("CodeModeHost disposed");
       if (!this.isCurrentStdioTarget(target, sig)) throw staleError();
@@ -1606,7 +1596,7 @@ export class CodeModeHost {
         if (this.server.disposed) { await client.close(); throw new Error("CodeModeHost disposed"); }
         if (lock.stale || !this.isCurrentStdioTarget(target, sig)) { await client.close(); throw staleError(); }
       }
-      this.proxiedClients.set(target.name, client); this.cacheProxiedCatalog(target, client.tools); return client;
+      client.signature = sig; this.proxiedClients.set(target.name, client); this.cacheProxiedCatalog(target, client.tools); return client;
     })().finally(() => { if (this.proxiedConnectLocks.get(target.name) === lock) this.proxiedConnectLocks.delete(target.name); });
     lock.promise = connectPromise; this.proxiedConnectLocks.set(target.name, lock);
     return connectPromise;

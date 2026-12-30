@@ -3,7 +3,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { fetchAgyQuotaStructured, formatAgyQuotaBuckets, normalizeQuotaWindow, shortenQuotaGroup, type AgyQuotaBucket } from "./binary.js";
 import { scrubSecrets } from "./security.mjs";
 import {
-  closeNodeHttpServer, isAllowedLoopbackOrigin, isLoopbackHostHeader, listenLoopback,
+  closeNodeHttpServer, guardLoopbackHttpRequest, listenLoopback,
   sha256, verifyBearerAuthorization, writeJsonHttpResponse,
 } from "./mcp-http.js";
 import { QUOTA_BRIDGE_PORT_ENV, QUOTA_BRIDGE_TOKEN_ENV, QUOTA_BRIDGE_TOKEN_MIN_LENGTH } from "./rpc-events.js";
@@ -143,13 +143,11 @@ export async function startAgyQuotaBridge(options: AgyQuotaBridgeOptions): Promi
     let apiKey: string | undefined;
     const scrub = (text: string) => scrubSecrets(text, apiKey ? [apiKey] : undefined);
     try {
-      if (!isLoopbackHostHeader(req.headers.host)) return fail(403, "Forbidden host");
-      if (!isAllowedLoopbackOrigin(req.headers.origin)) return fail(403, "Forbidden origin");
-      if (!verifyBearerAuthorization(req.headers.authorization, tokenHash)) return fail(401, "Unauthorized");
-      let pathname: string;
-      try { pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname; } catch { return fail(404, "Not found"); }
-      if (pathname !== "/quota") return fail(404, "Not found");
-      if (req.method !== "GET") return fail(405, "Method not allowed");
+      const guarded = guardLoopbackHttpRequest<undefined>(req, {
+        allowedMethods: ["GET"], invalidUrl: { status: 404, error: "Not found" },
+        authorize: (pathname) => !verifyBearerAuthorization(req.headers.authorization, tokenHash) ? { ok: false, status: 401, error: "Unauthorized" } : pathname !== "/quota" ? { ok: false, status: 404, error: "Not found" } : { ok: true, value: undefined },
+      });
+      if ("error" in guarded) return fail(guarded.status, guarded.error);
 
       let authMethod = options.getAuthMethod?.() ?? options.authMethod, authIdentity: string | undefined;
       const resolved = await options.resolveAuth?.().catch(() => undefined);

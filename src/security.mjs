@@ -316,6 +316,15 @@ const SENSITIVE_BASENAMES = new Set([
 ]);
 const SENSITIVE_EXTENSIONS = new Set([".jks", ".kdbx", ".key", ".keystore", ".mobileconfig", ".ovpn", ".p12", ".p8", ".pem", ".pfx", ".ppk", ".tfvars"]);
 
+export const ANSI_ESCAPE_RE = /\u001b\][^\u0007]*(?:\u0007|\u001b\\)|\u001b\[[0-?]*[ -/]*[@-~]|\u001b[@-_]/g;
+export const CONTROL_CHAR_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g;
+export const SENSITIVE_GLOB_NAMES = [
+  ".env", ".envrc", ".git", ".git-credentials", ".htpasswd", ".my.cnf", ".netrc", ".npmrc", ".pgpass", ".pypirc", ".vault-token",
+  ".agy", ".antigravity", ".aws", ".azure", ".docker", ".gemini", ".gnupg", ".kube", ".secrets", ".ssh",
+  "application_default_credentials", "auth", "credential", "credentials", "gcloud", "id_dsa", "id_ecdsa", "id_ed25519", "id_rsa",
+  "known_hosts", "ntuser.dat", "oauth_creds", "secret", "secrets", "service-account", "service_account", "token",
+];
+
 export function isPathInsideRoot(root, candidate) {
   const relative = path.relative(root, candidate);
   return relative === "" || (!relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative));

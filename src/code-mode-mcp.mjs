@@ -190,7 +190,7 @@ async function resolveAccessiblePath(root, candidate, context) {
   const approvedBoundary = await requestExternalApproval(real, boundaryDir), finalReal = await fs.realpath(real);
   if (!isPathInsideRoot(approvedBoundary, finalReal)) throw new Error(`Path resolves outside the approved directory: ${candidate}`);
   assertReadablePath(finalReal, toPosixPath(finalReal), true);
-  return { real: finalReal, boundary: approvedBoundary, isExternal: true, stat: await fs.stat(finalReal) };
+  return { real: finalReal, boundary: approvedBoundary, isExternal: true, stat: finalReal === real ? stat : await fs.stat(finalReal) };
 }
 
 // Path.matchesGlob dot-segment behavior differs between Node and Bun, so calibrate it once at module load.
@@ -503,16 +503,13 @@ function redactMultilineSecrets(rawText, hasPem = PEM_TRIGGER_RE.test(rawText), 
 
 const PEM_LINE_BEGIN_RE = /-----BEGIN [A-Z0-9 ]+-----/i;
 const PEM_LINE_END_RE = /-----END [A-Z0-9 ]+-----/i;
+const nextPemState = (inPem, line) => inPem ? !PEM_LINE_END_RE.test(line) : PEM_LINE_BEGIN_RE.test(line) && !PEM_LINE_END_RE.test(line);
 
 function createPemLineRedactor(initialInPem = false) {
   let inPem = initialInPem;
   return (line) => {
-    if (inPem) {
-      if (PEM_LINE_END_RE.test(line)) inPem = false;
-      return "[REDACTED]";
-    }
-    if (!PEM_LINE_BEGIN_RE.test(line)) return line;
-    inPem = !PEM_LINE_END_RE.test(line);
+    if (!inPem && !PEM_LINE_BEGIN_RE.test(line)) return line;
+    inPem = nextPemState(inPem, line);
     return "[REDACTED]";
   };
 }
@@ -523,9 +520,7 @@ function pemStateBeforeLine(text, lineCount) {
     const nl = text.indexOf("\n", start);
     if (nl === -1) break;
     const end = nl > start && text.charCodeAt(nl - 1) === 13 ? nl - 1 : nl;
-    const line = text.slice(start, end);
-    if (inPem) { if (PEM_LINE_END_RE.test(line)) inPem = false; }
-    else if (PEM_LINE_BEGIN_RE.test(line)) inPem = !PEM_LINE_END_RE.test(line);
+    inPem = nextPemState(inPem, text.slice(start, end));
     start = nl + 1;
   }
   return inPem;
@@ -599,16 +594,12 @@ async function listSafeEntryNames(dirAbsolute, boundary, external) {
 async function buildMissingReadError(root, requested, absoluteLexical, options) {
   const external = options?.external === true;
   const requestedRel = external ? toPosixPath(absoluteLexical) : (toPosixPath(path.relative(root, absoluteLexical)) || requested);
-  const parentAbsolute = path.dirname(absoluteLexical);
-  const parentExists = Boolean(await realDirectoryInsideRoot(root, parentAbsolute));
-  let nearestAbsolute = parentAbsolute, nearestReal;
-  for (;;) {
-    nearestReal = await realDirectoryInsideRoot(root, nearestAbsolute);
-    if (nearestReal) break;
-    if (path.resolve(nearestAbsolute) === path.resolve(root)) { nearestReal = root; break; }
-    const parent = path.dirname(nearestAbsolute);
-    if (parent === nearestAbsolute) { nearestReal = root; break; }
-    nearestAbsolute = parent;
+  const parentAbsolute = path.dirname(absoluteLexical), parentReal = await realDirectoryInsideRoot(root, parentAbsolute);
+  const parentExists = Boolean(parentReal);
+  let nearestAbsolute = parentAbsolute, nearestReal = parentReal;
+  while (!nearestReal) {
+    if (path.resolve(nearestAbsolute) === path.resolve(root) || path.dirname(nearestAbsolute) === nearestAbsolute) { nearestReal = root; break; }
+    nearestAbsolute = path.dirname(nearestAbsolute); nearestReal = await realDirectoryInsideRoot(root, nearestAbsolute);
   }
   const nearestRel = toPosixPath(path.relative(root, nearestReal));
   let entryNames = [];
