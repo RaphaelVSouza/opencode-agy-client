@@ -3,11 +3,12 @@ import http from "node:http";
 import path from "node:path";
 import { gen, property } from "@anomaly/tear/pbt";
 import { propTest } from "@anomaly/tear/pbt/bun";
-import { editDistance, formatError, hasNonDriveColon, isPathInsideRoot, isSensitiveExternalPath, isSensitiveRelativePath, isSensitiveResource, matchesSensitiveGlobToken, mightContainSecret, scrubDeepValue, scrubSecrets, suggestNames, toPosixPath, trimUtf8, trimUtf8Tail, truncateMiddleUtf8, truncateUtf8, utf8SafePrefixEnd, utf8SafeSuffixStart } from "../src/security.mjs";
+import { editDistance, formatError, hasNonDriveColon, isPathInsideRoot, isSensitiveExternalPath, isSensitiveObjectKey, isSensitiveRelativePath, isSensitiveResource, matchesSensitiveGlobToken, mightContainSensitiveObjectKey, mightContainSecret, scrubDeepValue, scrubSecrets, suggestNames, toPosixPath, trimUtf8, trimUtf8Tail, truncateMiddleUtf8, truncateUtf8, utf8SafePrefixEnd, utf8SafeSuffixStart } from "../src/security.mjs";
 import { deriveSafeShellSavePattern, isUnsafeWorkspacePath } from "../src/session-permissions.js";
 import { requestPinnedTarget } from "../src/code-mode-mcp.mjs";
 import { resolveCodeModeMcpTargets } from "../src/code-mode-config.js";
 import { mcpErrorResult, mcpJsonResult } from "../src/mcp-http.js";
+import { scrubUnknownValueBounded, serializeCappedToolInput } from "../src/session-tools.js";
 
 const REF_SENSITIVE_QUERY_WORDS = new Set(["token", "secret", "password", "passwd", "pwd", "key", "signature", "sig", "credential", "credentials", "auth", "authorization", "apikey", "jwt", "bearer"]);
 const refIsSensitiveQueryName = (name: string) =>
@@ -1789,4 +1790,105 @@ test("mcp result helpers redact secrets without mutating the caller's secrets ar
   secrets.push("gamma-secret");
   expect(mcpErrorResult("failed with gamma-secret", secrets).content[0]!.text).not.toContain("gamma-secret");
   expect(secrets).toEqual(["beta-secret", "alpha-secret-long", "gamma-secret"]);
+});
+
+describe("sensitive object-key redaction in session-tools", () => {
+  const positiveKeys = [
+    "password", "passwd", "pwd", "pass", "db_pass", "passphrase", "secret", "secret_key",
+    "api_secret_key", "db_secret_key", "api_key", "apiKey", "access_key", "private_key",
+    "client_secret", "client_secret_value", "token", "access_token", "refresh_token", "auth_token",
+    "authorization", "proxy-authorization", "proxy_auth", "basic_auth", "auth_code", "x-api-key",
+    "cookie", "set-cookie", "set_cookie_header", "credentials", "bearer", "jwt", "totp", "otp",
+  ] as const;
+  const negativeKeys = [
+    "has_password", "use_cookie", "is_secret", "max_password", "client_key", "session_key",
+    "id_key", "tokenCount", "maxTokens", "passwordPolicy", "keyName", "secretCount", "sort_key",
+    "primary_key", "next_page_token", "page_token", "key", "exit_code", "status_code",
+    "auth_method", "auth_url",
+  ] as const;
+  const parseSerialized = (value: unknown): unknown => JSON.parse(serializeCappedToolInput(value));
+
+  test("isSensitiveObjectKey classifies positive and negative keys and matches the hint precheck", () => {
+    for (const key of positiveKeys) {
+      expect({ key, sensitive: isSensitiveObjectKey(key) }).toEqual({ key, sensitive: true });
+      expect({ key, hint: mightContainSensitiveObjectKey(JSON.stringify({ [key]: "x" })) }).toEqual({ key, hint: true });
+    }
+    for (const key of negativeKeys) {
+      expect({ key, sensitive: isSensitiveObjectKey(key) }).toEqual({ key, sensitive: false });
+    }
+    expect(mightContainSensitiveObjectKey("plain text")).toBe(false);
+  });
+
+  test("redacts values under sensitive object keys in both scrubUnknownValueBounded and serializeCappedToolInput", () => {
+    for (const key of positiveKeys) {
+      const input = { [key]: "super-secret-value" };
+      expect({ key, out: scrubUnknownValueBounded(input) }).toEqual({ key, out: { [key]: "[REDACTED]" } });
+      expect({ key, out: parseSerialized(input) }).toEqual({ key, out: { [key]: "[REDACTED]" } });
+    }
+  });
+
+  test("redacts numeric TOTP and OTP values and nested objects or arrays under sensitive keys", () => {
+    for (const runner of [scrubUnknownValueBounded, parseSerialized]) {
+      expect(runner({ totp: 123456 })).toEqual({ totp: "[REDACTED]" });
+      expect(runner({ otp: 654321 })).toEqual({ otp: "[REDACTED]" });
+      expect(runner({ credentials: { user: "a", secret: "b" }, cookies: ["sid=1"] })).toEqual({
+        credentials: "[REDACTED]",
+        cookies: "[REDACTED]",
+      });
+      expect(runner({ payload: { password: "pw", nested: [{ token: "t" }] } })).toEqual({
+        payload: { password: "[REDACTED]", nested: [{ token: "[REDACTED]" }] },
+      });
+    }
+  });
+
+  test("preserves non-secret keys and value boundary cases", () => {
+    for (const key of negativeKeys) {
+      const input = { [key]: "keep-me" };
+      expect({ key, out: scrubUnknownValueBounded(input) }).toEqual({ key, out: { [key]: "keep-me" } });
+      expect({ key, out: parseSerialized(input) }).toEqual({ key, out: { [key]: "keep-me" } });
+    }
+    for (const value of [null, "", true, false]) {
+      expect(scrubUnknownValueBounded({ password: value })).toEqual({ password: value });
+      expect(parseSerialized({ password: value })).toEqual({ password: value });
+    }
+    const withUndefined = { password: undefined, other: "ok" };
+    expect(scrubUnknownValueBounded(withUndefined)).toEqual({ password: undefined, other: "ok" });
+    expect(parseSerialized(withUndefined)).toEqual({ other: "ok" });
+  });
+
+  test("scrubUnknownValueBounded applies explicit secrets alongside key redaction", () => {
+    const customSecret = "custom-explicit-secret-8e4b";
+    const out = scrubUnknownValueBounded({ password: "anything", note: `value ${customSecret}` }, [customSecret]) as Record<string, unknown>;
+    expect(out).toEqual({ password: "[REDACTED]", note: "value [REDACTED]" });
+    expect(JSON.stringify(out)).not.toContain(customSecret);
+  });
+
+  test("preserves __proto__ as an own property without prototype pollution", () => {
+    const parsed: unknown = JSON.parse('{"__proto__":{"polluted":true},"password":"abc"}');
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("expected JSON object");
+    const input = parsed as Record<string, unknown>;
+    for (const runner of [scrubUnknownValueBounded, parseSerialized]) {
+      const out = runner(input) as Record<string, unknown>;
+      expect(out.password).toBe("[REDACTED]");
+      expect(Object.prototype.hasOwnProperty.call(out, "__proto__")).toBe(true);
+      expect(Object.getPrototypeOf(out)).toBe(Object.prototype);
+      expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+      expect((Object.prototype as Record<string, unknown>).polluted).toBeUndefined();
+      expect(out["__proto__"]).toEqual({ polluted: true });
+    }
+    expect(input.password).toBe("abc");
+  });
+
+  test("serializeCappedToolInput preserves sensitive keys when scrubbing is disabled and still honors maxChars", () => {
+    const payload = { password: "plain-password", api_key: "plain-key", nested: { token: "plain-token" } };
+    expect(JSON.parse(serializeCappedToolInput(payload, { scrub: false }))).toEqual(payload);
+    const cappedInput = { password: "x".repeat(600), note: "y".repeat(600) };
+    const cappedScrubbed = serializeCappedToolInput(cappedInput, { maxChars: 120 });
+    expect(cappedScrubbed.length).toBeLessThanOrEqual(120);
+    expect(cappedScrubbed).not.toContain("x".repeat(20));
+    expect(() => JSON.parse(cappedScrubbed)).not.toThrow();
+    const cappedUnscrubbed = serializeCappedToolInput(cappedInput, { scrub: false, maxChars: 120 });
+    expect(cappedUnscrubbed.length).toBeLessThanOrEqual(120);
+    expect(() => JSON.parse(cappedUnscrubbed)).not.toThrow();
+  });
 });

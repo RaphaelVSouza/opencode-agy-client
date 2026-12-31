@@ -12,6 +12,8 @@ const SAFE_ENV_KEYS_LOWER = new Set([...SAFE_ENV_KEYS].map((k) => k.toLowerCase(
 const SENSITIVE_QUERY_WORDS = new Set(["token", "secret", "password", "passwd", "pwd", "key", "signature", "sig", "credential", "credentials", "auth", "authorization", "apikey", "jwt", "bearer"]);
 const SENSITIVE_QUERY_NAME_CACHE_LIMIT = 2048;
 const sensitiveQueryNameCache = new Map();
+const tokenizeKeyName = (name) =>
+  name.replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2").toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
 const isSensitiveQueryName = (name) => {
   const cached = sensitiveQueryNameCache.get(name);
   if (cached !== undefined) {
@@ -19,11 +21,91 @@ const isSensitiveQueryName = (name) => {
     sensitiveQueryNameCache.set(name, cached);
     return cached;
   }
-  const result = name.replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase().split(/[^a-z0-9]+/).some((w) => SENSITIVE_QUERY_WORDS.has(w));
+  const result = tokenizeKeyName(name).some((w) => SENSITIVE_QUERY_WORDS.has(w));
   if (sensitiveQueryNameCache.size >= SENSITIVE_QUERY_NAME_CACHE_LIMIT) sensitiveQueryNameCache.delete(sensitiveQueryNameCache.keys().next().value);
   sensitiveQueryNameCache.set(name, result);
   return result;
 };
+const SENSITIVE_OBJECT_KEY_SINGLE = new Set([
+  "password", "passwd", "pwd", "pass", "passphrase", "secret", "secrets", "token", "bearer", "jwt", "totp", "otp",
+  "authorization", "cookie", "cookies", "credential", "credentials", "apikey", "accesstoken", "refreshtoken", "idtoken",
+  "authtoken", "clientsecret", "privatekey", "secretkey", "accesskey", "signingkey", "encryptionkey", "masterkey",
+]);
+const SENSITIVE_OBJECT_KEY_PREFIX_GUARD = new Set([
+  "has", "is", "use", "allow", "enable", "enabled", "require", "required", "with", "without",
+  "max", "min", "num", "count", "total", "show", "hide", "check", "verify", "validate",
+]);
+const SENSITIVE_OBJECT_KEY_SUFFIX_GUARD = new Set([
+  "count", "counts", "limit", "max", "min", "length", "size", "name", "names", "id", "ids", "type", "types",
+  "policy", "hint", "path", "file", "dir", "enabled", "required", "present", "exists", "valid", "format", "mode",
+  "method", "provider", "scheme", "algo", "algorithm", "ttl", "expiry", "expires", "timeout", "age", "url", "uri",
+  "endpoint", "host", "domain", "scope", "scopes", "role", "roles", "status", "state", "error", "message", "label",
+  "title", "description", "field", "fields", "prefix", "suffix", "pattern", "regex", "version",
+]);
+const SENSITIVE_OBJECT_KEY_TAILS = new Set([
+  "password", "passwd", "pwd", "pass", "passphrase", "secret", "secrets", "cookie", "cookies", "authorization",
+  "credential", "credentials", "bearer", "jwt", "totp", "otp", "apikey",
+]);
+const NON_SECRET_TOKEN_QUALIFIERS = new Set([
+  "page", "continuation", "cursor", "sync", "resume", "next", "prev", "previous", "cancel", "cancellation", "abort",
+  "input", "output", "prompt", "completion", "cached", "context", "reasoning", "thought", "max", "min", "total",
+  "used", "remaining",
+]);
+const SENSITIVE_CODE_QUALIFIERS = new Set([
+  "auth", "oauth", "authorization", "verification", "recovery", "backup", "mfa", "totp", "otp", "security", "access",
+]);
+const SENSITIVE_KEY_QUALIFIERS = new Set([
+  "api", "secret", "private", "access", "auth", "oauth", "signing", "sign", "encrypt", "encryption", "decrypt",
+  "decryption", "master", "token", "credential", "ssh", "gpg", "pgp", "tls", "ssl", "hmac", "jwt", "aes", "rsa",
+  "ecdsa", "ed25519", "kms", "vault", "webhook", "stripe", "openai", "anthropic", "gemini", "google", "aws", "azure",
+  "gcp", "github", "gitlab", "npm", "hf", "service", "license", "consumer",
+]);
+const SENSITIVE_OBJECT_KEY_HINT_RE = /password|passwd|pwd|pass|token|secret|cookie|authorization|credential|bearer|jwt|totp|otp|auth|key/i;
+const SENSITIVE_OBJECT_KEY_CACHE_LIMIT = 2048;
+const sensitiveObjectKeyCache = new Map();
+
+/**
+ * Returns true when an object key name likely holds a secret value.
+ * @param {string} name
+ * @returns {boolean}
+ */
+export function isSensitiveObjectKey(name) {
+  const cached = sensitiveObjectKeyCache.get(name);
+  if (cached !== undefined) {
+    sensitiveObjectKeyCache.delete(name);
+    sensitiveObjectKeyCache.set(name, cached);
+    return cached;
+  }
+  const tokens = tokenizeKeyName(name);
+  let result = false;
+  if (tokens.length === 1) {
+    result = SENSITIVE_OBJECT_KEY_SINGLE.has(tokens[0]);
+  } else if (tokens.length >= 2) {
+    if (!SENSITIVE_OBJECT_KEY_PREFIX_GUARD.has(tokens[0]) && !SENSITIVE_OBJECT_KEY_SUFFIX_GUARD.has(tokens[tokens.length - 1])) {
+      const last = tokens[tokens.length - 1];
+      const effective = last === "value" || last === "header" ? tokens.slice(0, -1) : tokens;
+      const tail = effective[effective.length - 1];
+      const prev = effective.length >= 2 ? effective[effective.length - 2] : "";
+      if (SENSITIVE_OBJECT_KEY_TAILS.has(tail)) result = true;
+      else if (tail === "token") result = !NON_SECRET_TOKEN_QUALIFIERS.has(prev);
+      else if (tail === "auth") result = true;
+      else if (tail === "code") result = SENSITIVE_CODE_QUALIFIERS.has(prev);
+      else if (tail === "key") result = SENSITIVE_KEY_QUALIFIERS.has(prev);
+    }
+  }
+  if (sensitiveObjectKeyCache.size >= SENSITIVE_OBJECT_KEY_CACHE_LIMIT) sensitiveObjectKeyCache.delete(sensitiveObjectKeyCache.keys().next().value);
+  sensitiveObjectKeyCache.set(name, result);
+  return result;
+}
+
+/**
+ * Fast precheck for whether a serialized payload may contain a sensitive object key.
+ * @param {string} text
+ * @returns {boolean}
+ */
+export function mightContainSensitiveObjectKey(text) {
+  return Boolean(text && SENSITIVE_OBJECT_KEY_HINT_RE.test(text));
+}
 const decodeQueryName = (name) => {
   if (!name.includes("%")) return name;
   try { return decodeURIComponent(name); } catch { return name; }
