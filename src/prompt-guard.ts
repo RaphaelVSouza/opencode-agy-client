@@ -7,7 +7,7 @@ import { scrubSecrets, trimUtf8, truncateMiddleUtf8 } from "./security.mjs";
 export const ACP_PROVIDER_ID = "agy-client";
 export const PLUGIN_ID = "opencode-agy-client";
 export const PLUGIN_VERSION = "0.12.6";
-const DEFAULT_HANDOFF_MAX_CHARS = 64_000;
+export const DEFAULT_HANDOFF_MAX_CHARS = 64_000;
 export const FULL_HANDOFF_MAX_CHARS = 128_000;
 export const MAX_ACP_PROMPT_BYTES = 131_072;
 const DEFAULT_BACKGROUND_RESULT_MAX_BYTES = 32_768;
@@ -37,16 +37,14 @@ interface HistoryGroup extends HistoryCheckpoint { readonly start: number; reado
 type HistorySyncDecision = { readonly kind: "untracked" | "continue" | "changed" } | { readonly kind: "catch-up"; readonly deltaStart: number };
 
 export const defaultContextLimitForModel = (modelID: string): number => ((modelID ?? "").toLowerCase().includes("claude") ? 1_000_000 : 1_048_576);
-const TOS_DISABLED_PATTERN = /disabled in this account for violation of Terms of Service/i;
+const TOS_DISABLED_PATTERN = /disabled in this account for violation of Terms of Service/i, ORCHESTRATOR_MODEL_RE = /orchestrator/i, GLOBAL_BREAKER_RE = /\(code 403\)|PERMISSION_DENIED/i;
+const QUOTA_FAILURE_RE = /\(code 429\)|\b429\b|RESOURCE_EXHAUSTED|NON_RETRYABLE_QUOTA_EXCEEDED|quota[\s_-]*(?:exceeded|exhausted|reached|unavailable)|rate[\s_-]*limit|too\s+many\s+requests|usage\s+limit\s+reached|throttl/i, AUTH_FAILURE_RE = /\b401\b|unauthenticated|unauthorized|invalid\s+(?:gemini\s+)?api\s+key|api[_-]?key[_-]?invalid|gemini_api_key|api\s+key\s+(?:is\s+)?(?:missing|invalid|required)|authentication\s+(?:failed|error|required)|authentication_error|invalid\s+credentials|credentials?\s+(?:expired|invalid)|token\s+(?:expired|invalid)|expired\s+(?:token|credentials|login|session|authentication)|not\s+logged\s+in|login\s+(?:required|expired)|sign[\s-]?in\s+(?:required|again)|please\s+(?:sign|log)\s+in|run\s+\/logout\s+to\s+sign\s+in|sign\s+in\s+with\s+another\s+account|(?:gemini[_\s-]?)?api[_\s-]?key[^\n]{0,40}?\b(?:missing|unset|not\s+set|not\s+configured|required)\b|missing\s+(?:required\s+)?(?:gemini[_\s-]?)?api[_\s-]?key/i;
 export const isTosDisabledError = (message: string): boolean => TOS_DISABLED_PATTERN.test(message);
-export const isGlobalBreakerError = (message: string): boolean => /\(code 403\)|PERMISSION_DENIED/i.test(message) || isTosDisabledError(message);
-export const isQuotaFailureError = (message: string): boolean =>
-  typeof message === "string" && /\(code 429\)|\b429\b|RESOURCE_EXHAUSTED|NON_RETRYABLE_QUOTA_EXCEEDED|quota[\s_-]*(?:exceeded|exhausted|reached|unavailable)|rate[\s_-]*limit|too\s+many\s+requests|usage\s+limit\s+reached|throttl/i.test(message);
+export const isGlobalBreakerError = (message: string): boolean => GLOBAL_BREAKER_RE.test(message) || isTosDisabledError(message);
+export const isQuotaFailureError = (message: string): boolean => typeof message === "string" && QUOTA_FAILURE_RE.test(message);
 /** Identifies 401 authentication and expired-login failures while excluding quota and rate-limit errors. */
-export const isAuthFailureText = (message: string): boolean =>
-  typeof message === "string" && !isQuotaFailureError(message) &&
-  /\b401\b|unauthenticated|unauthorized|invalid\s+(?:gemini\s+)?api\s+key|api[_-]?key[_-]?invalid|gemini_api_key|api\s+key\s+(?:is\s+)?(?:missing|invalid|required)|authentication\s+(?:failed|error|required)|authentication_error|invalid\s+credentials|credentials?\s+(?:expired|invalid)|token\s+(?:expired|invalid)|expired\s+(?:token|credentials|login|session|authentication)|not\s+logged\s+in|login\s+(?:required|expired)|sign[\s-]?in\s+(?:required|again)|please\s+(?:sign|log)\s+in|run\s+\/logout\s+to\s+sign\s+in|sign\s+in\s+with\s+another\s+account/i.test(message);
-export const isOrchestratorModel = (modelID?: string): boolean => typeof modelID === "string" && /orchestrator/i.test(modelID);
+export const isAuthFailureText = (message: string): boolean => typeof message === "string" && !isQuotaFailureError(message) && AUTH_FAILURE_RE.test(message);
+export const isOrchestratorModel = (modelID?: string): boolean => typeof modelID === "string" && ORCHESTRATOR_MODEL_RE.test(modelID);
 export function quotaBucketForModel(modelID: string): QuotaBucket {
   const id = (modelID ?? "").toLowerCase();
   return id.includes("claude") || id.includes("gpt") ? "claude-gpt" : id.includes("gemini") || isOrchestratorModel(id) ? "gemini" : "other";
@@ -55,15 +53,13 @@ export function quotaBucketForModel(modelID: string): QuotaBucket {
 export type QuotaErrorKind = "unavailable" | "allowance" | "burst";
 export interface QuotaErrorClassification { readonly kind: QuotaErrorKind; readonly retrySeconds?: number; }
 
-const VALID_UNITS = [
-  ["d", 86_400], ["h", 3_600], ["m", 60], ["s", 1], ["ms", 0.001],
-] as const;
-const DURATION_UNIT_SECONDS: Readonly<Record<string, { readonly scale: number; readonly group: string }>> = Object.fromEntries([
-  ["day", "d"], ["days", "d"], ["hr", "h"], ["hrs", "h"], ["hour", "h"], ["hours", "h"],
-  ["min", "m"], ["mins", "m"], ["minute", "m"], ["minutes", "m"], ["sec", "s"], ["secs", "s"], ["second", "s"], ["seconds", "s"],
-  ["msec", "ms"], ["msecs", "ms"], ["millisecond", "ms"], ["milliseconds", "ms"],
-  ...VALID_UNITS.map(([g]) => [g, g] as const),
-].map(([k, g]) => [k, { scale: VALID_UNITS.find(([u]) => u === g)![1], group: g }] as const));
+const DURATION_UNIT_SECONDS: Readonly<Record<string, { readonly scale: number; readonly group: string }>> = {
+  day: { scale: 86_400, group: "d" }, days: { scale: 86_400, group: "d" }, d: { scale: 86_400, group: "d" },
+  hr: { scale: 3_600, group: "h" }, hrs: { scale: 3_600, group: "h" }, hour: { scale: 3_600, group: "h" }, hours: { scale: 3_600, group: "h" }, h: { scale: 3_600, group: "h" },
+  min: { scale: 60, group: "m" }, mins: { scale: 60, group: "m" }, minute: { scale: 60, group: "m" }, minutes: { scale: 60, group: "m" }, m: { scale: 60, group: "m" },
+  sec: { scale: 1, group: "s" }, secs: { scale: 1, group: "s" }, second: { scale: 1, group: "s" }, seconds: { scale: 1, group: "s" }, s: { scale: 1, group: "s" },
+  msec: { scale: 0.001, group: "ms" }, msecs: { scale: 0.001, group: "ms" }, millisecond: { scale: 0.001, group: "ms" }, milliseconds: { scale: 0.001, group: "ms" }, ms: { scale: 0.001, group: "ms" },
+};
 
 const DUR_TOK = "\\d+(?:\\.\\d+)?\\s*(?:milliseconds?|msecs?|ms|days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)(?![a-zA-Z])";
 const COMP_DUR = `${DUR_TOK}(?:(?:\\s*,\\s*|\\s+and\\s+|\\s*)${DUR_TOK}){0,4}`;
@@ -83,7 +79,6 @@ const QUOTA_GENERIC_RE = /\bquota\s+(?:exhausted|depleted|exceeded|reached|will\
 function parseDurationFragment(raw: string): number | undefined {
   let total = 0, matched = false;
   const seen = new Set<string>();
-  DURATION_TOKEN_RE.lastIndex = 0;
   for (const m of raw.matchAll(DURATION_TOKEN_RE)) {
     const val = Number(m[1]), info = DURATION_UNIT_SECONDS[m[2].toLowerCase()];
     if (!Number.isFinite(val) || !info) continue;
@@ -96,7 +91,6 @@ function parseDurationFragment(raw: string): number | undefined {
 }
 
 function firstIsoSeconds(re: RegExp, text: string, nowMs: number): number | undefined {
-  re.lastIndex = 0;
   for (const m of text.matchAll(re)) {
     const ts = Date.parse(m[1] ?? "");
     if (Number.isFinite(ts) && ts > nowMs) { const sec = Math.ceil((ts - nowMs) / 1000); if (sec > 0) return sec; }
@@ -105,7 +99,6 @@ function firstIsoSeconds(re: RegExp, text: string, nowMs: number): number | unde
 }
 
 function firstDurationSeconds(re: RegExp, text: string): number | undefined {
-  re.lastIndex = 0;
   for (const m of text.matchAll(re)) { const p = parseDurationFragment(m[1] ?? ""); if (p !== undefined) return p; }
   return undefined;
 }
@@ -113,7 +106,6 @@ function firstDurationSeconds(re: RegExp, text: string): number | undefined {
 /** Parses an explicit retry or quota reset duration (in seconds) from an upstream Google/ACP error message. */
 export function parseQuotaRetrySeconds(text: string, nowMs = Date.now()): number | undefined {
   if (typeof text !== "string" || !text.trim()) return undefined;
-  STRUCTURED_RETRY_DELAY_RE.lastIndex = 0;
   for (const m of text.matchAll(STRUCTURED_RETRY_DELAY_RE)) {
     const raw = m[1]?.trim() ?? "";
     const parsed = raw ? (/[a-zA-Z]/.test(raw) ? parseDurationFragment(raw) : Math.ceil(Number(raw))) : undefined;
@@ -128,11 +120,11 @@ export function parseQuotaRetrySeconds(text: string, nowMs = Date.now()): number
 }
 
 /** Classifies a Google/ACP 429 or quota error into `unavailable`, `allowance`, or `burst`. */
-export function classifyQuotaError(text: string, nowMs = Date.now()): QuotaErrorClassification {
-  const normalized = typeof text === "string" ? text : "", retrySeconds = parseQuotaRetrySeconds(normalized, nowMs);
-  const res = (kind: QuotaErrorKind): QuotaErrorClassification => (retrySeconds !== undefined ? { kind, retrySeconds } : { kind });
+export function classifyQuotaError(text: string, nowMs = Date.now(), retrySeconds?: number | null): QuotaErrorClassification {
+  const normalized = typeof text === "string" ? text : "", parsedRetry = retrySeconds === undefined ? parseQuotaRetrySeconds(normalized, nowMs) : retrySeconds ?? undefined;
+  const res = (kind: QuotaErrorKind): QuotaErrorClassification => (parsedRetry !== undefined ? { kind, retrySeconds: parsedRetry } : { kind });
   if (QUOTA_UNAVAILABLE_RE.test(normalized)) return res("unavailable");
-  if (retrySeconds !== undefined && retrySeconds >= 300) return res("allowance");
+  if (parsedRetry !== undefined && parsedRetry >= 300) return res("allowance");
   if (QUOTA_LONG_RE.test(normalized)) return res("allowance");
   if (QUOTA_BURST_RE.test(normalized)) return res("burst");
   return res(QUOTA_GENERIC_RE.test(normalized) ? "allowance" : "burst");
@@ -154,14 +146,19 @@ const MAX_EMBEDDED_MEDIA_BASE64_CHARS = 28_000_000;
 const MAX_TOTAL_INLINE_MEDIA_BASE64_CHARS = 42_000_000;
 const DATA_B64_RE = /^data:[^;,]*(?:;[^;,=]+=[^;,]+)*;base64,(.*)$/is;
 
-function fileDataToBase64(data: unknown): string | undefined {
-  if (data instanceof Uint8Array) return Buffer.from(data).toString("base64");
+function fileDataToBase64(data: unknown, maxBase64Chars = MAX_EMBEDDED_MEDIA_BASE64_CHARS): string | undefined {
+  const limit = Math.min(MAX_EMBEDDED_MEDIA_BASE64_CHARS, maxBase64Chars);
+  if (limit <= 0) return undefined;
+  if (data instanceof Uint8Array) {
+    if (data.byteLength > Math.floor(limit / 4) * 3) return undefined;
+    return Buffer.from(data).toString("base64");
+  }
   if (typeof data !== "string" || !data) return undefined;
   if (data.startsWith("data:")) {
     const p = DATA_B64_RE.exec(data)?.[1];
-    return p && p.length % 4 === 0 && !/\s/.test(p) && BASE64_RE.test(p) ? p : undefined;
+    return p && p.length <= limit && p.length % 4 === 0 && !/\s/.test(p) && BASE64_RE.test(p) ? p : undefined;
   }
-  if (data.length >= 32 && data.length % 4 === 0 && !/[\s:\\]|^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(data)) {
+  if (data.length >= 32 && data.length <= limit && data.length % 4 === 0 && !/[\s:\\]|^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(data)) {
     return (!data.startsWith("/") || data.startsWith("/9j/")) && BASE64_RE.test(data) ? data : undefined;
   }
   return undefined;
@@ -243,7 +240,7 @@ function transformSubagentBackgroundResults(text: string, capBytes?: number, ann
     let nextBody = body, sid: string | undefined;
     if (capBytes !== undefined && Buffer.byteLength(nextBody, "utf8") > capBytes) {
       sid = sessionID;
-      const marker = `\n... [truncated to ${capBytes} bytes; full output remains in OpenCode child session ${sid || "unknown"}]\n`;
+      const marker = sid ? `\n... [truncated to ${capBytes} bytes; full output remains in OpenCode child session ${sid}]\n` : `\n... [truncated to ${capBytes} bytes]\n`;
       const avail = Math.max(0, capBytes - Buffer.byteLength(marker, "utf8"));
       const idx = nextBody.lastIndexOf(STILL_RUNNING_MARKER);
       if (idx >= 0) {
@@ -258,7 +255,7 @@ function transformSubagentBackgroundResults(text: string, capBytes?: number, ann
       } else nextBody = truncateMiddleUtf8(nextBody, capBytes, marker);
     }
     if (annotateRunning && state === "running" && !nextBody.includes("[STATUS: STILL RUNNING:")) {
-      const sidLabel = (sid ?? sessionID) || "unknown";
+      const resolvedSid = sid ?? sessionID;
       const idx = nextBody.lastIndexOf(STILL_RUNNING_MARKER);
       const lines = idx >= 0
         ? nextBody.slice(idx + STILL_RUNNING_MARKER.length).split(/\r?\n/).map((l) => l.trim()).filter((l) => l && l !== "... [truncated]")
@@ -266,7 +263,10 @@ function transformSubagentBackgroundResults(text: string, capBytes?: number, ann
       const items = lines.slice(0, 3).map((l) => (l.length > 180 ? `${l.slice(0, 177)}...` : l));
       if (lines.length > 3) items.push(`- ... (+${lines.length - 3} more)`);
       const summary = items.length > 0 ? `\n${items.join("\n")}` : "";
-      nextBody = `\n[STATUS: STILL RUNNING: Subagent ${sidLabel} has not finished; background work is still active.${summary}\nWait for a later <background-result kind="subagent" sessionID="${sidLabel}" state="completed"> message before treating this subagent as finished, or call cancel with sessionID "${sidLabel}" if this interim output is already sufficient.]\n\n${nextBody.replace(/^\n+/, "")}`;
+      const notice = resolvedSid
+        ? `\n[STATUS: STILL RUNNING: Subagent ${resolvedSid} has not finished; background work is still active.${summary}\nWait for a later <background-result kind="subagent" sessionID="${resolvedSid}" state="completed"> message before treating this subagent as finished, or call cancel with sessionID "${resolvedSid}" if this interim output is already sufficient.]\n\n`
+        : `\n[STATUS: STILL RUNNING: Subagent has not finished; background work is still active.${summary}\nWait for a completion message before treating this subagent as finished.]\n\n`;
+      nextBody = `${notice}${nextBody.replace(/^\n+/, "")}`;
     }
     return nextBody === body ? full : `<background-result${attrs}>${nextBody}</background-result>`;
   });
@@ -275,10 +275,6 @@ function transformSubagentBackgroundResults(text: string, capBytes?: number, ann
 /** Caps oversized `<background-result kind="subagent">` blocks while preserving child session pointers, trailing conclusions, and any still-running list. */
 export const capSubagentBackgroundResults = (text: string, maxBytes = DEFAULT_BACKGROUND_RESULT_MAX_BYTES): string =>
   transformSubagentBackgroundResults(text, maxBytes);
-
-/** Prepends a top-of-block banner on `state="running"` subagent notifications so active child background work is immediately visible. */
-export const annotateRunningSubagentResults = (text: string): string =>
-  transformSubagentBackgroundResults(text, undefined, true);
 
 const ATTACHED_SKILL_CONTENT_RE = /^\s*<skill_content\b[^>]*>[\s\S]*<\/skill_content>\s*$/i;
 const INLINE_SKILL_CONTENT_RE = /<skill_content\b[^>]*>[\s\S]*?<\/skill_content>/gi;
@@ -305,7 +301,7 @@ export function buildThinPromptBlocks(prompt: readonly any[], options?: { readon
         continue;
       }
       if (part?.type !== "file") continue;
-      const b64 = fileDataToBase64(part.data);
+      const b64 = fileDataToBase64(part.data, MAX_TOTAL_INLINE_MEDIA_BASE64_CHARS - totalInlineMediaBase64Chars);
       const rawMime = typeof part.mediaType === "string" ? part.mediaType.split(";")[0]?.trim().toLowerCase() ?? "" : "";
       const rawUri = typeof part.data === "string" && part.data.startsWith("file://") ? part.data
         : typeof part.url === "string" && part.url.startsWith("file://") ? part.url
@@ -317,7 +313,7 @@ export function buildThinPromptBlocks(prompt: readonly any[], options?: { readon
       } else if (rawMime.startsWith("audio/") && b64 && inlineFits) {
         if (options?.audio === true) { totalInlineMediaBase64Chars += b64.length; msgBlocks.push({ type: "audio", data: b64, mimeType: part.mediaType }); }
         else if (allowEmbedded) { totalInlineMediaBase64Chars += b64.length; msgBlocks.push({ type: "resource", resource: { uri: `file:///${encodeURIComponent(String(part.filename ?? "audio"))}`, mimeType: part.mediaType, blob: b64 } }); }
-        else msgBlocks.push({ type: "text", text: `[Attached file: ${part.filename ?? "file"} (${part.mediaType ?? "unknown"})]` });
+        else msgBlocks.push({ type: "text", text: `[Attached file omitted (unsupported format): ${part.filename ?? "file"} (${part.mediaType ?? "unknown"})]` });
       } else if (rawMime.startsWith("video/") && allowEmbedded && b64 && inlineFits) {
         totalInlineMediaBase64Chars += b64.length;
         msgBlocks.push({ type: "resource", resource: { uri: `file:///${encodeURIComponent(String(part.filename ?? "video"))}`, mimeType: part.mediaType, blob: b64 } });
@@ -329,7 +325,22 @@ export function buildThinPromptBlocks(prompt: readonly any[], options?: { readon
       } else {
         const text = allowEmbedded && isTextLikeMediaType(part.mediaType) ? fileDataToText(part.data) : undefined;
         if (text) msgBlocks.push({ type: "resource", resource: { uri: `file:///${encodeURIComponent(String(part.filename ?? "attachment"))}`, mimeType: part.mediaType, text } });
-        else msgBlocks.push({ type: "text", text: `[Attached file: ${part.filename ?? "file"} (${part.mediaType ?? "unknown"})]` });
+        else {
+          const comma = typeof part.data === "string" && part.data.startsWith("data:") ? part.data.indexOf(",") : -1;
+          const rawB64Len = part.data instanceof Uint8Array
+            ? Math.ceil(part.data.byteLength / 3) * 4
+            : comma !== -1 && part.data.slice(0, comma).includes(";base64")
+              ? part.data.length - comma - 1
+              : typeof part.data === "string" && part.data.length >= 32 && !/[\s:\\]|^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(part.data)
+                ? part.data.length
+                : 0;
+          const isSupportedInline = (allowImage && rawMime.startsWith("image/")) || rawMime.startsWith("audio/") || (allowEmbedded && (rawMime.startsWith("video/") || rawMime === "application/pdf"));
+          const remainingInline = MAX_TOTAL_INLINE_MEDIA_BASE64_CHARS - totalInlineMediaBase64Chars;
+          const reason = (b64 !== undefined && !inlineFits) || (isSupportedInline && rawB64Len > Math.min(MAX_EMBEDDED_MEDIA_BASE64_CHARS, remainingInline))
+            ? "exceeds size limit"
+            : "unsupported format";
+          msgBlocks.push({ type: "text", text: `[Attached file omitted (${reason}): ${part.filename ?? "file"} (${part.mediaType ?? "unknown"})]` });
+        }
       }
     }
     if (deferredSkillBlocks.length > 0) {
@@ -340,27 +351,27 @@ export function buildThinPromptBlocks(prompt: readonly any[], options?: { readon
   return blocks.length > 0 ? blocks : [{ type: "text", text: "Continue." }];
 }
 
+const acpMetaBag = (b: any): boolean => Boolean(b && typeof b === "object" && (ACP_PROVIDER_ID in b || b.acp === true));
 const hasAcpMeta = (obj: any): boolean =>
-  Boolean(obj && typeof obj === "object" && (
-    [obj.providerMetadata, obj.providerOptions, obj.metadata, obj.native].some((b) => b && typeof b === "object" && (ACP_PROVIDER_ID in b || b.acp === true)) ||
-    obj.model?.providerID === ACP_PROVIDER_ID || obj.providerID === ACP_PROVIDER_ID
-  ));
+  Boolean(obj && typeof obj === "object" && (acpMetaBag(obj.providerMetadata) || acpMetaBag(obj.providerOptions) || acpMetaBag(obj.metadata) || acpMetaBag(obj.native) || obj.model?.providerID === ACP_PROVIDER_ID || obj.providerID === ACP_PROVIDER_ID));
 const hasAcpMarker = (msg: any) => msg?.role === "assistant" && (hasAcpMeta(msg) || (Array.isArray(msg.content) && msg.content.some(hasAcpMeta)));
-const isLocalStatusMeta = (h: any) => Boolean(h && typeof h === "object" && (
-  h[ACP_PROVIDER_ID]?.localStatus === true ||
-  h.native?.[ACP_PROVIDER_ID]?.localStatus === true ||
-  h.metadata?.[ACP_PROVIDER_ID]?.localStatus === true ||
-  h.native?.localStatus === true ||
-  (h.providerMetadata?.[ACP_PROVIDER_ID] ?? h.providerOptions?.[ACP_PROVIDER_ID])?.localStatus === true
-));
+const isLocalStatusMeta = (h: any): boolean => {
+  if (!h || typeof h !== "object") return false;
+  for (const b of [h, h.native, h.metadata]) if (b?.[ACP_PROVIDER_ID]?.localStatus === true) return true;
+  if (h.native?.localStatus === true) return true;
+  return (h.providerMetadata?.[ACP_PROVIDER_ID] ?? h.providerOptions?.[ACP_PROVIDER_ID])?.localStatus === true;
+};
 export const isLocalStatusMessage = (msg: any) => isLocalStatusMeta(msg) || (Array.isArray(msg?.content) && msg.content.some((p: any) => isLocalStatusMeta(p) || (p?.type === "compaction" && p?.provider === ACP_PROVIDER_ID)));
 
 export const hasNonAcpAssistantHistory = (prompt: readonly any[]) =>
   prompt.some((m) => m?.role === "assistant" && Array.isArray(m.content) && m.content.length > 0 && !isLocalStatusMessage(m) && !hasAcpMarker(m));
 
 export function extractPriorPromptMessages(prompt: readonly any[]) {
-  const nonSystem = prompt.filter((m) => m?.role !== "system");
-  return nonSystem.slice(0, nonSystem.length - extractTrailingUserMessages(nonSystem).length);
+  let end = prompt.length;
+  while (end > 0 && (prompt[end - 1]?.role === "system" || prompt[end - 1]?.role === "user")) end--;
+  const out: any[] = [];
+  for (let i = 0; i < end; i++) if (prompt[i]?.role !== "system") out.push(prompt[i]);
+  return out;
 }
 
 export function sliceDeltaMessages(priorPrompt: readonly any[], count: number) {
@@ -411,10 +422,11 @@ export const canonicalJson = (value: unknown) => canonicalJsonInner(value, new S
 const canonicalJsonWithoutProviderOptions = (value: unknown) => canonicalJsonInner(value, new Set(), true) ?? "null";
 const sha256Hex = (value: unknown) => createHash("sha256").update(canonicalJson(value)).digest("hex");
 
-const readAcpToolFlags = (part: any): Record<string, unknown> | undefined =>
-  [part?.providerMetadata, part?.providerOptions, part?.metadata, part?.native].map((b) => b?.[ACP_PROVIDER_ID]).find((f) => f && typeof f === "object");
+const acpFlagsFrom = (b: any): Record<string, unknown> | undefined => (b?.[ACP_PROVIDER_ID] && typeof b[ACP_PROVIDER_ID] === "object" ? b[ACP_PROVIDER_ID] : undefined);
+const readAcpToolFlags = (part: any): Record<string, unknown> | undefined => acpFlagsFrom(part?.providerMetadata) ?? acpFlagsFrom(part?.providerOptions) ?? acpFlagsFrom(part?.metadata) ?? acpFlagsFrom(part?.native);
 const toolResultPayload = (part: any) => part?.result ?? part?.output ?? part?.content;
-const isErrorToolResult = (part: any) => ["error", "error-text", "error-json"].includes(toolResultPayload(part)?.type);
+const ERROR_TOOL_RESULT_TYPES = new Set(["error", "error-text", "error-json"]);
+const isErrorToolResult = (part: any) => ERROR_TOOL_RESULT_TYPES.has(toolResultPayload(part)?.type);
 const isAbortedToolResult = (part: any) => {
   const p = toolResultPayload(part), v = p && typeof p === "object" && "value" in p ? p.value : p;
   return Boolean(v && typeof v === "object" && v.error?.type === "aborted");
@@ -451,7 +463,7 @@ function computeVisibleParts(content: unknown): unknown[] {
   for (const part of content) {
     if (typeof part === "string") { textBuf += part; continue; }
     if (!part || typeof part !== "object" || part.type === "reasoning") continue;
-    if (part.type === "text") { textBuf += typeof part.text === "string" ? part.text : typeof part.content === "string" ? part.content : ""; continue; }
+    if (part.type === "text") { textBuf += typeof part.text === "string" ? part.text : ""; continue; }
     flush();
     if (part.type === "file" || part.type === "image") out.push({ type: "file", mediaType: part.mediaType ?? part.mimeType ?? null, filename: part.filename ?? null, data: normalizeFileData(part.data ?? part.file ?? part.url ?? part.source) });
     else if (part.type === "tool-call") out.push({ type: "tool-call", id: part.toolCallId ?? part.id ?? null, name: part.toolName ?? part.name ?? null, input: part.input ?? part.args ?? part.arguments ?? null });
@@ -487,24 +499,62 @@ function visibleMessageParts(msg: any): unknown[] {
   return parts;
 }
 
-const isToolMediaMessage = (msg: any) =>
-  msg?.role === "user" && Array.isArray(msg.content) && msg.content.length >= 2 && msg.content[0]?.type === "text" &&
-  typeof msg.content[0]?.text === "string" && msg.content[0].text.trim().startsWith("Attached media from tool result:") && msg.content.slice(1).every((p: any) => p?.type === "file");
+const isToolMediaMessage = (msg: any) => {
+  const c = msg?.content;
+  if (msg?.role !== "user" || !Array.isArray(c) || c.length < 2 || c[0]?.type !== "text" || typeof c[0]?.text !== "string" || !c[0].text.trim().startsWith("Attached media from tool result:")) return false;
+  for (let i = 1; i < c.length; i++) if (c[i]?.type !== "file") return false; return true;
+};
 
+const CANONICAL_MEMBERS_PREFIX = '{"members":[';
+const canonicalMembersSuffix = (role: HistoryCheckpoint["role"]) => `],"role":${JSON.stringify(role)}}`;
+const framedCanonicalMember = (member: string, separator: boolean) => `${separator ? "," : ""}${member}`;
 const hashSortedCanonicalMembers = (role: HistoryCheckpoint["role"], sortedCanonical: readonly string[]): string => {
-  const hasher = createHash("sha256");
-  hasher.update('{"members":[');
-  for (let i = 0; i < sortedCanonical.length; i++) {
-    if (i > 0) hasher.update(",");
-    hasher.update(sortedCanonical[i]);
+  const hasher = createHash("sha256").update(CANONICAL_MEMBERS_PREFIX);
+  for (let i = 0; i < sortedCanonical.length; i++) hasher.update(framedCanonicalMember(sortedCanonical[i], i > 0));
+  return hasher.update(canonicalMembersSuffix(role)).digest("hex");
+};
+
+const USER_GROUP_MEMBER_COUNTS = new Map<string, number>();
+const MAX_USER_GROUP_MEMBER_COUNTS = 4096;
+const rememberUserGroupMemberCount = (hash: string, count: number): void => {
+  if (count < 1) return;
+  if (!USER_GROUP_MEMBER_COUNTS.has(hash) && USER_GROUP_MEMBER_COUNTS.size >= MAX_USER_GROUP_MEMBER_COUNTS) {
+    const oldest = USER_GROUP_MEMBER_COUNTS.keys().next().value;
+    if (oldest !== undefined) USER_GROUP_MEMBER_COUNTS.delete(oldest);
   }
-  return hasher.update(`],"role":${JSON.stringify(role)}}`).digest("hex");
+  USER_GROUP_MEMBER_COUNTS.set(hash, count);
 };
 
 const groupHash = (role: HistoryCheckpoint["role"], members: readonly unknown[]): string => {
   const sortedCanonical = members.map((member) => canonicalParts(member as unknown[])).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-  return hashSortedCanonicalMembers(role, sortedCanonical);
+  const hash = hashSortedCanonicalMembers(role, sortedCanonical);
+  if (role === "user") rememberUserGroupMemberCount(hash, members.length);
+  return hash;
 };
+
+class SortedUserGroupHasher {
+  private readonly sorted: string[] = [];
+  private readonly states: ReturnType<typeof createHash>[] = [createHash("sha256").update(CANONICAL_MEMBERS_PREFIX)];
+
+  add(canonical: string): string {
+    let lo = 0, hi = this.sorted.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (this.sorted[mid] < canonical) lo = mid + 1;
+      else hi = mid;
+    }
+    this.sorted.splice(lo, 0, canonical);
+    let hasher = this.states[lo].copy();
+    hasher.update(framedCanonicalMember(canonical, lo > 0));
+    this.states[lo + 1] = hasher;
+    for (let i = lo + 1; i < this.sorted.length; i++) {
+      hasher = this.states[i].copy();
+      hasher.update(framedCanonicalMember(this.sorted[i], true));
+      this.states[i + 1] = hasher;
+    }
+    return hasher.copy().update(canonicalMembersSuffix("user")).digest("hex");
+  }
+}
 
 const isSkippedHistoryMsg = (msg: any) =>
   !msg || typeof msg !== "object" || (msg.role !== "user" && msg.role !== "assistant" && msg.role !== "tool") || isLocalStatusMessage(msg);
@@ -526,40 +576,66 @@ export function fingerprintPromptGroups(prompt: readonly any[], prefix: readonly
       continue;
     }
     if (role === "user") {
-      const start = i, members: unknown[][] | undefined = prefix[groups.length]?.role === "user" ? undefined : [parts];
-      let end = ++i, hash = "";
-      const checkPrefix = members === undefined ? prefix[groups.length] : undefined;
-      const sortedCanonical: string[] = [];
-      let matchedPrefix = false;
-      if (checkPrefix) {
-        sortedCanonical.push(canonicalParts(parts));
-        hash = hashSortedCanonicalMembers("user", sortedCanonical);
-        matchedPrefix = checkPrefix.hash === hash;
-      }
-      while (!matchedPrefix && i < prompt.length) {
-        const cur = prompt[i];
-        if (isSkippedHistoryMsg(cur)) { i++; continue; }
-        if (cur.role !== "user" || isToolMediaMessage(cur)) break;
-        const cp = visibleMessageParts(cur);
-        if (cp.length === 0) { i++; continue; }
-        end = ++i;
-        if (checkPrefix) {
-          const canonical = canonicalParts(cp);
-          let lo = 0, hi = sortedCanonical.length;
-          while (lo < hi) {
-            const mid = (lo + hi) >>> 1;
-            if (sortedCanonical[mid] < canonical) lo = mid + 1;
-            else hi = mid;
+      const start = i, checkPrefix = prefix[groups.length]?.role === "user" ? prefix[groups.length] : undefined;
+      const userMembers: unknown[][] = [parts];
+      let end = ++i, hash = "", matchedPrefix = false;
+      const ends = [end];
+      const collectUserMembers = (limit = Infinity): void => {
+        while (userMembers.length < limit && i < prompt.length) {
+          const cur = prompt[i];
+          if (isSkippedHistoryMsg(cur)) { i++; continue; }
+          if (cur.role !== "user" || isToolMediaMessage(cur)) break;
+          const cp = visibleMessageParts(cur);
+          if (cp.length === 0) { i++; continue; }
+          end = ++i;
+          userMembers.push(cp);
+          ends.push(end);
+        }
+      };
+      if (!checkPrefix) {
+        collectUserMembers();
+        hash = groupHash("user", userMembers);
+      } else {
+        const knownCount = USER_GROUP_MEMBER_COUNTS.get(checkPrefix.hash);
+        if (knownCount === undefined || knownCount === 1) {
+          hash = groupHash("user", userMembers);
+          matchedPrefix = checkPrefix.hash === hash;
+        }
+        if (!matchedPrefix && knownCount !== undefined) {
+          if (knownCount > 1) {
+            collectUserMembers(knownCount);
+            if (userMembers.length === knownCount) {
+              hash = groupHash("user", userMembers);
+              matchedPrefix = checkPrefix.hash === hash;
+            }
           }
-          sortedCanonical.splice(lo, 0, canonical);
-          hash = hashSortedCanonicalMembers("user", sortedCanonical);
-          if (checkPrefix.hash === hash) break;
-        } else {
-          members!.push(cp);
+          if (!matchedPrefix) {
+            collectUserMembers();
+            hash = groupHash("user", userMembers);
+          }
+        } else if (!matchedPrefix) {
+          collectUserMembers();
+          if (userMembers.length > 1) {
+            hash = groupHash("user", userMembers);
+            if (checkPrefix.hash !== hash) {
+              const sortedHasher = new SortedUserGroupHasher();
+              for (let j = 0; j < userMembers.length - 1; j++) {
+                const candidate = sortedHasher.add(canonicalParts(userMembers[j]));
+                if (j === 0) continue;
+                if (candidate === checkPrefix.hash) {
+                  rememberUserGroupMemberCount(candidate, j + 1);
+                  hash = candidate;
+                  end = ends[j];
+                  i = ends[j];
+                  matchedPrefix = true;
+                  break;
+                }
+              }
+            }
+          }
         }
       }
-      if (!checkPrefix) hash = groupHash("user", members!);
-      groups.push({ hash, role: "user", start, end, members: members ?? [] });
+      groups.push({ hash, role: "user", start, end, members: userMembers });
       continue;
     }
     groups.push({ hash: groupHash(role, [parts]), role, start: i, end: ++i, members: [parts] });
@@ -700,6 +776,8 @@ function hasUnsafeInterruptedToolCalls(messages: readonly any[]): boolean {
   return false;
 }
 
+export const posInt = (v: unknown): number => (typeof v === "number" && Number.isFinite(v) && v > 0 ? Math.trunc(v) : 0);
+
 /** Decides whether live ACP history matches persisted checkpoints or needs delta catch-up. */
 export function decideHistorySync(
   priorPrompt: readonly any[],
@@ -707,7 +785,6 @@ export function decideHistorySync(
   options?: { readonly interrupted?: boolean; readonly prefixCount?: number; readonly prefixDigest?: string; readonly prefixMessages?: number; readonly groups?: readonly HistoryGroup[]; readonly fullGroups?: readonly HistoryGroup[] },
 ): HistorySyncDecision {
   if (!Array.isArray(saved) || saved.length === 0) return { kind: "untracked" };
-  const posInt = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v > 0 ? Math.trunc(v) : 0);
   const summarized = posInt(options?.prefixCount) > 0, prefixMessages = posInt(options?.prefixMessages);
   let groupOffset = 0;
   if (summarized) {
@@ -764,20 +841,15 @@ export function capHistoryWindowAtToolBoundary(prompt: readonly any[], window: P
   return buildHistoryCheckpointWindow(prompt.slice(0, safe.start), { savedPrefix, groups: groups.slice(0, safe.matchedGroups) });
 }
 
-const truncateHandoff = (text: string, maxLen: number) => {
-  if (maxLen <= 0) return "";
-  if (text.length <= maxLen) return text;
-  const suf = "... [truncated]";
-  return maxLen <= suf.length ? text.slice(0, maxLen) : `${text.slice(0, maxLen - suf.length)}${suf}`;
-};
-const truncateHandoffUtf8 = (text: string, maxBytes: number): string => {
-  if (maxBytes <= 0) return "";
-  if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
-  const suf = "... [truncated]";
-  const sufBytes = Buffer.byteLength(suf, "utf8");
-  return maxBytes <= sufBytes ? trimUtf8(text, maxBytes) : `${trimUtf8(text, maxBytes - sufBytes)}${suf}`;
-};
-const truncateWithCount = (raw: string, maxLen: number) => raw.length <= maxLen ? raw : `${raw.slice(0, maxLen)}\n... [truncated ${raw.length - maxLen} chars]`;
+const HANDOFF_TRUNC_SUFFIX = "... [truncated]";
+const truncateWithSuffix = (text: string, max: number, suffix: string, measure: (s: string) => number, trim: (s: string, n: number) => string, reserve = true): string =>
+  measure(text) <= max ? text
+    : reserve && max <= 0 ? ""
+      : reserve && max <= measure(suffix) ? trim(text, max)
+        : `${trim(text, reserve ? max - measure(suffix) : max)}${suffix}`;
+const truncateHandoff = (text: string, maxLen: number) => truncateWithSuffix(text, maxLen, HANDOFF_TRUNC_SUFFIX, (s) => s.length, (s, n) => s.slice(0, n));
+const truncateHandoffUtf8 = (text: string, maxBytes: number): string => truncateWithSuffix(text, maxBytes, HANDOFF_TRUNC_SUFFIX, (s) => Buffer.byteLength(s, "utf8"), trimUtf8);
+const truncateWithCount = (raw: string, maxLen: number) => truncateWithSuffix(raw, maxLen, `\n... [truncated ${raw.length - maxLen} chars]`, (s) => s.length, (s, n) => s.slice(0, n), false);
 const stringifyCompact = (v: unknown, maxLen = 2000) => truncateWithCount(typeof v === "string" ? v : JSON.stringify(v) ?? String(v), maxLen);
 function summarizeToolResultValue(result: any, maxLen = 6000): string {
   if (!result || typeof result !== "object") return stringifyCompact(result, maxLen);
@@ -1027,7 +1099,7 @@ export function sanitizeForNonAcpModel(messages: any[]): void {
     });
     if (!changed) return undefined;
     const merged = mergeAdjacentTextParts(next);
-    return merged.length > 0 ? merged : [{ type: "text", text: "[Antigravity turn completed]" }];
+    return merged.length > 0 ? merged : [{ type: "text", text: "[Prior Antigravity turn]" }];
   });
 }
 

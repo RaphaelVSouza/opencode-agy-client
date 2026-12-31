@@ -3,14 +3,15 @@ import type { Integration, Provider } from "@opencode/plugin";
 import type { RpcCallContext, RpcRegistration } from "@opencode/plugin/promise/rpc";
 import type { AcpDiscoveredModel } from "./acp-client.js";
 import { SubagentBroker } from "./subagent-broker.js";
-import { abortError, clearAgyQuotaCache, fetchAgyQuotaStructured, formatAgyQuotaBuckets, getLastSeenAgyQuotaAsync, isAbortError, resolveAgyBinaryDiagnosticAsync, scrubSecrets } from "./binary.js";
+import { abortError, clearAgyQuotaCache, fetchAgyQuotaStructured, formatAgyQuotaBuckets, getLastSeenAgyQuotaAsync, isAbortError, resolveAgyBinaryDiagnosticAsync, scrubSecrets, type AgyQuotaSnapshot } from "./binary.js";
 import { isGeneratedQuotaBridgeToken, isValidQuotaBridgeToken, parseEnvQuotaBridgePort, QUOTA_BRIDGE_PORT_ENV, QUOTA_BRIDGE_TOKEN_ENV, startAgyQuotaBridge, toQuotaV1Payload, type AgyQuotaBridgeHandle } from "./quota-bridge.js";
 import { CODE_MODE_PLUGIN_TOOL_TARGET } from "./code-mode-config.js";
 import { setBoundedMapEntry } from "./mcp-http.js";
 import { ACP_PROVIDER_ID, defaultContextLimitForModel, extractCompactionCheckpointText, flagAcpToolErrors, PLUGIN_ID, sanitizeForAcpModel, sanitizeForNonAcpModel, summarizeTitleFromMessages } from "./prompt-guard.js";
 import { AgySessionBridge, clearReloadHandoverForLocation, extractOpenCodeDate, extractOpenCodeInstructionsAsync, handoverLocationKey, isTempDirectory, resolveAgentSystem, writeAcpTurnContext } from "./session-bridge.js";
+import { scrubErrorMessage } from "./session-errors.js";
 import { extractOpenCodeSkillEntries } from "./skill-bridge.js";
-import { AgyRpc, type AgyBlockState, type AgyResetSettingsInput, type AgySettingsSnapshot, type AgyUpdateSettingsInput } from "./rpc.js";
+import { AgyRpc, type AgyBlockState, type AgyResetSettingsInput, type AgySettingsErrorCode, type AgySettingsSnapshot, type AgyUpdateSettingsInput } from "./rpc.js";
 import {
   applyPatchToOverrides, applyResetToOverrides, areStoredOverridesEqual, buildAvailableMcpServers, createSettingsMutationQueue,
   diffEffectiveSettings, hasLegacyPluginOptions, importLegacyPluginOptions, mergeEffectiveSettings, mergeImportedOverrides,
@@ -72,23 +73,25 @@ const extractProviderID = (model: unknown): string | undefined => {
 const isLocalCommandReportMessage = (msg: any) => msg?.role === "user" && Boolean(msg?.metadata?.[ACP_PROVIDER_ID]?.localStatus);
 const isNativeCompactedCheckpointMessage = (msg: any): boolean =>
   msg?.role === "user" && msg?.metadata?.[ACP_PROVIDER_ID]?.nativeCompacted === true && !msg?.metadata?.[ACP_PROVIDER_ID]?.compactionSkipped;
-const extractLatestCompactionSummary = (messages: unknown): string | undefined => {
-  if (!Array.isArray(messages)) return undefined;
-  for (let i = messages.length - 1; i >= 0; i--) {
-    if (!isNativeCompactedCheckpointMessage(messages[i])) continue;
-    const summary = extractCompactionCheckpointText(messages[i]);
-    if (summary) return summary;
+const prepareInboundMessages = (input: any, extractSummary: boolean): { readonly summary?: string; readonly stripped: boolean } => {
+  const messages = input?.messages;
+  if (!Array.isArray(messages)) return { stripped: false };
+  let summary: string | undefined, hasLocalReports = false;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const msg = messages[i];
+    if (extractSummary && summary === undefined && isNativeCompactedCheckpointMessage(msg)) {
+      const text = extractCompactionCheckpointText(msg);
+      if (text) summary = text;
+    }
+    if (!hasLocalReports && isLocalCommandReportMessage(msg)) hasLocalReports = true;
+    if (hasLocalReports && (summary !== undefined || !extractSummary)) break;
   }
-  return undefined;
-};
-const stripLocalReports = (input: any): boolean => {
-  if (!Array.isArray(input?.messages) || !input.messages.some(isLocalCommandReportMessage)) return false;
-  input.messages = input.messages.filter((m: any) => !isLocalCommandReportMessage(m));
-  return true;
+  if (hasLocalReports) input.messages = messages.filter((m: any) => !isLocalCommandReportMessage(m));
+  return { summary, stripped: input.messages !== messages };
 };
 const extractCommandArgs = (input: any): string =>
   typeof input?.prompt?.text === "string" ? input.prompt.text : typeof input?.text === "string" ? input.text : typeof input?.arguments === "string" ? input.arguments : "";
-const errStr = (err: unknown) => scrubSecrets(err instanceof Error ? err.message : String(err));
+const errStr = (err: unknown) => scrubErrorMessage(err);
 const optionalAsync = async <T>(fn: () => T | Promise<T>): Promise<T | undefined> => {
   try { return await fn(); } catch { return undefined; }
 };
@@ -110,18 +113,7 @@ export default Plugin.define({
     const [rawStoredOverrides, migratedMarker] = await Promise.all([
       ctx.storage.get(SETTINGS_STORAGE_KEY),
       ctx.storage.get(SETTINGS_MIGRATED_STORAGE_KEY),
-    ]).catch(() => { throw new Error("Could not load saved Antigravity settings."); });
-    const codeModeDisabledByConfig = rawOpts.codeMode === false || rawOpts.codeMode?.enabled === false;
-    const forwardingDisabledByConfig = rawOpts.mcpForward === false || rawOpts.mcpForward?.enabled === false;
-    const hasConfigRestrictions = codeModeDisabledByConfig || forwardingDisabledByConfig;
-    const resolveEffectiveSettings = (overrides: StoredSettingsOverrides, port?: number) => {
-      const settings = mergeEffectiveSettings(overrides, port);
-      return {
-        ...settings,
-        codeMode: { ...settings.codeMode, enabled: settings.codeMode.enabled && !codeModeDisabledByConfig },
-        mcpForward: { ...settings.mcpForward, enabled: settings.mcpForward.enabled && !forwardingDisabledByConfig },
-      };
-    };
+    ]).catch((cause: unknown) => { throw new Error("Could not load saved Antigravity settings.", { cause }); });
     let storedOverrides: StoredSettingsOverrides = sanitizeStoredOverrides(rawStoredOverrides);
     const legacyPresent = hasLegacyPluginOptions(rawOpts);
     let legacyOptionsNotice: string | undefined;
@@ -131,20 +123,12 @@ export default Plugin.define({
       const merged = mergeImportedOverrides(storedOverrides, imported);
       if (Object.keys(merged).length > 0) { storedOverrides = merged; await ctx.storage.set(SETTINGS_STORAGE_KEY, merged as any); }
       await ctx.storage.set(SETTINGS_MIGRATED_STORAGE_KEY, { migratedAt: Date.now(), version: 1 } as any);
-      legacyOptionsNotice = hasConfigRestrictions
-        ? "Options from opencode.json(c) were imported into Antigravity Settings."
-        : "Options from opencode.json(c) were imported into Antigravity Settings. You can remove that options block.";
+      legacyOptionsNotice = "Options from opencode.json(c) were imported into Antigravity Settings. Open Antigravity Settings (Command Palette -> Antigravity: Settings) to manage them, and remove that options block from opencode.json(c).";
       legacyWarnings.push(...warnings);
     } else if (legacyPresent) {
-      legacyOptionsNotice = hasConfigRestrictions
-        ? "Use Antigravity Settings for options already imported from opencode.json(c)."
-        : "OpenCode no longer reads Antigravity options from opencode.json(c). Use Antigravity Settings and remove that block.";
+      legacyOptionsNotice = "Antigravity no longer reads options from opencode.json(c). Manage them in Antigravity Settings (Command Palette -> Antigravity: Settings) and remove that options block.";
     }
-    if (hasConfigRestrictions) {
-      const disabled = [codeModeDisabledByConfig && "Code Mode", forwardingDisabledByConfig && "MCP forwarding"].filter(Boolean).join(" and ");
-      legacyOptionsNotice = `${legacyOptionsNotice} The configuration keeps ${disabled} off.`;
-    }
-    let effectiveSettings = resolveEffectiveSettings(storedOverrides, envQuotaPort()), settingsUpdatedAt = Date.now();
+    let effectiveSettings = mergeEffectiveSettings(storedOverrides, envQuotaPort()), settingsUpdatedAt = Date.now();
     const binaryDiagnosticPromise = resolveAgyBinaryDiagnosticAsync().catch(() => undefined);
     let stopped = false, bridgeReady = false, bridgeRef: AgySessionBridge | undefined, openCodeMcpServers: ReadonlyArray<readonly [string, any]> = [];
     let websearchDisabled = false, todoToolEnabled = false;
@@ -167,13 +151,14 @@ export default Plugin.define({
         resolveSessionProviderID, checkAgyModelBlocked: (modelID) => bridgeRef?.getModelBlockReason(modelID),
         getChildAcpSessionID: (sessionID) => bridgeRef?.getAcpSessionId(sessionID), getChildAcpSessionIDs: (sessionID) => bridgeRef?.getAcpSessionIds(sessionID),
       });
-    } catch (err) { subagentWarning = err instanceof Error ? err.message : String(err); }
+    } catch (err) { subagentWarning = scrubSecrets(err instanceof Error ? err.message : String(err)); }
 
     let rpcRegistration: RpcRegistration<typeof AgyRpc> | undefined;
     const quotaEntry = (e: { readonly name: string; readonly percentRemaining: number; readonly label: string; readonly resetTimeIso?: string }) => ({ name: e.name, percentRemaining: e.percentRemaining, label: e.label, ...(e.resetTimeIso !== undefined ? { resetTimeIso: e.resetTimeIso } : {}) });
     const mapQuotaEntries = (buckets: Parameters<typeof toQuotaV1Payload>[0]) => toQuotaV1Payload(buckets).entries.map(quotaEntry);
     const emitQuotaUpdated = (entries: readonly Parameters<typeof quotaEntry>[0][], text: string, updatedAt = Date.now()) =>
-      rpcRegistration?.events.emit("quota_updated", { count: entries.length, text, updatedAt, entries: entries.map(quotaEntry) }).catch(() => {}) ?? Promise.resolve();
+      rpcRegistration?.events.emit("quota_updated", { count: entries.length, text, updatedAt, entries }).catch(() => {}) ?? Promise.resolve();
+    const emitQuotaSnapshot = (snap: AgyQuotaSnapshot, updatedAt?: number) => { const text = snap.text ?? formatAgyQuotaBuckets(snap.buckets), entries = mapQuotaEntries(snap.buckets); return { text, entries, emitted: emitQuotaUpdated(entries, text, updatedAt) }; };
 
     const bridgeConfig = () => ({ authMethod: effectiveSettings.authMethod || undefined, codeMode: toBridgeCodeModeOptions(effectiveSettings), mcpForward: toBridgeMcpForwardOptions(effectiveSettings), skills: effectiveSettings.skills, worktrees: effectiveSettings.worktrees });
     const bridge = new AgySessionBridge(ctx, ctx.location.directory, {
@@ -192,9 +177,7 @@ export default Plugin.define({
           forceRefresh: true,
           signal: input.signal,
         });
-        const text = snap.text ?? formatAgyQuotaBuckets(snap.buckets);
-        const entries = mapQuotaEntries(snap.buckets);
-        void emitQuotaUpdated(entries, text).catch(() => {});
+        void emitQuotaSnapshot(snap).emitted.catch(() => {});
         return snap;
       },
     });
@@ -229,7 +212,7 @@ export default Plugin.define({
           getAuthMethod: () => effectiveSettings.authMethod || undefined,
           resolveAuth: async () => { const a = await bridge.resolveAuth(); return { authMethod: a.method, apiKey: a.apiKey, identity: a.identity }; },
           getQuotaPauseReason: (id) => bridge.checkGlobalBlockReason(id),
-          onQuotaFetched: ({ entries, text, updatedAt }) => emitQuotaUpdated(entries, text, updatedAt),
+          onQuotaFetched: ({ entries, text, updatedAt }) => emitQuotaUpdated(entries.map(quotaEntry), text, updatedAt),
           onQuotaError: (err, auth) => { bridge.recordUsageFailure(err, { authMethod: auth.authMethod ?? (effectiveSettings.authMethod || undefined), apiKey: auth.apiKey, identity: auth.identity }); },
           port: desiredPort, token: desiredTok,
         });
@@ -242,14 +225,17 @@ export default Plugin.define({
       }
     };
     let quotaBridgeStartupPromise: Promise<void> | undefined = reconcileQuotaBridge({ recordStartupWarning: true }).catch((err) => { bridge.addStartupWarning("quota bridge", errStr(err)); }).finally(() => { quotaBridgeStartupPromise = undefined; });
+    const awaitQuotaBridgeStartup = async (signal?: AbortSignal) => { if (signal?.aborted) throw abortError(signal); if (quotaBridgeStartupPromise) await quotaBridgeStartupPromise.catch(() => {}); if (signal?.aborted) throw abortError(signal); };
 
     let providerFallbackEnabled = false;
     const settingsMutationQueue = createSettingsMutationQueue();
-    const buildCurrentSettingsSnapshot = async (signal?: AbortSignal, opts?: { readonly skipDuplicateRefresh?: boolean }): Promise<AgySettingsSnapshot> => {
-      if (signal?.aborted) throw abortError(signal);
-      if (quotaBridgeStartupPromise) await quotaBridgeStartupPromise.catch(() => {});
-      if (signal?.aborted) throw abortError(signal);
-      const extTok = externalEnvQuotaToken(), extPort = envQuotaPort();
+    const buildCurrentSettingsSnapshot = async (
+      signal?: AbortSignal,
+      opts?: { readonly skipDuplicateRefresh?: boolean; readonly precomputed?: Pick<AgySettingsSnapshot, "effective" | "overrides" | "quotaBridgeToken" | "quotaBridgePort"> },
+    ): Promise<AgySettingsSnapshot> => {
+      await awaitQuotaBridgeStartup(signal);
+      const precomputed = opts?.precomputed;
+      const extTok = precomputed ? undefined : externalEnvQuotaToken(), extPort = precomputed ? undefined : envQuotaPort();
       const [liveList, liveTools, duplicateConnectionsNotice] = await Promise.all([
         ctx.mcp.list(undefined, signal ? { signal } : undefined).catch(() => undefined),
         ctx.tool?.list?.().catch(() => []) ?? Promise.resolve([]),
@@ -261,11 +247,14 @@ export default Plugin.define({
         .filter((tool: any) => tool?.options?.codemode !== false && typeof tool?.options?.namespace === "string" && tool.options.namespace.trim())
         .map((tool: any) => tool.options.namespace.trim()).filter((ns: string) => ns !== CODE_MODE_PLUGIN_TOOL_TARGET))];
       if (signal?.aborted) throw abortError(signal);
-      return {
-        effective: resolveEffectiveSettings(storedOverrides, extPort),
+      const base = precomputed ?? {
+        effective: mergeEffectiveSettings(storedOverrides, extPort),
         overrides: toPublicOverrides(storedOverrides),
         quotaBridgeToken: resolveQuotaBridgeTokenState(storedOverrides, extTok).info,
         quotaBridgePort: resolveQuotaBridgePortState(storedOverrides, extPort).info,
+      };
+      return {
+        ...base,
         ...(legacyOptionsNotice ? { legacyOptionsNotice } : {}),
         ...(duplicateConnectionsNotice ? { duplicateConnectionsNotice } : {}),
         availableMcpServers: buildAvailableMcpServers(openCodeMcpServers, liveList, liveToolNamespaces),
@@ -295,7 +284,7 @@ export default Plugin.define({
       const auth = await bridge.resolveAuth().catch(() => undefined);
       const block = await bridge.checkGlobalBlockState(auth?.identity).catch(() => ({ kind: "none" as const }));
       if (options?.signal?.aborted) throw abortError(options.signal);
-      if (block.kind !== "none") return { ok: false as const, blocked: true as const, block, message: block.message ?? "Antigravity quota check is paused." };
+      if (block.kind !== "none") return { ok: false as const, blocked: true as const, block, message: block.message ?? "Antigravity quota checks are paused during cooldown. Wait for the cooldown to end, or run /agy-status." };
       const authMethod = auth?.method ?? (effectiveSettings.authMethod || undefined);
       const force = options?.force === true;
       const lastSeen = await getLastSeenAgyQuotaAsync({ authMethod, apiKey: auth?.apiKey });
@@ -318,9 +307,8 @@ export default Plugin.define({
         if (!auth?.identity || !currentIdentity || auth.identity === currentIdentity) {
           bridge.reconcileCooldownsFromQuota(snap.buckets, { fetchedAtMs: snap.fetchedAtMs ?? Date.now() });
         }
-        const text = snap.text ?? formatAgyQuotaBuckets(snap.buckets);
-        const entries = mapQuotaEntries(snap.buckets);
-        await emitQuotaUpdated(entries, text);
+        const { text, entries, emitted } = emitQuotaSnapshot(snap);
+        await emitted;
         return { ok: true as const, text, entries };
       } catch (err) {
         if (options?.signal?.aborted || isAbortError(err)) throw err;
@@ -341,46 +329,61 @@ export default Plugin.define({
     };
 
     type SettingsMutationRpcContext = RpcCallContext<typeof AgyRpc["methods"]["updateSettings" | "resetSettings"]>;
-    const settingsDisposingError = (rpcCtx: SettingsMutationRpcContext) => rpcCtx.error("settings_error", "Plugin is disposing.", { message: "Plugin is disposing.", code: "storage_failed" });
+    const settingsError = (rpcCtx: SettingsMutationRpcContext, message: string, code: AgySettingsErrorCode) => rpcCtx.error("settings_error", message, { message, code });
+    const settingsDisposingError = (rpcCtx: SettingsMutationRpcContext) => settingsError(rpcCtx, "Antigravity plugin is shutting down. Try again after reload.", "storage_failed");
     const runSettingsMutation = async (rpcCtx: SettingsMutationRpcContext, computeNext: (cur: StoredSettingsOverrides) => OverridesMutationResult) => {
       if (rpcCtx?.signal?.aborted) throw abortError(rpcCtx.signal);
       if (stopped) {
         const applied = computeNext(storedOverrides);
-        if (applied.ok === false) return rpcCtx.error("settings_error", applied.message, { message: applied.message, code: applied.code });
+        if (applied.ok === false) return settingsError(rpcCtx, applied.message, applied.code);
         return settingsDisposingError(rpcCtx);
       }
       return settingsMutationQueue.enqueue(async () => {
         if (rpcCtx?.signal?.aborted) throw abortError(rpcCtx.signal);
         const applied = computeNext(storedOverrides);
-        if (applied.ok === false) return rpcCtx.error("settings_error", applied.message, { message: applied.message, code: applied.code });
+        if (applied.ok === false) return settingsError(rpcCtx, applied.message, applied.code);
         if (stopped) return settingsDisposingError(rpcCtx);
         try {
           const extTok = externalEnvQuotaToken(), extPort = envQuotaPort();
           const prevTok = resolveQuotaBridgeTokenState(storedOverrides, extTok).effectiveToken;
-          const nextOv = applied.next, nextEff = resolveEffectiveSettings(nextOv, extPort);
-          const nextTok = resolveQuotaBridgeTokenState(nextOv, extTok).effectiveToken;
-          const changedKeys = diffEffectiveSettings(effectiveSettings, nextEff, prevTok, nextTok);
+          const nextOv = applied.next, nextEff = mergeEffectiveSettings(nextOv, extPort);
+          const nextTokenState = resolveQuotaBridgeTokenState(nextOv, extTok);
+          const nextPortInfo = resolveQuotaBridgePortState(nextOv, extPort).info;
+          const changedKeys = diffEffectiveSettings(effectiveSettings, nextEff, prevTok, nextTokenState.effectiveToken);
           const snapshotChanged = changedKeys.length > 0 || !areStoredOverridesEqual(storedOverrides, nextOv);
-          if (Object.keys(nextOv).length === 0) await ctx.storage.remove(SETTINGS_STORAGE_KEY);
-          else await ctx.storage.set(SETTINGS_STORAGE_KEY, nextOv as any);
+          const authMethodChanged = changedKeys.includes("authMethod");
+          if (snapshotChanged) {
+            if (Object.keys(nextOv).length === 0) await ctx.storage.remove(SETTINGS_STORAGE_KEY);
+            else {
+              // SAFETY: StoredSettingsOverrides is a JSON-serializable override record accepted by ctx.storage.set.
+              await ctx.storage.set(SETTINGS_STORAGE_KEY, nextOv as any);
+            }
+          }
           if (stopped) return settingsDisposingError(rpcCtx);
           storedOverrides = nextOv; effectiveSettings = nextEff;
           if (snapshotChanged) settingsUpdatedAt = Date.now();
           const requiresRefresh = changedKeys.some((k) => REFRESH_REQUIRED_SETTING_KEYS.has(k));
           if (requiresRefresh) await bridge.updateRuntimeConfig(bridgeConfig());
-          bridge.invalidateAuthCache();
-          if (!stopped && changedKeys.includes("authMethod")) await reconcileProviderAuthActivation({ refreshCredentials: true });
+          if (authMethodChanged) bridge.invalidateAuthCache();
+          if (!stopped && authMethodChanged) await reconcileProviderAuthActivation({ refreshCredentials: true });
           if (changedKeys.some((k) => k === "quotaBridge.enabled" || k === "quotaBridge.token" || k === "quotaBridge.port")) {
-            if (quotaBridgeStartupPromise) await quotaBridgeStartupPromise.catch(() => {});
-            await reconcileQuotaBridge();
+            await awaitQuotaBridgeStartup(); await reconcileQuotaBridge();
           }
-          const snapshot = await buildCurrentSettingsSnapshot();
+          const snapshot = await buildCurrentSettingsSnapshot(undefined, {
+            ...(authMethodChanged ? { skipDuplicateRefresh: true } : {}),
+            precomputed: {
+              effective: nextEff,
+              overrides: toPublicOverrides(nextOv),
+              quotaBridgeToken: nextTokenState.info,
+              quotaBridgePort: nextPortInfo,
+            },
+          });
           if (stopped) return settingsDisposingError(rpcCtx);
           if (snapshotChanged) await rpcRegistration?.events.emit("settings_changed", { ...snapshot, requiresRefresh, changedKeys }).catch(() => {});
           return { ...snapshot, requiresRefresh, changedKeys };
         } catch (err) {
           const message = errStr(err);
-          return rpcCtx.error("settings_error", message, { message, code: "storage_failed" });
+          return settingsError(rpcCtx, message, "storage_failed");
         }
       });
     };
@@ -427,8 +430,7 @@ export default Plugin.define({
         subagentBroker ? subagentBroker.hydrateReloadCancelledChildren().catch(() => {}) : Promise.resolve(),
       ]),
       optionalAsync(() => ctx.shell?.hook?.("create.before", async (invocation) => {
-        if (quotaBridgeStartupPromise) await quotaBridgeStartupPromise.catch(() => {});
-        const quotaBridge = quotaBridgeHandle, env = invocation?.env;
+        await awaitQuotaBridgeStartup(); const quotaBridge = quotaBridgeHandle, env = invocation?.env;
         if (!env || typeof env !== "object") return;
         const caseInsensitive = process.platform === "win32";
         for (const key of Object.keys(env)) {
@@ -445,8 +447,7 @@ export default Plugin.define({
         ctx.aisdk.hook("sdk", (input) => { input.sdk = { languageModel: (id: string) => bridge.createLanguageModel(id) }; }, { providerID: ACP_PROVIDER_ID }),
         ctx.aisdk.hook("language", (input) => { input.language = bridge.createLanguageModel(String(input.model.modelID ?? input.model.id)); }, { providerID: ACP_PROVIDER_ID }),
         ctx.session.hook("context", async (input) => {
-          const compactionSummary = input.model?.providerID === ACP_PROVIDER_ID ? extractLatestCompactionSummary(input.messages) : undefined;
-          stripLocalReports(input);
+          const { summary: compactionSummary } = prepareInboundMessages(input, input.model?.providerID === ACP_PROVIDER_ID);
           if (input.model?.providerID !== ACP_PROVIDER_ID) { sanitizeForNonAcpModel(input.messages); return; }
           flagAcpToolErrors(input.messages);
           sanitizeForAcpModel(input.messages);
@@ -479,8 +480,7 @@ export default Plugin.define({
           bridge.handlePromptAdmitted({ sessionID: input.sessionID, messageID: input.messageID, delivery: input.delivery });
         }),
         ctx.session.hook("generate", (input) => {
-          const compactionSummary = input.model?.providerID === ACP_PROVIDER_ID ? extractLatestCompactionSummary(input.messages) : undefined;
-          stripLocalReports(input);
+          const { summary: compactionSummary } = prepareInboundMessages(input, input.model?.providerID === ACP_PROVIDER_ID);
           if (input.model?.providerID !== ACP_PROVIDER_ID) { sanitizeForNonAcpModel(input.messages); return; }
           flagAcpToolErrors(input.messages);
           sanitizeForNonAcpModel(input.messages);
@@ -490,7 +490,7 @@ export default Plugin.define({
         (async () => {
           const first = await ctx.session.hook("title", (input) => {
             if (input.model?.providerID !== ACP_PROVIDER_ID) sanitizeForNonAcpModel(input.messages);
-            if (!stripLocalReports(input) || input.result !== undefined) return;
+            if (!prepareInboundMessages(input, false).stripped || input.result !== undefined) return;
             const hasText = input.messages.some((m) => Array.isArray(m?.content) && m.content.some((p) => p?.type === "text" && typeof p?.text === "string" && p.text.trim() !== ""));
             if (!hasText) input.result = "";
           });
@@ -506,15 +506,22 @@ export default Plugin.define({
         })(),
         (async () => {
           const first = await ctx.session.hook("compaction", (input) => {
-            stripLocalReports(input);
+            prepareInboundMessages(input, false);
             if (input.model?.providerID !== ACP_PROVIDER_ID) sanitizeForNonAcpModel(input.messages);
           });
           const second = await ctx.session.hook("compaction", async (input) => {
             if (input.result) return;
-            const res = await bridge.compactSession(input.sessionID, { modelID: input.model?.id }).catch(() => ({ compacted: false, summary: "", tokens: undefined }));
+            const res = await bridge.compactSession(input.sessionID, { modelID: input.model?.id }).catch((err) => ({
+              compacted: false,
+              summary: "",
+              tokens: undefined,
+              reason: `Compaction failed (${scrubSecrets(err instanceof Error ? err.message : String(err))}). Try again or run /agy-refresh.`,
+            }));
             input.result = res.compacted
               ? { summary: res.summary, metadata: { [ACP_PROVIDER_ID]: { localStatus: true, nativeCompacted: true } }, ...(res.tokens ? { tokens: res.tokens } : {}) }
-              : { summary: "Antigravity manages conversation context directly. Local compaction was skipped.", metadata: { [ACP_PROVIDER_ID]: { localStatus: true, compactionSkipped: true } } };
+              : res.reason
+                ? { summary: `Antigravity could not compact this session: ${res.reason}`, metadata: { [ACP_PROVIDER_ID]: { localStatus: true, compactionSkipped: true } } }
+                : { summary: "Antigravity manages conversation context directly. Local compaction was skipped.", metadata: { [ACP_PROVIDER_ID]: { localStatus: true, compactionSkipped: true } } };
           }, { providerID: ACP_PROVIDER_ID });
           return [first, second];
         })(),
@@ -545,8 +552,7 @@ export default Plugin.define({
       ctx.command.transform((ed) => {
         const addCmd = (name: string, description: string, execute: Parameters<typeof ed.add>[0]["execute"]) => ed.add({ name, description, execute });
         addCmd("agy-status", "Show Antigravity status. Add 'verbose' for full details.", async (input) => {
-          if (quotaBridgeStartupPromise) await quotaBridgeStartupPromise.catch(() => {});
-          await Promise.all([
+          await awaitQuotaBridgeStartup(); await Promise.all([
             bridge.resolveAuth({ bypassCache: true }).catch(() => {}),
             bridge.refreshDuplicateConnectionWarning().catch(() => {}),
           ]);
@@ -554,7 +560,7 @@ export default Plugin.define({
         });
         addCmd("agy-quota", "Show remaining Antigravity model quota.", async (input) => {
           const r = await fetchAndBroadcastQuota({ timeoutMs: 10_000 });
-          await emitCommandOutput(input?.sessionID, "agy-quota", r.ok ? r.text : r.blocked ? r.message : `Failed to fetch Antigravity quota: ${r.message}`);
+          await emitCommandOutput(input?.sessionID, "agy-quota", r.ok ? r.text : r.blocked ? r.message : `Could not fetch Antigravity quota: ${r.message.replace(/\.+$/, "")}. Check /agy-status or try again.`);
         });
         addCmd("agy-refresh", "Restart the Antigravity session and keep your chat history.", async (input) => {
           bridge.invalidateAuthCache();
@@ -567,9 +573,7 @@ export default Plugin.define({
         try {
           rpcRegistration = await ctx.rpc.register(AgyRpc, {
             status: async (input: any, rpcCtx) => {
-              if (rpcCtx?.signal?.aborted) throw abortError(rpcCtx.signal);
-              if (quotaBridgeStartupPromise) await quotaBridgeStartupPromise.catch(() => {});
-              if (rpcCtx?.signal?.aborted) throw abortError(rpcCtx.signal);
+              await awaitQuotaBridgeStartup(rpcCtx?.signal);
               const sid = typeof input?.sessionID === "string" && input.sessionID ? input.sessionID : undefined, verbose = input?.verbose === true;
               const [auth] = await Promise.all([bridge.resolveAuth({ bypassCache: true }).catch(() => undefined), bridge.refreshDuplicateConnectionWarning().catch(() => {})]);
               const block = await bridge.checkGlobalBlockState(auth?.identity).catch(() => ({ kind: "none" as const }));
@@ -597,15 +601,7 @@ export default Plugin.define({
               return { reset: true, sessionID };
             },
             getSettings: (_input: any, rpcCtx) => buildCurrentSettingsSnapshot(rpcCtx.signal),
-            updateSettings: (input: AgyUpdateSettingsInput, rpcCtx) => runSettingsMutation(rpcCtx, (cur) => {
-              if (codeModeDisabledByConfig && input?.codeMode?.enabled === true) {
-                return { ok: false, code: "invalid_input", message: "Code Mode is disabled in opencode.json(c)." };
-              }
-              if (forwardingDisabledByConfig && input?.mcpForward?.enabled === true) {
-                return { ok: false, code: "invalid_input", message: "MCP forwarding is disabled in opencode.json(c)." };
-              }
-              return applyPatchToOverrides(cur, input, externalEnvQuotaToken, envQuotaPort);
-            }),
+            updateSettings: (input: any, rpcCtx) => runSettingsMutation(rpcCtx, (cur) => applyPatchToOverrides(cur, input as AgyUpdateSettingsInput, externalEnvQuotaToken, envQuotaPort)),
             resetSettings: (input: any, rpcCtx) => runSettingsMutation(rpcCtx, (cur) => applyResetToOverrides(cur, input as AgyResetSettingsInput | undefined)),
           });
         } catch (err) { bridge.addStartupWarning("rpc", errStr(err)); }
@@ -665,8 +661,7 @@ export default Plugin.define({
         await Promise.allSettled(interruptedTasks(mode.reason));
         try { await withTimeout(settingsMutationQueue.drain(), 2_000); }
         finally {
-          if (quotaBridgeStartupPromise) await quotaBridgeStartupPromise.catch(() => {});
-          await quotaBridgeHandle?.close().catch(() => {});
+          await awaitQuotaBridgeStartup(); await quotaBridgeHandle?.close().catch(() => {});
         }
         await Promise.allSettled([
           ...registrations.map((reg) => reg.dispose()),
@@ -686,7 +681,7 @@ export default Plugin.define({
         try {
           const events = ctx.event.subscribe({
             types: [
-              "agent.updated", "model.updated", "provider.updated", "config.updated", "websearch.updated",
+              "agent.updated", "model.updated", "provider.updated", "config.updated", "skill.updated", "websearch.updated",
               "credential.switched", "credential.updated", "session.execution.interrupted", "session.execution.failed",
               "session.deleted", "session.archived", "session.model.selected", "session.agent.selected", "session.renamed",
               "session.inbox.enqueued", "session.inbox.delivery.changed", "session.inbox.delivered", "session.inbox.cancelled",
@@ -707,6 +702,8 @@ export default Plugin.define({
               }
             } else if (evt.type === "websearch.updated") {
               runCoalescedEvent("websearch", async () => { await bridge.refreshCodeModeWebsearchState().catch(() => {}); });
+            } else if (evt.type === "skill.updated") {
+              void enqueueEvent("subagent", async () => { bridge.invalidateManualSkillsCache(); });
             } else if (evt.type === "experimental.job.updated" || SUBAGENT_REFRESH_EVENT_TYPES.has(evt.type)) {
               void enqueueEvent("subagent", async () => {
                 await subagentBroker?.handleEvent(evt).catch(() => {});
@@ -743,8 +740,9 @@ export default Plugin.define({
                     if (interruptReason === "shutdown") {
                       await bridge.handleShutdownInterrupt(sid).catch(() => {});
                     } else {
-                      if (bridge.hasSession(sid)) await bridge.handleInterrupt(sid, "Interrupted by user");
-                      await bridge.clearPersistedInterruptedTurn(sid).catch(() => {});
+                      const interruptMessage = interruptReason === "user" || !interruptReason ? "Interrupted by user" : `Interrupted (${interruptReason})`;
+                      if (bridge.hasSession(sid)) await bridge.handleInterrupt(sid, interruptMessage);
+                      else await bridge.clearPersistedInterruptedTurn(sid).catch(() => {});
                     }
                   } else {
                     if (t === "session.deleted") { forkSessionIdCache.delete(sid); await bridge.deleteSession(sid); }

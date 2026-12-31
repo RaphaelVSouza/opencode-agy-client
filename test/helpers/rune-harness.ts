@@ -44,6 +44,10 @@ export interface RuneHarnessOptions {
   workspaceDirectory?: string;
 }
 
+export function isPollDelayHandle(handle: { readonly kind: string; readonly seconds?: number }): boolean {
+  return handle.kind === "delay" && typeof handle.seconds === "number" && Number.isInteger(handle.seconds);
+}
+
 export function loadRuneHelpers(): Record<string, any> {
   return runeRequire(runeHelpersPath) as Record<string, any>;
 }
@@ -130,6 +134,7 @@ export function createRuneHarness(options: RuneHarnessOptions = {}) {
   const taskHandles: RuneTaskHandle[] = [];
   const taskWaits: number[] = [];
   const taskErrors: unknown[] = [];
+  let settledTaskSpawns = 0;
   const memoCache = new Map<string, { version: unknown; value: unknown }>();
   const storeApis = new Map<string, { Get(): any; Set(next: any): void }>();
   const storeMemories = new Map<string, { Get(): any; Set(next: any): void }>();
@@ -173,6 +178,10 @@ export function createRuneHarness(options: RuneHarnessOptions = {}) {
     return () => {
       set!.delete(handler);
     };
+  }
+
+  function emitListeners(type: string, ...args: any[]) {
+    for (const handler of [...(listeners.get(type) ?? [])]) handler(...args);
   }
 
   function trackHostConnection(name: string, remove: () => void) {
@@ -223,21 +232,30 @@ export function createRuneHarness(options: RuneHarnessOptions = {}) {
     };
   }
 
+  function createTaskHandle(kind: RuneTaskHandle["kind"], fields: { seconds?: number; run?: () => void } = {}): RuneTaskHandle {
+    const handle: RuneTaskHandle = {
+      kind,
+      ...fields,
+      cancelled: false,
+      fired: false,
+      cancel() {
+        handle.cancelled = true;
+      },
+    };
+    taskHandles.push(handle);
+    return handle;
+  }
+
   const task = {
     spawn(run: () => Promise<void>) {
-      const handle: RuneTaskHandle = {
-        kind: "spawn",
-        cancelled: false,
-        fired: false,
-        cancel() {
-          handle.cancelled = true;
-        },
-      };
-      taskHandles.push(handle);
+      const handle = createTaskHandle("spawn");
       void Promise.resolve()
         .then(run)
         .catch((error) => {
           taskErrors.push(error);
+        })
+        .then(() => {
+          settledTaskSpawns += 1;
         });
       return handle;
     },
@@ -248,20 +266,25 @@ export function createRuneHarness(options: RuneHarnessOptions = {}) {
       });
     },
     delay(seconds: number, callback: () => void) {
-      const handle: RuneTaskHandle = {
-        kind: "delay",
-        seconds,
-        run: callback,
-        cancelled: false,
-        fired: false,
-        cancel() {
-          handle.cancelled = true;
-        },
-      };
-      taskHandles.push(handle);
-      return handle;
+      return createTaskHandle("delay", { seconds, run: callback });
     },
   };
+
+  function mapSlot(store: Map<string, { Get(): any; Set(next: any): void }>, name: string, init: () => any, onSet?: () => void) {
+    if (!store.has(name)) {
+      let value = init();
+      store.set(name, {
+        Get: () => value,
+        Set: (next: any) => {
+          onSet?.();
+          value = next;
+        },
+      });
+    }
+    return store.get(name);
+  }
+
+  const toastLevel = (level: string) => (...args: any[]) => { toasts.push({ level, args }); };
 
   const services: Record<string, any> = {
     Sessions: {
@@ -335,45 +358,17 @@ export function createRuneHarness(options: RuneHarnessOptions = {}) {
     },
     Store: {
       Value(name: string, defaults: any) {
-        if (!storeApis.has(name)) {
-          let value = { ...defaults };
-          storeApis.set(name, {
-            Get() {
-              return value;
-            },
-            Set(next: any) {
-              value = next;
-            },
-          });
-        }
-        return storeApis.get(name);
+        return mapSlot(storeApis, name, () => ({ ...defaults }));
       },
       Memory(name: string, defaults: any) {
-        if (!storeMemories.has(name)) {
-          let value = defaults && typeof defaults === "object" ? structuredClone(defaults) : defaults;
-          storeMemories.set(name, {
-            Get() {
-              return value;
-            },
-            Set(next: any) {
-              storeMemorySetCounts.set(name, (storeMemorySetCounts.get(name) ?? 0) + 1);
-              value = next;
-            },
-          });
-        }
-        return storeMemories.get(name);
+        const init = () => (defaults && typeof defaults === "object" ? structuredClone(defaults) : defaults);
+        return mapSlot(storeMemories, name, init, () => storeMemorySetCounts.set(name, (storeMemorySetCounts.get(name) ?? 0) + 1));
       },
     },
     Toast: {
-      Success(...args: any[]) {
-        toasts.push({ level: "success", args });
-      },
-      Error(...args: any[]) {
-        toasts.push({ level: "error", args });
-      },
-      Info(...args: any[]) {
-        toasts.push({ level: "info", args });
-      },
+      Success: toastLevel("success"),
+      Error: toastLevel("error"),
+      Info: toastLevel("info"),
       Show(spec: any) {
         const handle = {
           spec,
@@ -503,24 +498,15 @@ export function createRuneHarness(options: RuneHarnessOptions = {}) {
   }
 
   const eachCache = new Map<string, { version: string; node: any }>();
+  const simpleNodeTypes = ["switch", "button", "select", "field", "loader", "markdown", "dialogHeader", "code", "divider", "badge", "progressCircle"];
   const ui: Record<string, any> = {
-    switch: (props: any) => makeNode("switch", props),
-    button: (props: any) => makeNode("button", props),
-    select: (props: any) => makeNode("select", props),
-    field: (props: any) => makeNode("field", props),
-    loader: (props: any) => makeNode("loader", props),
-    markdown: (props: any) => makeNode("markdown", props),
-    dialogHeader: (props: any) => makeNode("dialogHeader", props),
+    ...Object.fromEntries(simpleNodeTypes.map((type) => [type, (props: any) => makeNode(type, props)] as const)),
     text: (text: string, props: any = {}) => makeNode("text", { ...props, text }),
     settingsRow: (props: any, child?: any) => makeNode("settingsRow", props, child === undefined ? [] : [child]),
     settingsList: (props: any, rows: any[] = []) => makeNode("settingsList", props, rows),
     col: (props: any, children: any[] = []) => makeNode("col", props, children),
     row: (props: any, children: any[] = []) => makeNode("row", props, children),
-    code: (props: any) => makeNode("code", props),
     icon: (name: string, props: any = {}) => makeNode("icon", { ...props, name }),
-    divider: (props: any) => makeNode("divider", props),
-    badge: (props: any) => makeNode("badge", props),
-    progressCircle: (props: any) => makeNode("progressCircle", props),
     each: (items: any[], key: (item: any, index: number) => string, version: (item: any, index: number) => string, render: (item: any, index: number) => any) =>
       items.map((item, index) => {
         const cacheKey = String(key(item, index));
@@ -655,6 +641,7 @@ export function createRuneHarness(options: RuneHarnessOptions = {}) {
     task,
     taskHandles,
     taskWaits,
+    taskSpawnsSettled: () => settledTaskSpawns,
     taskErrors,
     assertNoTaskErrors,
     sessions,
@@ -682,15 +669,9 @@ export function createRuneHarness(options: RuneHarnessOptions = {}) {
     setServerKeyWithoutChanged(value: string) {
       serverState.current = value;
     },
-    emitRoutedChanged() {
-      for (const handler of [...(listeners.get("routed-changed") ?? [])]) handler();
-    },
-    emitSessionChanged(session: any) {
-      for (const handler of [...(listeners.get("session-changed") ?? [])]) handler(session);
-    },
-    setConnected(value: boolean) {
-      for (const handler of [...(listeners.get("connected") ?? [])]) handler(value);
-    },
+    emitRoutedChanged: () => emitListeners("routed-changed"),
+    emitSessionChanged: (session: any) => emitListeners("session-changed", session),
+    setConnected: (value: boolean) => emitListeners("connected", value),
     setServerLive(value: boolean) {
       serverLive = value;
     },
@@ -717,8 +698,14 @@ export function createRuneHarness(options: RuneHarnessOptions = {}) {
       if (next.dark !== undefined) themeDark = next.dark;
     },
     async advancePoll() {
-      const resolve = waitResolvers.shift();
-      if (resolve) resolve();
+      const poll = taskHandles.find((handle) => isPollDelayHandle(handle) && !handle.cancelled && !handle.fired);
+      if (poll) {
+        poll.fired = true;
+        poll.run?.();
+      } else {
+        const resolve = waitResolvers.shift();
+        if (resolve) resolve();
+      }
       await flushMicrotasks(50);
     },
     dispose(includeHostCleanup = true) {

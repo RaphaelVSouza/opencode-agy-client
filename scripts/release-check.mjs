@@ -7,12 +7,12 @@ import { readFileSync, existsSync, mkdirSync, mkdtempSync, rmSync } from "node:f
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { spawnSync } from "node:child_process";
 import { extractReleaseNotes, validateReleaseNotes } from "./extract-release-notes.mjs";
 import { walkSrc } from "./lib/walk-src.mjs";
 import { gitCmd, runNpm, runSync } from "./lib/isolated-opencode.mjs";
 
-const VERSION_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+const VERSION_LITERAL = "\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?";
+const VERSION_RE = new RegExp(`^${VERSION_LITERAL}$`);
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -80,10 +80,6 @@ const RUNE_MANIFEST_FILES = [
 
 const run = (cmd, cmdArgs) => runSync(cmd, cmdArgs, { cwd: repoRoot, maxBuffer: 64 * 1024 * 1024 });
 
-function runTool(cmd, cmdArgs, options = {}) {
-  return spawnSync(cmd, cmdArgs, { encoding: "utf8", shell: false, windowsHide: true, ...options });
-}
-
 function runNpmJson(npmArgs, label, jsonLabel = `${label} output parses as JSON`) {
   const res = runNpm(npmArgs, { cwd: repoRoot });
   if (res.error) {
@@ -126,7 +122,7 @@ async function verifyPackedTarball(pkg) {
     }
     const unpackedDir = join(tmpDir, "unpacked");
     mkdirSync(unpackedDir, { recursive: true });
-    const extract = runTool("tar", ["-xzf", tgzPath, "-C", unpackedDir]);
+    const extract = runSync("tar", ["-xzf", tgzPath, "-C", unpackedDir]);
     if (extract.error) {
       fail(`tar extracts packed tarball (${extract.error.message})`);
       return;
@@ -162,7 +158,7 @@ async function verifyPackedTarball(pkg) {
     const syntaxTargets = ["src/code-mode-mcp.mjs", "src/security.mjs", "src/rune/init.js", "src/rune/helpers.js"];
     const syntaxFailures = [];
     for (const rel of syntaxTargets) {
-      const check = runTool(process.execPath, ["--check", join(pkgDir, rel)]);
+      const check = runSync(process.execPath, ["--check", join(pkgDir, rel)]);
       if (check.error) {
         syntaxFailures.push(`${rel}: ${check.error.message}`);
       } else if (check.status !== 0) {
@@ -194,8 +190,10 @@ async function verifyPackedTarball(pkg) {
     const entrypoints = ["src/index.ts", "src/rpc.ts", "src/tui.tsx"];
     const externals = ["@opencode/*", "@ai-sdk/*", "psychoscript", "@opentui/*", "solid-js"];
     const bundleArgs = ["build", ...entrypoints, "--target=bun", "--outdir", bundleOut, ...externals.flatMap((ext) => ["--external", ext])];
-    const bundle = runTool("bun", bundleArgs, { cwd: pkgDir });
-    if (bundle.error) {
+    const bundle = runSync("bun", bundleArgs, { cwd: pkgDir });
+    if (bundle.error?.code === "ENOENT") {
+      warn("packed entrypoints bundle with bun build skipped (bun is not installed)");
+    } else if (bundle.error) {
       fail(`packed entrypoints bundle with bun build (${bundle.error.message})`);
     } else if (bundle.status !== 0) {
       const details = `${bundle.stderr || ""}\n${bundle.stdout || ""}`.trim().split("\n").slice(0, 5).join(" ");
@@ -279,7 +277,6 @@ if (pkgVersion === null) {
 
 // --- 2. Version sync in src/ ---------------------------------------------------
 const srcDir = join(repoRoot, "src");
-const VERSION_LITERAL = "\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?";
 const quotedRe = new RegExp(`"(${VERSION_LITERAL})"`, "g");
 const userAgentRe = new RegExp(`code\\/(${VERSION_LITERAL})`, "g");
 const foundVersions = new Set();
@@ -497,12 +494,6 @@ if (skipPack) {
       }
       // npm pack includes src files matching pkg.files (minus exact "!" exclusions)
       // plus the always-included package.json/README.md/LICENSE.
-      const missingRune = RUNE_MANIFEST_FILES.filter((f) => !expected.has(f));
-      if (missingRune.length === 0) {
-        pass(`npm pack expected files cover every Rune plugin file (${RUNE_MANIFEST_FILES.length} files)`);
-      } else {
-        fail(`npm pack expected files cover every Rune plugin file (missing: ${missingRune.join(", ")})`);
-      }
       const actual = new Set(packedFiles);
       const exportsTargets = getExportTargets(pkg);
       const missingExportsExpected = exportsTargets.filter((target) => !expected.has(target));

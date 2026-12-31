@@ -99,18 +99,39 @@ function formatBridgeRow(key: StatusBridgeKey, snap: AgyStatusSnapshot, verbose:
   if (key === "skills") return { label, status: "enabled", detail: plural((b as { activeSessions: number }).activeSessions, "active session") };
   if (key === "worktrees") {
     const wt = b as Extract<AgyStatusSnapshot["bridges"]["worktrees"], { state: "enabled" }>;
-    return { label, status: "enabled", detail: wt.tools.length === 0 ? "no host APIs available" : verbose ? `tools: ${wt.tools.join(", ")}; ${plural(wt.activeSessions, "active session")}` : `${plural(wt.tools.length, "tool")}, ${plural(wt.activeSessions, "active session")}` };
+    if (wt.tools.length === 0) return { label, status: "unavailable", detail: "OpenCode host does not expose worktree APIs" };
+    return { label, status: "enabled", detail: verbose ? `tools: ${wt.tools.join(", ")}; ${plural(wt.activeSessions, "active session")}` : `${plural(wt.tools.length, "tool")}, ${plural(wt.activeSessions, "active session")}` };
   }
   const sa = b as Exclude<AgyStatusSnapshot["bridges"]["subagents"], { state: "disabled" | "unavailable" }>;
   return { label, status: sa.state, detail: verbose ? `${sa.serverName}, ${plural(sa.activeRuns, "active run")}, max ${sa.maxOutputBytes} bytes` : plural(sa.activeRuns, "active run") };
 }
+
+const COOLDOWN_BUCKET_TAGS: Record<StatusCooldownBucket, string> = {
+  "claude-gpt": "Claude/GPT",
+  gemini: "Gemini",
+  other: "Antigravity",
+  global: "global",
+};
+
+const UNAVAILABLE_BRIDGE_TAGS = [
+  ["codeMode", "code-mode"],
+  ["skills", "skills"],
+  ["worktrees", "worktrees"],
+  ["subagents", "subagents"],
+] as const;
+
+const SUBAGENT_OMITTED_LABELS: Record<NonNullable<NonNullable<AgyStatusSnapshot["session"]>["subagentsOmittedReason"]>, string> = {
+  "no eligible subagents": "no eligible subagents configured",
+  orchestrator: "disabled on Orchestrator models",
+  "child session": "disabled inside subagent sessions",
+};
 
 function collectAlerts(snap: AgyStatusSnapshot): Array<{ readonly prefix: string; readonly tag: string; readonly subtag?: string; readonly body: string }> {
   const setupAlerts: Array<{ readonly prefix: string; readonly tag: string; readonly subtag?: string; readonly body: string }> = [];
   if (snap.agyBinaryError) {
     setupAlerts.push({ prefix: "Setup", tag: "agy", body: snap.agyBinaryError });
   } else if (!snap.agyBinaryPath && !snap.agyVersion) {
-    setupAlerts.push({ prefix: "Setup", tag: "agy", body: 'Antigravity CLI ("agy") was not found. Install agy, sign in with "agy", and add it to PATH, set AGY_BIN, or run "opencode service set env AGY_BIN <path>".' });
+    setupAlerts.push({ prefix: "Setup", tag: "agy", body: 'Antigravity CLI ("agy") was not found. Install "agy" and add it to PATH (or set AGY_BIN, or run "opencode service set env AGY_BIN <path>"), then sign in with "agy".' });
   }
   if (snap.agyVersion && parseSemver(snap.agyVersion) && !isVersionAtLeast(snap.agyVersion, MIN_AGY_ACP_VERSION)) {
     setupAlerts.push({ prefix: "Setup", tag: "agy", body: `Antigravity CLI v${snap.agyVersion} is unsupported (requires >= ${MIN_AGY_ACP_VERSION.join(".")}). Update agy and run /agy-refresh.` });
@@ -118,12 +139,13 @@ function collectAlerts(snap: AgyStatusSnapshot): Array<{ readonly prefix: string
   if (snap.auth.apiKeyMissing) {
     setupAlerts.push({ prefix: "Setup", tag: "auth", body: "Gemini API key is missing. Run /connect to add a key or set GEMINI_API_KEY." });
   }
-  if (snap.bridges.codeMode.state === "unavailable") {
-    setupAlerts.push({ prefix: "Setup", tag: "code-mode", body: snap.bridges.codeMode.warning });
+  for (const [key, tag] of UNAVAILABLE_BRIDGE_TAGS) {
+    const bridge = snap.bridges[key];
+    if (bridge.state === "unavailable") setupAlerts.push({ prefix: "Setup", tag, body: bridge.warning });
   }
   return [
-    ...(snap.tosDisabled ? [{ prefix: "Account disabled", tag: "tos", body: `${snap.tosDisabled.reason}. Switch accounts or API keys with /connect, or reload after appeal.` }] : []),
-    ...snap.cooldowns.map((c) => ({ prefix: "Cooldown", tag: c.bucket, ...(c.kind ? { subtag: c.kind } : {}), body: `${formatCooldownDuration(c.remainingSec)} remaining (${c.reason})` })),
+    ...(snap.tosDisabled ? [{ prefix: "Account disabled", tag: "tos", body: `${snap.tosDisabled.reason.trim().replace(/\.+$/, "")}. Switch accounts or API keys with /connect, or run /agy-refresh (or restart OpenCode) after appeal approval.` }] : []),
+    ...snap.cooldowns.map((c) => ({ prefix: "Cooldown", tag: COOLDOWN_BUCKET_TAGS[c.bucket], ...(c.kind ? { subtag: c.kind } : {}), body: `${formatCooldownDuration(c.remainingSec)} remaining (${c.reason})` })),
     ...setupAlerts,
     ...(snap.auth.warning ? [{ prefix: "Warning", tag: "auth", body: snap.auth.warning }] : []),
     ...snap.warnings.map((w) => ({ prefix: "Warning", tag: w.category, body: w.message })),
@@ -159,7 +181,7 @@ function buildSessionRows(s: NonNullable<AgyStatusSnapshot["session"]>, verbose:
   ];
   if (s.contextUsed !== undefined) rows.push(["Context", typeof s.contextSize === "number" && s.contextSize > 0 ? `${s.contextUsed.toLocaleString("en-US")} / ${s.contextSize.toLocaleString("en-US")} (${Math.round((s.contextUsed / s.contextSize) * 100)}%)` : `${s.contextUsed.toLocaleString("en-US")} tokens`]);
   if (s.skills) rows.push(["Skills", s.skills.state === "none" ? "none" : `${s.skills.state} (${s.skills.count})`]);
-  if (s.subagentsOmittedReason) rows.push(["Subagents", `omitted (${s.subagentsOmittedReason === "no eligible subagents" ? "no eligible subagents configured" : s.subagentsOmittedReason})`]);
+  if (s.subagentsOmittedReason) rows.push(["Subagents", `omitted (${SUBAGENT_OMITTED_LABELS[s.subagentsOmittedReason]})`]);
   if (s.stepsSummary) rows.push(["Steps", s.stepsSummary]);
   if (verbose) {
     rows.push(["Workspace", code(s.cwd, md)]);
@@ -174,40 +196,41 @@ function buildDiagnosticRows(snap: AgyStatusSnapshot, md: boolean): Row[] {
   const qb = snap.bridges.quotaBridge, rows: Row[] = [
     ["agy binary", snap.agyBinaryError ? `error: ${snap.agyBinaryError}` : snap.agyBinaryPath ? code(snap.agyBinaryPath, md) : "not found"],
     ["ACP commands", snap.nativeCommandCount !== undefined ? `${snap.nativeCommandCount} discovered` : "not discovered yet"],
-    ["Quota bridge", !qb.enabled ? "disabled" : qb.active && qb.url ? `active ${qb.url}${qb.fallback ? " (auto port fallback)" : ""}` : "inactive"],
+    ["Quota bridge", !qb.enabled ? "disabled" : qb.active && qb.url ? `active ${qb.url}${qb.fallback ? " (auto port fallback)" : ""}` : "not running"],
   ];
   if (snap.bridges.codeMode.state === "enabled") {
     const cm = snap.bridges.codeMode;
     rows.push([md ? "Code Mode worker" : "Code worker", cm.workerNode && cm.workerPath ? (md ? `${code(cm.workerNode, true)} · ${code(cm.workerPath, true)}` : `${cm.workerNode}; ${cm.workerPath}`) : "not built yet"]);
     if (cm.activeCalls?.length) rows.push(["Code Mode active", cm.activeCalls.map((call) => `${call.tool} (${call.status})`).join(", ")]);
-    if (cm.recentExecutions?.length) rows.push(["Code Mode recent", cm.recentExecutions.map((r) => `${r.ok ? "ok" : "err"} ${Math.round(r.durationMs)}ms (${r.tools.join(", ") || "no tool calls"})`).join("; ")]);
+    if (cm.recentExecutions?.length) rows.push(["Code Mode recent", cm.recentExecutions.map((r) => `${r.ok ? "ok" : "err"} ${Math.round(r.durationMs)}ms (${r.tools.join(", ") || "no tool calls"})${!r.ok && r.error ? ` err: ${r.error.slice(0, 60)}` : ""}`).join("; ")]);
   }
   if (snap.bridges.subagents.state !== "disabled" && snap.bridges.subagents.state !== "unavailable") rows.push([md ? "Subagent models" : "Subagents", snap.bridges.subagents.modelResolution]);
   return rows;
 }
 
-/** Formats a structured bridge status snapshot as Markdown for `/agy-status`. */
-export function formatStatusMarkdown(snapshot: AgyStatusSnapshot, options?: AgyStatusFormatOptions): string {
-  const verbose = options?.verbose === true, alerts = collectAlerts(snapshot);
-  const lines: string[] = ["## Antigravity Status", ""];
-  if (alerts.length > 0) lines.push("> **Alerts**", ...alerts.map((a) => `> - ${a.prefix} (\`${a.tag}\`${a.subtag ? `, ${a.subtag}` : ""}): ${a.body}`), "");
-  lines.push(...mdTable(["Runtime", "Value"], buildRuntimeRows(snapshot, true)));
-  if (snapshot.session) lines.push("", `### Current Session (\`${snapshot.session.sessionID}\`)`, ...buildSessionRows(snapshot.session, verbose, true).map(([l, v]) => `- **${l}**: ${v}`));
-  lines.push("", "### Bridges", ...mdTable(["Bridge", "Status", "Details"], BRIDGE_KEYS.map((k) => { const r = formatBridgeRow(k, snapshot, verbose); return [r.label, r.status, r.detail]; })));
-  if (verbose) lines.push("", "### Diagnostics", ...mdTable(["Item", "Value"], buildDiagnosticRows(snapshot, true)));
+const formatAlertRows = (alerts: ReturnType<typeof collectAlerts>, md: boolean): string[] => alerts.map((a) => md ? `> - ${a.prefix} (\`${a.tag}\`${a.subtag ? `, ${a.subtag}` : ""}): ${a.body}` : `${a.prefix} [${a.tag}${a.subtag ? ` ${a.subtag}` : ""}]: ${a.body}`);
+const bridgeRows = (snapshot: AgyStatusSnapshot, verbose: boolean) => BRIDGE_KEYS.map((k) => ({ key: k, ...formatBridgeRow(k, snapshot, verbose) }));
+interface StatusView { readonly verbose: boolean; readonly alerts: ReturnType<typeof collectAlerts>; readonly bridges: ReturnType<typeof bridgeRows>; }
+const buildStatusView = (snapshot: AgyStatusSnapshot, options?: AgyStatusFormatOptions): StatusView => { const verbose = options?.verbose === true; return { verbose, alerts: collectAlerts(snapshot), bridges: bridgeRows(snapshot, verbose) }; };
+const renderStatusMarkdown = (snapshot: AgyStatusSnapshot, view: StatusView): string => {
+  const alerts = formatAlertRows(view.alerts, true), lines = ["## Antigravity Status", "", ...(alerts.length > 0 ? ["> **Alerts**", ...alerts, ""] : []), ...mdTable(["Runtime", "Value"], buildRuntimeRows(snapshot, true))];
+  if (snapshot.session) lines.push("", `### Current Session (\`${escMd(snapshot.session.sessionID)}\`)`, ...buildSessionRows(snapshot.session, view.verbose, true).map(([l, v]) => `- **${l}**: ${v}`));
+  lines.push("", "### Bridges", ...mdTable(["Bridge", "Status", "Details"], view.bridges.map((r) => [r.label, r.status, r.detail]))); if (view.verbose) lines.push("", "### Diagnostics", ...mdTable(["Item", "Value"], buildDiagnosticRows(snapshot, true)));
   return scrubSecrets(lines.join("\n"));
-}
+};
+const renderStatusPlain = (snapshot: AgyStatusSnapshot, view: StatusView): string => {
+  const alerts = formatAlertRows(view.alerts, false), sections: string[] = alerts.length > 0 ? [["Alerts", ...alerts].join("\n")] : []; sections.push(alignRows(buildRuntimeRows(snapshot, false)).join("\n"));
+  if (snapshot.session) sections.push(alignRows(buildSessionRows(snapshot.session, view.verbose, false)).join("\n"));
+  sections.push(["Bridges", ...alignRows(view.bridges.map((r) => [r.key === "forwardedMcp" ? "Forwarded" : r.label, r.status === "disabled" && r.detail === "none" ? "disabled" : `${r.status} (${r.detail})`] as const))].join("\n"));
+  if (view.verbose) sections.push(["Diagnostics", ...alignRows(buildDiagnosticRows(snapshot, false))].join("\n"));
+  return scrubSecrets(sections.join("\n\n"));
+};
+
+/** Formats a structured bridge status snapshot as Markdown for `/agy-status`. */
+export function formatStatusMarkdown(snapshot: AgyStatusSnapshot, options?: AgyStatusFormatOptions): string { return renderStatusMarkdown(snapshot, buildStatusView(snapshot, options)); }
 
 /** Formats a structured bridge status snapshot as aligned plain text for TUI dialogs and plain callers. */
-export function formatStatusPlain(snapshot: AgyStatusSnapshot, options?: AgyStatusFormatOptions): string {
-  const verbose = options?.verbose === true, alerts = collectAlerts(snapshot), sections: string[] = [];
-  if (alerts.length > 0) sections.push(["Alerts", ...alerts.map((a) => `${a.prefix} [${a.tag}${a.subtag ? ` ${a.subtag}` : ""}]: ${a.body}`)].join("\n"));
-  sections.push(alignRows(buildRuntimeRows(snapshot, false)).join("\n"));
-  if (snapshot.session) sections.push(alignRows(buildSessionRows(snapshot.session, verbose, false)).join("\n"));
-  sections.push(["Bridges", ...alignRows(BRIDGE_KEYS.map((k) => {
-    const r = formatBridgeRow(k, snapshot, verbose);
-    return [k === "forwardedMcp" ? "Forwarded" : r.label, r.status === "disabled" && r.detail === "none" ? "disabled" : `${r.status} (${r.detail})`] as const;
-  }))].join("\n"));
-  if (verbose) sections.push(["Diagnostics", ...alignRows(buildDiagnosticRows(snapshot, false))].join("\n"));
-  return scrubSecrets(sections.join("\n\n"));
-}
+export function formatStatusPlain(snapshot: AgyStatusSnapshot, options?: AgyStatusFormatOptions): string { return renderStatusPlain(snapshot, buildStatusView(snapshot, options)); }
+
+/** Formats Markdown and plain status outputs from one shared computed status view. */
+export function formatStatusPair(snapshot: AgyStatusSnapshot, options?: AgyStatusFormatOptions): { readonly summary: string; readonly markdown: string } { const view = buildStatusView(snapshot, options); return { summary: renderStatusPlain(snapshot, view), markdown: renderStatusMarkdown(snapshot, view) }; }

@@ -7,14 +7,18 @@ import { fileURLToPath } from "node:url";
 import {
   detectRpcFailure,
   extractAssistantText,
+  extractVariantIds,
   formatSessionError,
   latestMessage,
+  pollUntil,
   resolveCrossModel,
   escapeRegExp,
   sleep,
+  splitVariantRef,
   truncate,
   unwrapRpcOutput,
 } from "./isolated-opencode.mjs";
+import { BARE_PLUGIN_TOOL_NONCE } from "./fixture-bare-plugin/index.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const DEFAULT_TIMEOUT_MS = 60_000;
@@ -24,7 +28,6 @@ const FIXTURE_MCP_FORWARD_SERVER = "fixture-mcp-forward";
 const FIXTURE_MCP_FORWARD_NONCE_FILE_NAME = "fixture-mcp-forward-nonce.txt";
 const FIXTURE_MCP_WRITE_NONCE = "FIXTURE-WRITE-OK";
 const FIXTURE_MCP_OP_NONCE = "FIXTURE-OP-OK";
-const BARE_PLUGIN_TOOL_NONCE = "BARE-PLUGIN-TOOL-OK";
 const SOLID_RED_PNG_DATA_URI = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEklEQVR4nGP4z8CAFWEXHbQSACj/P8Fu7N9hAAAAAElFTkSuQmCC";
 const NO_LLM_SCENARIOS = new Set(["bootstrap", "quota-bridge", "rune-ui", "tui-ui"]);
 const UI_SCENARIO_NAMES = ["rune-ui", "tui-ui"];
@@ -188,6 +191,9 @@ export function buildInitialConfig({ scenarioNames = [], probeRoot, fixtureMcpPa
       } else {
         throw new Error("buildInitialConfig requires chosenModelRef when subagents or cross-provider is selected");
       }
+      if (names.has("subagents")) {
+        config.model = normalizeAgyModelRef(chosenModelRef);
+      }
     }
     if (names.has("cross-provider") && crossModelRef) {
       agents["probe-cross-reader"] = {
@@ -210,16 +216,6 @@ export function buildInitialConfig({ scenarioNames = [], probeRoot, fixtureMcpPa
 
 async function pace(ms = 200) {
   await sleep(ms);
-}
-
-async function pollUntil(probe, timeoutMs, intervalMs = 200) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const hit = await probe();
-    if (hit !== undefined) return hit;
-    await sleep(intervalMs);
-  }
-  return undefined;
 }
 
 function freshNonce(prefix = "N") {
@@ -306,19 +302,6 @@ async function waitForPlugin(ctx) {
   return result;
 }
 
-function extractVariantIds(variants) {
-  if (!Array.isArray(variants)) return [];
-  return variants
-    .map((variant) => (typeof variant === "string" ? variant : [variant?.id, variant?.value, variant?.name].find((value) => typeof value === "string") ?? ""))
-    .map((id) => id.trim())
-    .filter(Boolean);
-}
-
-function splitHash(value) {
-  const hash = value.indexOf("#");
-  return hash < 0 ? [value, undefined] : [value.slice(0, hash), value.slice(hash + 1)];
-}
-
 function normalizeModels(raw) {
   const map = new Map();
   const add = (providerID, rawId, variants = []) => {
@@ -343,7 +326,7 @@ function normalizeModels(raw) {
         provider = text.slice(0, slash);
         text = text.slice(slash + 1);
       }
-      const [id, variant] = splitHash(text);
+      const { base: id, variant } = splitVariantRef(text);
       add(provider ?? "agy-client", id, variant ? [variant] : []);
       return;
     }
@@ -361,7 +344,7 @@ function normalizeModels(raw) {
         providerID = "agy-client";
       }
     }
-    const [baseId, variantFromId] = splitHash(id);
+    const { base: baseId, variant: variantFromId } = splitVariantRef(id);
     const variants = extractVariantIds(entry.variants ?? entry.variantIds ?? entry.supportedVariants);
     if (variantFromId) variants.push(variantFromId);
     if (typeof entry.variant === "string" && entry.variant.trim()) variants.push(entry.variant.trim());
@@ -428,7 +411,7 @@ async function populateModelState(ctx) {
   if (models.length === 0) throw new Error("GET /api/model returned 0 models");
 
   const requestedRaw = typeof ctx.options?.model === "string" ? ctx.options.model.trim() : "";
-  let [requestedModel, requestedVariant] = splitHash(requestedRaw);
+  let { base: requestedModel, variant: requestedVariant } = splitVariantRef(requestedRaw);
   if (requestedModel.startsWith("agy-client/")) requestedModel = requestedModel.slice("agy-client/".length);
 
   const agyModels = models.filter((entry) => entry.providerID === "agy-client" && !/orchestrator/i.test(entry.id));
@@ -615,7 +598,7 @@ async function waitForCommandSettled(ctx, sessionID, timeoutMs = 10_000) {
     await pollUntil(async () => {
       const messages = await getMessages(ctx, sessionID).catch(() => []);
       return normalizeIdle(latestMessage(messages, "idle"), undefined)?.outcome ? true : undefined;
-    }, Math.min(settleTimeout, 2000), 150);
+    }, { timeoutMs: Math.min(settleTimeout, 2000), intervalMs: 150 });
   }
   await sleep(150);
 }
@@ -844,7 +827,7 @@ async function waitForChildSessions(ctx, parentID, timeoutMs) {
   return (await pollUntil(async () => {
     const children = await getChildSessions(ctx, parentID);
     return children.length > 0 ? children : undefined;
-  }, timeoutMs, 200)) ?? [];
+  }, { timeoutMs, intervalMs: 200 })) ?? [];
 }
 
 function messageTexts(raw) {
@@ -882,7 +865,7 @@ async function waitForAssistantTextContaining(ctx, sessionID, needle, timeoutMs)
   return await pollUntil(async () => {
     const text = messageTexts(await ctx.harness.getMessages(sessionID)).join("\n");
     return text.includes(needle) ? text : undefined;
-  }, timeoutMs, 300);
+  }, { timeoutMs, intervalMs: 300 });
 }
 
 async function waitForMcpServer(ctx, serverName, timeoutMs) {
@@ -896,7 +879,7 @@ async function waitForMcpServer(ctx, serverName, timeoutMs) {
       throw new Error(`MCP server "${serverName}" failed to connect in the isolated server`);
     }
     return undefined;
-  }, timeoutMs, 250);
+  }, { timeoutMs, intervalMs: 250 });
   if (entry) return entry;
   throw new Error(`MCP server "${serverName}" did not become connected (last status: ${JSON.stringify(lastEntry?.status ?? null)})`);
 }
@@ -1005,7 +988,7 @@ async function runDelegatedTask(ctx, options) {
       const permissionSeen = isRequiredPermission ? infos.some(isRequiredPermission) : true;
       if (isRequiredPermission && !permissionSeen) {
         if (!replyWithNonce && children.length === 0) throw new SoftMissError(`${label}: model finished without delegating a subagent`);
-        throw new Error(`${label}: expected subagent permission was not observed`);
+        throw new Error(`${label}: expected subagent permission was not observed (children=${children.length}, replyWithNonce=${Boolean(replyWithNonce)}, permissions=${JSON.stringify(infos.map((i) => i.action))})`);
       }
       if (requireChild && children.length === 0) {
         throw new Error(`${label}: no child session with parentID ${sessionID} was observed`);
@@ -1150,7 +1133,7 @@ async function scenarioQuotaBridge(ctx) {
       const status = await rpcCall(ctx, "status", { verbose: true });
       lastStatusText = [status?.summary, status?.markdown].filter((value) => typeof value === "string").join("\n");
       return lastStatusText.match(/http:\/\/127\.0\.0\.1:\d+\/quota\b/)?.[0];
-    }, Math.min(timeoutOf(ctx), 15_000), 300);
+    }, { timeoutMs: Math.min(timeoutOf(ctx), 15_000), intervalMs: 300 });
     if (!url) throw new Error(`quota-bridge: AgyRpc.status did not report a bound /quota URL: ${truncate(lastStatusText, 400)}`);
     const quota = await rpcCall(ctx, "quota", {});
     if (!quota || typeof quota !== "object" || !Array.isArray(quota.entries)) {
@@ -1274,7 +1257,7 @@ async function scenarioSessionCore(ctx) {
           throw new SoftMissError("session-core turn 3: model finished without edit/shell permission or perm-check.txt");
         }
         if (editOrShell.length === 0) throw new Error("session-core turn 3: perm-check.txt exists but no edit/shell permission was observed");
-        if (!fileExists) await pollUntil(() => (existsSync(permPath) && readFileSync(permPath, "utf8").trim().length > 0 ? true : undefined), 3000, 150);
+        if (!fileExists) await pollUntil(() => (existsSync(permPath) && readFileSync(permPath, "utf8").trim().length > 0 ? true : undefined), { timeoutMs: 3000, intervalMs: 150 });
         const finalContent = existsSync(permPath) ? readFileSync(permPath, "utf8") : "";
         if (!finalContent.includes(permNonce)) {
           throw new Error(`session-core turn 3: perm-check.txt does not contain the requested nonce (content=${truncate(finalContent, 120)})`);
@@ -1657,7 +1640,6 @@ async function scenarioSubagents(ctx) {
   writeFileSync(path.join(harness.wsDir, relPath), `${nonce}\n`, "utf8");
   const state = ctx.state;
   const agent = await resolveAgentName(ctx, "probe-agy-reader", "explore");
-  const model = chosenModelObject(ctx);
   const modelInstruction = agent !== "probe-agy-reader" && state.chosenModelRef ? ` Configure the subagent to use model "${state.chosenModelRef}".` : "";
 
   const permissions = [{ action: "opencode_agy_client.subagent", resource: "*", effect: "ask" }];
@@ -1666,10 +1648,10 @@ async function scenarioSubagents(ctx) {
     prompt,
     nonce,
     label: "subagents delegation",
-    promptOptions: { model },
     isRequiredPermission: isAgySubagentPermission,
     onPermission: allowAgySubagentOrRead,
   }, async (result, sessionID) => {
+    await assertTurnAssistantProvider(ctx, sessionID, result.turn, "agy-client", "subagents delegation");
     const subagentPermission = result.infos.find(isAgySubagentPermission);
     if (subagentPermission && subagentPermission.agent && subagentPermission.agent !== agent) {
       throw new Error(`subagents: permission metadata.agent=${JSON.stringify(subagentPermission.agent)}; expected ${JSON.stringify(agent)}`);
@@ -1706,6 +1688,7 @@ async function scenarioSubagents(ctx) {
       throw new Error("subagents: AgyRpc.status reported Parent session must use the agy-client provider");
     }
     const followUp = await runTurnAsserted(ctx, sessionID, "Reply with exactly: SUBAGENT-FOLLOWUP-OK", {}, "subagents follow-up turn");
+    await assertTurnAssistantProvider(ctx, sessionID, followUp, "agy-client", "subagents follow-up turn");
     return {
       status: "ok",
       sessionID,
@@ -2040,8 +2023,8 @@ async function scenarioOrchestrator(ctx) {
     }
     const globalSubagentsDisabled = /^\|\s*Subagents\s*\|\s*(?:disabled|unavailable)\b/im.test(mdText)
       || /^\s*Subagents\s+(?:disabled|unavailable)\b/im.test(plainText);
-    if (!globalSubagentsDisabled && !/Subagents[^\n]*omitted\s*\(\s*orchestrator\s*\)/i.test(sessionSection)) {
-      throw new Error(`orchestrator: AgyRpc.status did not report Subagents omitted (orchestrator) for Orchestrator session: ${truncate(sessionSection, 240)}`);
+    if (!globalSubagentsDisabled && !/Subagents[^\n]*omitted\s*\(\s*disabled on Orchestrator models\s*\)/i.test(sessionSection)) {
+      throw new Error(`orchestrator: AgyRpc.status did not report Subagents omitted (disabled on Orchestrator models) for Orchestrator session: ${truncate(sessionSection, 240)}`);
     }
     return {
       status: "ok",
@@ -2115,7 +2098,7 @@ async function scenarioMidTurnAndRestart(ctx) {
         sessionID,
         "Call the ask_question tool to ask me for a one-word confirmation code, then wait for my answer.",
       );
-      const observedForm = await pollUntil(async () => (await listFormsFor(ctx, sessionID)).find(isAgyQuestionForm), timeoutOf(ctx), 200);
+      const observedForm = await pollUntil(async () => (await listFormsFor(ctx, sessionID)).find(isAgyQuestionForm), { timeoutMs: timeoutOf(ctx), intervalMs: 200 });
       if (!observedForm) {
         throw new SoftMissError("mid-turn-and-restart: timed out waiting for a pending question form before restarting the server");
       }

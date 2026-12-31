@@ -120,14 +120,12 @@ export function extractQuestionAnswersFromForm(fields: readonly any[], answer: R
   for (const field of fields) {
     const key = typeof field?.key === "string" ? field.key : "";
     if (!key) continue;
-    const labels = new Map<string, string>();
-    for (const opt of Array.isArray(field.options) ? field.options : []) {
-      if (typeof opt?.value === "string") labels.set(opt.value, nonEmptyStr(opt.label) ?? opt.value);
-    }
-    const raw = answer?.[key];
+    const opts: readonly any[] | undefined = Array.isArray(field.options) ? field.options : undefined;
+    const labels = opts?.length ? new Map(opts.filter((opt) => typeof opt?.value === "string").map((opt): [string, string] => [opt.value, nonEmptyStr(opt.label) ?? opt.value])) : undefined;
+    const raw = answer?.[key], label = (s: string) => labels?.get(s) ?? s;
     const answers = Array.isArray(raw)
-      ? raw.map((v) => String(v).trim()).filter(Boolean).map((s) => labels.get(s) ?? s)
-      : typeof raw === "string" && raw.trim() ? [labels.get(raw.trim()) ?? raw.trim()]
+      ? raw.map((v) => String(v).trim()).filter(Boolean).map(label)
+      : typeof raw === "string" && raw.trim() ? [label(raw.trim())]
         : typeof raw === "boolean" || typeof raw === "number" ? [String(raw)] : [];
     items.push({ question: nonEmptyStr(field.title) ?? key, answers });
   }
@@ -135,14 +133,16 @@ export function extractQuestionAnswersFromForm(fields: readonly any[], answer: R
 }
 
 const cleanOneLine = (s: string) => scrubSecrets(s).replace(/\s+/g, " ").trim();
-const formatPairs = (items: readonly ResolvedQuestionItem[], esc?: boolean) =>
-  items.map((item) => { const a = item.answers.length > 0 ? cleanOneLine(item.answers.join(", ")) : "Unanswered"; return [cleanOneLine(item.question), esc ? a.replace(/\*/g, "\\*") : a] as const; });
-
-export const formatQuestionToolOutput = (items: readonly ResolvedQuestionItem[]): string =>
-  `User has answered your questions: ${formatPairs(items).map(([q, a]) => `"${q}"="${a}"`).join(", ")}.`;
-
-export const formatQuestionAnswersMarkdown = (items: readonly ResolvedQuestionItem[]): string =>
-  items.length === 0 ? "" : formatPairs(items, true).map(([q, a]) => `> ${q}  \n> **${a}**`).join("\n>\n");
+const formatPairs = (items: readonly ResolvedQuestionItem[]) =>
+  items.map((item) => [cleanOneLine(item.question), item.answers.length > 0 ? cleanOneLine(item.answers.join(", ")) : "Unanswered"] as const);
+const renderQuestionToolOutput = (pairs: ReadonlyArray<readonly [string, string]>) => `User has answered your questions: ${pairs.map(([q, a]) => `"${q}"="${a}"`).join(", ")}.`;
+const renderQuestionAnswersMarkdown = (pairs: ReadonlyArray<readonly [string, string]>) => pairs.length === 0 ? "" : pairs.map(([q, a]) => `> ${q}  \n> **${a.replace(/\*/g, "\\*")}**`).join("\n>\n");
+export const formatQuestionToolOutput = (items: readonly ResolvedQuestionItem[]): string => renderQuestionToolOutput(formatPairs(items));
+export const formatQuestionAnswersMarkdown = (items: readonly ResolvedQuestionItem[]): string => renderQuestionAnswersMarkdown(formatPairs(items));
+export const formatQuestionAnswerOutputs = (items: readonly ResolvedQuestionItem[]): { toolOutput: string; markdown: string } => {
+  const pairs = formatPairs(items);
+  return { toolOutput: renderQuestionToolOutput(pairs), markdown: renderQuestionAnswersMarkdown(pairs) };
+};
 
 export function isInteractionPermissionRequest(params: AcpPermissionRequestParams): boolean {
   const opts = params.options ?? [];

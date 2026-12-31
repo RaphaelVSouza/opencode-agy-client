@@ -192,9 +192,28 @@ function summarizePluginEntry(entry) {
   return summary;
 }
 
-function extractModelVariants(entry) {
-  if (!Array.isArray(entry?.variants)) return [];
-  return entry.variants.map((variant) => (typeof variant === "string" ? variant.trim() : typeof variant?.id === "string" ? variant.id.trim() : "")).filter(Boolean);
+export function extractVariantIds(variants) {
+  if (!Array.isArray(variants)) return [];
+  return variants
+    .map((variant) => (typeof variant === "string" ? variant : [variant?.id, variant?.value, variant?.name].find((value) => typeof value === "string") ?? ""))
+    .map((id) => id.trim())
+    .filter(Boolean);
+}
+
+export function splitVariantRef(value) {
+  const hash = value.indexOf("#");
+  if (hash < 0) return { base: value, variant: undefined };
+  return { base: value.slice(0, hash), variant: value.slice(hash + 1) || undefined };
+}
+
+export async function pollUntil(probe, { timeoutMs = 0, intervalMs = 200 } = {}) {
+  const deadline = Date.now() + Math.max(0, timeoutMs);
+  while (Date.now() < deadline) {
+    const hit = await probe();
+    if (hit !== undefined) return hit;
+    if (intervalMs > 0) await sleep(intervalMs);
+  }
+  return undefined;
 }
 
 function normalizeModelEntry(entry) {
@@ -202,7 +221,7 @@ function normalizeModelEntry(entry) {
   const rawId = typeof entry?.id === "string" && entry.id ? entry.id : typeof entry?.modelID === "string" ? entry.modelID : "";
   if (!providerID || !rawId) return undefined;
   const modelID = typeof entry.modelID === "string" && entry.modelID ? entry.modelID : rawId;
-  return { ...entry, providerID, id: rawId, modelID, variants: extractModelVariants(entry) };
+  return { ...entry, providerID, id: rawId, modelID, variants: extractVariantIds(entry?.variants) };
 }
 
 function extractAgyModelIds(modelData) {
@@ -684,10 +703,9 @@ export function createIsolatedHarness(options = {}) {
 
   const waitForPlugin = async (pluginTimeoutMs = 20000) => {
     const pluginPath = `/api/plugin?${defaultLocationQuery}`;
-    const pluginDeadline = Date.now() + pluginTimeoutMs;
     let lastPluginStatus;
     let lastPluginText = "";
-    while (Date.now() < pluginDeadline) {
+    const loaded = await pollUntil(async () => {
       isAlive();
       markLocationVisited(wsDirPosix);
       const pluginRes = await api("GET", pluginPath);
@@ -707,8 +725,9 @@ export function createIsolatedHarness(options = {}) {
           return { loaded: true, matched: summarizePluginEntry(match), entry: match };
         }
       }
-      await sleep(300);
-    }
+      return undefined;
+    }, { timeoutMs: pluginTimeoutMs, intervalMs: 300 });
+    if (loaded) return loaded;
     throw new Error(
       `timed out waiting for plugin opencode-agy-client to load (last HTTP ${lastPluginStatus ?? "none"}${lastPluginText ? `: ${truncate(lastPluginText, 300)}` : ""})`,
     );
@@ -726,11 +745,14 @@ export function createIsolatedHarness(options = {}) {
     };
     let modelFetch = await fetchModels();
     let retried = false;
-    const modelDeadline = Date.now() + modelsTimeoutMs;
-    while (modelFetch.ids.length === 0 && Date.now() < modelDeadline) {
-      retried = true;
-      await sleep(500);
-      modelFetch = await fetchModels();
+    if (modelFetch.ids.length === 0) {
+      const matched = await pollUntil(async () => {
+        retried = true;
+        await sleep(500);
+        modelFetch = await fetchModels();
+        return modelFetch.ids.length > 0 ? modelFetch : undefined;
+      }, { timeoutMs: modelsTimeoutMs, intervalMs: 0 });
+      if (matched) modelFetch = matched;
     }
     if (!modelFetch.res.ok) throw new Error(httpFailure("GET /api/model", modelFetch.res, 400));
     if (modelFetch.ids.length === 0) throw new Error("GET /api/model returned 0 agy-client models");

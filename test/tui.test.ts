@@ -322,7 +322,7 @@ describe("src/tui.tsx", () => {
     expect(d.patches).toEqual([{ quotaBridge: { port: null } }, { quotaBridge: { port: null } }]);
     expect(d.promptOpts).toHaveLength(2);
     for (const opts of d.promptOpts) {
-      expect(opts).toMatchObject({ title: "Quota bridge port", description: "Enter a port from 1 to 65535, or leave empty for an automatic port.", value: "", placeholder: "Automatic" });
+      expect(opts).toMatchObject({ title: "Quota bridge port", description: "Enter a port from 1 to 65535, or leave empty (or 0) for an automatic port.", value: "", placeholder: "Automatic" });
     }
     const messages = h.toasts.map((t: any) => t.message);
     expect(messages.filter((message: string) => message === "Quota bridge port set to automatic.")).toHaveLength(2);
@@ -339,7 +339,7 @@ describe("src/tui.tsx", () => {
     expect(option("quotaBridge.token")).not.toHaveProperty("disabled");
     expect(option("tui.sidebar")).not.toHaveProperty("disabled");
     expect(d.promptCalls).toBe(0);
-    expect(h.toasts).toContainEqual(expect.objectContaining({ title: "Quota bridge token", message: "Read-only while OPENCODE_AGY_QUOTA_BRIDGE_TOKEN is set.", variant: "info" }));
+    expect(h.toasts).toContainEqual(expect.objectContaining({ title: "Quota bridge token", message: "Read-only while OPENCODE_AGY_QUOTA_BRIDGE_TOKEN is set. Unset that variable to edit it here.", variant: "info" }));
   }, { flush: 1, setup: (h) => {
       h.rpc.getSettings = async () => ({
         ...baseSettings,
@@ -403,8 +403,8 @@ describe("src/tui.tsx", () => {
       ["disables forwarding opt-in", { mcpForward: { allow: ["docs"] } }, ["mcpForward.servers", "docs", undefined, undefined], [{ mcpForward: { allow: [], deny: [] } }]],
       ["removes stale Code Mode entries", { codeMode: { mcpAllow: ["ghost"], mcpDeny: ["ghost"] } }, ["codeMode.mcpServers", "ghost", undefined, undefined], [{ codeMode: { mcpAllow: [], mcpDeny: [] } }]],
       ["removes stale forwarding entries", { mcpForward: { allow: ["ghost"], deny: ["ghost"] } }, ["mcpForward.servers", "ghost", undefined, undefined], [{ mcpForward: { allow: [], deny: [] } }]],
-      ["toasts ineligible Code Mode server", {}, ["codeMode.mcpServers", "remote-api", undefined, undefined], [], { title: "Code Mode MCP servers", message: "remote-api cannot run in Code Mode.", variant: "info" }],
-      ["toasts ineligible forwarding server", {}, ["mcpForward.servers", "local-only", undefined, undefined], [], { title: "MCP forwarding servers", message: "local-only cannot be forwarded.", variant: "info" }],
+      ["toasts ineligible Code Mode server", {}, ["codeMode.mcpServers", "remote-api", undefined, undefined], [], { title: "Code Mode MCP servers", message: "remote-api cannot run in Code Mode (remote · connected · cannot run in Code Mode).", variant: "info" }],
+      ["toasts ineligible forwarding server", {}, ["mcpForward.servers", "local-only", undefined, undefined], [], { title: "MCP forwarding servers", message: "local-only cannot be forwarded (local · connected · cannot be forwarded).", variant: "info" }],
     ];
     test.each(rows)("MCP picker %s", async (_label, effectivePatch, picks, expectedPatches, toast) => {
       await runTui(undefined, { flush: 1, setup: (h) => {
@@ -687,11 +687,99 @@ describe("src/tui.tsx", () => {
     await globalCommand(h, "agy-client.settings").run();
     expect(patches).toEqual([{ tui: { sidebar: true } }]);
   }, { flush: 1 });
+  tuiTest("settings dialog opens immediately from the cached snapshot and refreshes settings in the background", undefined, async (h) => {
+    await flushMicrotasks(25);
+    const refresh = deferred<any>();
+    let settingsCalls = 0;
+    h.rpc.getSettings = () => {
+      settingsCalls += 1;
+      return refresh.promise;
+    };
+    const selectOpts: any[] = [];
+    const selectGates: Array<ReturnType<typeof deferred<any>>> = [];
+    h.context.ui.dialog.select = (opts: any) => {
+      selectOpts.push(opts);
+      const gate = deferred<any>();
+      selectGates.push(gate);
+      return gate.promise;
+    };
+    const patches: any[] = [];
+    h.rpc.updateSettings = async (patch: any) => { patches.push(patch); return baseSettings; };
+    const run = globalCommand(h, "agy-client.settings").run();
+    expect(selectOpts).toHaveLength(1);
+    expect(settingsCalls).toBe(1);
+    expect(selectOpts[0]!.options.find((option: any) => option.value === "tui.sidebar")?.footer).toBe("On");
+
+    const updated = {
+      ...baseSettings,
+      effective: { ...baseSettings.effective, tui: { ...baseSettings.effective.tui, sidebar: false } },
+      updatedAt: 2,
+    };
+    refresh.resolve(updated);
+    await flushMicrotasks(10);
+    selectGates[0]!.resolve("tui.sidebar");
+    await flushMicrotasks(10);
+    expect(selectOpts).toHaveLength(2);
+    expect(selectGates).toHaveLength(2);
+    selectGates[1]!.resolve(undefined);
+    await run;
+    expect(patches).toEqual([{ tui: { sidebar: true } }]);
+  }, { flush: 1 });
+  tuiTest("stale background settings refresh responses are ignored after the dialog closes", undefined, async (h) => {
+    await flushMicrotasks(25);
+    const stale = deferred<any>();
+    h.rpc.getSettings = () => stale.promise;
+    h.context.ui.dialog.select = async () => undefined;
+    await globalCommand(h, "agy-client.settings").run();
+
+    h.rpc.getSettings = () => new Promise(() => {});
+    const patches: any[] = [];
+    h.rpc.updateSettings = async (patch: any) => { patches.push(patch); return baseSettings; };
+    const selectOpts: any[] = [];
+    const selectGates: Array<ReturnType<typeof deferred<any>>> = [];
+    h.context.ui.dialog.select = (opts: any) => {
+      selectOpts.push(opts);
+      const gate = deferred<any>();
+      selectGates.push(gate);
+      return gate.promise;
+    };
+    const run = globalCommand(h, "agy-client.settings").run();
+    expect(selectOpts).toHaveLength(1);
+    stale.resolve({
+      ...baseSettings,
+      effective: { ...baseSettings.effective, tui: { ...baseSettings.effective.tui, sidebar: false } },
+      updatedAt: 2,
+    });
+    await flushMicrotasks(10);
+    selectGates[0]!.resolve("tui.sidebar");
+    await flushMicrotasks(10);
+    expect(selectOpts).toHaveLength(2);
+    selectGates[1]!.resolve(undefined);
+    await run;
+    expect(patches).toEqual([{ tui: { sidebar: false } }]);
+  }, { flush: 1 });
+  {
+    let settings!: ReturnType<typeof deferred<any>>;
+    tuiTest("settings dialog cold open awaits getSettings when no cached snapshot exists", undefined, async (h) => {
+      const selectOpts: any[] = [];
+      h.context.ui.dialog.select = async (opts: any) => { selectOpts.push(opts); return undefined; };
+      const run = globalCommand(h, "agy-client.settings").run();
+      await flushMicrotasks(10);
+      expect(selectOpts).toHaveLength(0);
+      settings.resolve(baseSettings);
+      await run;
+      expect(selectOpts).toHaveLength(1);
+    }, { flush: 1, setup: (h) => {
+        settings = deferred<any>();
+        h.rpc.status = () => new Promise(() => {});
+        h.rpc.getSettings = () => settings.promise;
+      } });
+  }
   tuiTest("quota bridge token rejects whitespace-only input and clears only empty input", undefined, async (h) => {
     const d = createSettingsDialogDriver(h, ["quotaBridge.token", "quotaBridge.token", undefined], ["   ", ""]);
     await globalCommand(h, "agy-client.settings").run();
     expect(d.patches).toEqual([{ quotaBridge: { token: null } }]);
-    expect(h.toasts).toContainEqual(expect.objectContaining({ title: "Quota bridge token", message: "Remove spaces at the start or end of the token.", variant: "error" }));
+    expect(h.toasts).toContainEqual(expect.objectContaining({ title: "Quota bridge token", message: "Remove spaces or whitespace at the start or end of the token.", variant: "error" }));
   }, { flush: 1 });
   {
     let clears = 0;
@@ -718,15 +806,22 @@ describe("src/tui.tsx", () => {
   });
   tuiTest("block transitions carry sessionID on the toast and notify attention with error/done sounds, swallowing rejections", sessionRouter, async (h) => {
     emitState(h, { kind: "cooldown", untilMs: Date.now() + 60_000, message: "Rate limited; retry later." });
-    expect(h.toasts.at(-1)).toEqual({ title: "Antigravity paused", message: "Antigravity quota is paused during cooldown.", variant: "warning", sessionID: "sess-1" });
-    expect(h.attentions.at(-1)).toEqual({ title: "Antigravity paused", message: "Antigravity quota is paused during cooldown.", notification: { when: "blurred" }, sound: { name: "error", when: "always" } });
+    expect(h.toasts.at(-1)).toEqual({ title: "Antigravity paused", message: "Antigravity requests and quota checks are paused during cooldown.", variant: "warning", sessionID: "sess-1" });
+    expect(h.attentions.at(-1)).toEqual({ title: "Antigravity paused", message: "Antigravity requests and quota checks are paused during cooldown.", notification: { when: "blurred" }, sound: { name: "error", when: "always" } });
     emitState(h, { kind: "none" });
     expect(h.toasts.at(-1)).toMatchObject({ title: "Antigravity resumed", variant: "success", sessionID: "sess-1" });
-    expect(h.attentions.at(-1)).toEqual({ title: "Antigravity resumed", message: "Antigravity quota checks are active again.", notification: { when: "blurred" }, sound: { name: "done", when: "always" } });
+    expect(h.attentions.at(-1)).toEqual({ title: "Antigravity resumed", message: "Antigravity requests and quota checks are active again.", notification: { when: "blurred" }, sound: { name: "done", when: "always" } });
     h.context.attention.notify = async (opts: any) => { h.attentions.push(opts); throw new Error("attention boom"); };
     expect(() => emitState(h, { kind: "tos_disabled", message: "Account disabled for a Terms of Service violation." })).not.toThrow();
     await flushMicrotasks();
     expect(h.attentions.at(-1)?.sound).toEqual({ name: "error", when: "always" });
+  }, { flush: 15 });
+  tuiTest("manual status refresh surfaces block transition toast and attention notice", sessionRouter, async (h) => {
+    await flushMicrotasks(25);
+    h.rpc.status = async () => ({ ...baseStatus, block: { kind: "cooldown", untilMs: Date.now() + 60_000, message: "Rate limited; retry later." } });
+    await globalCommand(h, "agy-client.status").run();
+    expect(h.toasts.at(-1)).toEqual({ title: "Antigravity paused", message: "Antigravity requests and quota checks are paused during cooldown.", variant: "warning", sessionID: "sess-1" });
+    expect(h.attentions.at(-1)).toEqual({ title: "Antigravity paused", message: "Antigravity requests and quota checks are paused during cooldown.", notification: { when: "blurred" }, sound: { name: "error", when: "always" } });
   }, { flush: 15 });
   {
     let timeouts!: ReturnType<typeof captureTimeouts>;
@@ -736,7 +831,7 @@ describe("src/tui.tsx", () => {
       expect(scheduled).toBeDefined();
       scheduled!();
       await flushMicrotasks(20);
-      const message = 'Update available for Antigravity plugin (current: 0.9.0). Run "Antigravity: Check for updates" to install.';
+      const message = 'Antigravity plugin update available (0.9.0). Run "Antigravity: Check for updates" to install.';
       expect(h.toasts).toContainEqual(expect.objectContaining({ title: "Antigravity Update Available", message, variant: "info", duration: 8000 }));
       expect(h.attentions.at(-1)).toEqual({ title: "Antigravity Update Available", message, notification: { when: "blurred" }, sound: { name: "done", when: "always" } });
       expect(h.attentions.at(-1)?.sound?.name).not.toBe("error");
@@ -984,7 +1079,7 @@ describe("src/tui.tsx", () => {
       const modal = h2.layers.filter((layer) => layer.mode === "modal").at(-1);
       modal.commands.find((c: any) => c.bind === "c").run();
       const tree = h2.dialogShows.at(-1)!();
-      expect(findAll(tree, "text").map((node: any) => node.props.children)).toContain("Copy unavailable");
+      expect(findAll(tree, "text").map((node: any) => node.props.children)).toContain("Clipboard copy unavailable in this terminal.");
     } finally { cleanup2(); await flushMicrotasks(10); }
   });
   {
@@ -1545,6 +1640,25 @@ describe("src/tui.tsx", () => {
     expect(clock.intervals).toHaveLength(2);
     expect(activeIntervals()[0]!.unrefCalls).toBe(1);
     cleanup();
+    expect(activeIntervals()).toHaveLength(0);
+  }, { clock: true, setup: (h) => {
+      h.rpc.status = async () => ({ ...baseStatus, tui: { ...baseStatus.tui, quotaIndicator: true, sidebar: true } });
+      h.rpc.getSettings = async () => ({ ...baseSettings, effective: { ...baseSettings.effective, tui: { ...baseSettings.effective.tui, quotaIndicator: true, sidebar: true } } });
+      h.context.ui.model.current = () => ({ providerID: "agy-client", modelID: "gemini-3" });
+    } });
+  tuiTest("quota countdown ticker idles for expired or invalid resetTimeIso and stops when reset passes", sessionRouter, async (h, _cleanup, clock) => {
+    await flushMicrotasks(25);
+    const activeIntervals = () => clock.intervals.filter((item) => !item.cleared);
+    const base = clock.now();
+    emitQuotaUpdated(h, [{ name: "gemini", label: "Gemini", percentRemaining: 40, resetTimeIso: new Date(base - 60_000).toISOString() }], base);
+    expect(activeIntervals()).toHaveLength(0);
+    emitQuotaUpdated(h, [{ name: "gemini", label: "Gemini", percentRemaining: 40, resetTimeIso: "not-a-date" }], base);
+    expect(activeIntervals()).toHaveLength(0);
+    const resetAt = base + 120_000;
+    emitQuotaUpdated(h, [{ name: "gemini", label: "Gemini", percentRemaining: 40, resetTimeIso: new Date(resetAt).toISOString() }], base);
+    expect(activeIntervals()).toHaveLength(1);
+    clock.setNow(resetAt);
+    activeIntervals()[0]!.fn();
     expect(activeIntervals()).toHaveLength(0);
   }, { clock: true, setup: (h) => {
       h.rpc.status = async () => ({ ...baseStatus, tui: { ...baseStatus.tui, quotaIndicator: true, sidebar: true } });
