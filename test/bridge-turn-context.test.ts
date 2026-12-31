@@ -8328,6 +8328,55 @@ process.stdin.on("data", (chunk) => {
         expect(storage.data.has(key)).toBe(false);
     });
   });
+
+  test("resumeInterruptedTurns writes each resumed deletion once and skips writes on location mismatch", async () => {
+    await withTempDir("agy-resume-persist-once-", async (directory) => {
+      const storage = createStorage();
+      const syntheticCalls: string[] = [];
+      const bridge = minimalTrackedBridge(directory, storage, {}, {
+        session: {
+          get: async ({ sessionID }: any) => ({ id: sessionID, model: { providerID: "agy-client", id: "gemini-4-neon" }, location: { directory } }),
+          synthetic: async ({ sessionID }: any) => { syntheticCalls.push(sessionID); },
+          wait: async () => {},
+          context: async () => [],
+        },
+      });
+      // SAFETY: test inspects the private interrupted-turns storage key.
+      const key = (bridge as any).interruptedTurnsStorageKey();
+      await storage.set(key, { savedAt: Date.now(), reason: "reload", sessions: ["ses_w1", "ses_w2"] });
+      const setSpy = spyOn(storage, "set");
+      const removeSpy = spyOn(storage, "remove");
+
+      await bridge.resumeInterruptedTurns({ settleTimeoutMs: 20, retryDelaysMs: [], jitterMaxMs: 0 });
+      expect(syntheticCalls).toEqual(["ses_w1", "ses_w2"]);
+      const keySets = setSpy.mock.calls.filter(([k]) => k === key);
+      expect(keySets).toHaveLength(1);
+      expect((keySets[0]![1] as { sessions?: string[] }).sessions).toEqual(["ses_w2"]);
+      expect(removeSpy.mock.calls.filter(([k]) => k === key)).toHaveLength(1);
+      expect(storage.data.has(key)).toBe(false);
+      setSpy.mockRestore();
+      removeSpy.mockRestore();
+
+      const legacyKey = "opencode-agy-client:interrupted-turns";
+      await storage.set(legacyKey, { savedAt: Date.now(), reason: "reload", sessions: ["ses_m1", "ses_m2"] });
+      const mismatchSetSpy = spyOn(storage, "set");
+      const mismatchRemoveSpy = spyOn(storage, "remove");
+
+      // SAFETY: test exercises legacy interrupted-turn claims through the private helper.
+      await (bridge as any).resumeInterruptedTurnsFrom(legacyKey, {
+        settleTimeoutMs: 20,
+        retryDelaysMs: [],
+        jitterMaxMs: 0,
+        claimLocationKey: path.join(directory, "other-location"),
+      });
+      expect(syntheticCalls).toEqual(["ses_w1", "ses_w2"]);
+      expect(mismatchSetSpy).not.toHaveBeenCalled();
+      expect(mismatchRemoveSpy).not.toHaveBeenCalled();
+      expect((await storage.get(legacyKey) as { sessions?: string[] } | undefined)?.sessions).toEqual(["ses_m1", "ses_m2"]);
+      mismatchSetSpy.mockRestore();
+      mismatchRemoveSpy.mockRestore();
+    });
+  });
 });
 
 describe("typed ACP error classes", () => {

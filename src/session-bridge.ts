@@ -5117,7 +5117,7 @@ export class AgySessionBridge {
     if (dropIds.size > 0) await persist();
 
     for (const [i, sessionID] of ids.filter((id) => readySet.has(id)).entries()) {
-      if (this.disposed || ttlExpired()) { await persist(); return; }
+      if (this.disposed || ttlExpired()) return;
       if (i > 0 && opts.jitterMaxMs > 0) { const j = Math.floor(Math.random() * opts.jitterMaxMs); if (j > 0 && !(await this.waitAbortable(j))) return; }
       let lastError = "", resumed = false;
       for (let a = 0; a < attempts && !this.disposed && !ttlExpired(); a++) {
@@ -5137,7 +5137,6 @@ export class AgySessionBridge {
       await persist();
       if (!resumed) this.addStartupWarning("reload resume", `Could not resume interrupted session automatically (${lastError || "resume failed"}). Open the session and send a message to continue.`);
     }
-    await persist();
   }
 
   private emitPart(turn: ActiveTurn, part: any) { try { turn.controller?.enqueue(part); } catch {} }
