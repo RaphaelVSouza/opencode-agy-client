@@ -6723,6 +6723,113 @@ describe("SubagentBroker Wave 1 security and reliability regressions", () => {
   });
 });
 
+describe("SubagentBroker unsettled child guards", () => {
+  const model = { providerID: "agy-client", id: "gemini-4-neon" };
+  const beginUnsettledRun = (broker: any, childID: string, options?: { readonly readOnly?: boolean }) => broker.beginRun(
+    { parentSessionID: "p1", parentAgent: "build", cwd: process.cwd() },
+    `unsettled ${childID}`,
+    { id: "explore", model, readOnly: options?.readOnly ?? true, description: "" },
+    { runID: `${childID}-run`, childSessionID: childID, continueSessionID: childID },
+  );
+  const failSettle = (ctx: any) => {
+    ctx.session.wait = async () => { throw new Error("wait failed"); };
+    ctx.session.remove = async () => { throw new Error("remove failed"); };
+  };
+
+  test.each([undefined, { removeIfUnsettled: false }])("a failed settle with options %p keeps guards until session.deleted", async (options) => {
+    await withHarness(async (harness, ctx) => {
+      const broker = brokerInternals(harness.broker);
+      const childID = "unsettled-guard-child";
+      failSettle(ctx);
+      await broker.cancelRun(beginUnsettledRun(broker, childID), "CANCELLED", "cancelled while child still running", options);
+      expect(broker.childRuns.has(childID)).toBe(false);
+      expect(harness.broker.isChildSession(childID)).toBe(true);
+      expect(harness.broker.isReadOnlyChildSession(childID)).toBe(true);
+      expect(harness.broker.ownsChildSession("p1", childID)).toBe(true);
+
+      const event: Record<string, unknown> = { sessionID: childID, action: "edit", resources: ["src/index.ts"] };
+      await broker.evaluatePermission(event);
+      expect(event.effect).toBe("deny");
+      await expect(broker.beforeTool({ sessionID: childID, tool: "edit", args: { path: "src/index.ts" } })).rejects.toThrow("read-only");
+
+      await harness.broker.handleEvent({ type: "session.deleted", data: { sessionID: childID } });
+      expect(harness.broker.isChildSession(childID)).toBe(false);
+    });
+  });
+
+  test("a successful wait or remove leaves no guard", async () => {
+    for (const settledBy of ["wait", "remove"] as const) {
+      await withHarness(async (harness, ctx) => {
+        const broker = brokerInternals(harness.broker);
+        failSettle(ctx);
+        ctx.session[settledBy] = async () => {};
+        await broker.cancelRun(beginUnsettledRun(broker, "settled-child"), "CANCELLED", "cancelled");
+        expect(harness.broker.isChildSession("settled-child")).toBe(false);
+      });
+    }
+  });
+
+  test("a settle that succeeds after the run was finished elsewhere releases the interim guard", async () => {
+    await withHarness(async (harness, ctx) => {
+      const broker = brokerInternals(harness.broker);
+      const gate = makeGate("late-settle");
+      ctx.session.wait = async () => { gate.markEntered(); await gate.releasePromise; };
+      const run = beginUnsettledRun(broker, "late-settle-child");
+      const cancelTask = broker.cancelRun(run, "CANCELLED", "cancelled");
+      await gate.enteredPromise;
+      broker.finishRun(run);
+      expect(harness.broker.isChildSession("late-settle-child")).toBe(true);
+      gate.release();
+      await cancelTask;
+      expect(harness.broker.isChildSession("late-settle-child")).toBe(false);
+    });
+  });
+
+  test("session.deleted clears an older guard while a new run is active, and a pending settle does not restore it", async () => {
+    await withHarness(async (harness, ctx) => {
+      const broker = brokerInternals(harness.broker);
+      const childID = "deleted-active-child";
+      failSettle(ctx);
+      await broker.cancelRun(beginUnsettledRun(broker, childID), "CANCELLED", "cancelled");
+      expect(broker.unsettledChildGuards.has(childID)).toBe(true);
+
+      const gate = makeGate("deleted-active");
+      ctx.session.wait = async () => { gate.markEntered(); await gate.releasePromise; throw new Error("wait failed"); };
+      const run = beginUnsettledRun(broker, childID, { readOnly: false });
+      const cancelTask = broker.cancelRun(run, "CANCELLED", "cancelled again");
+      await gate.enteredPromise;
+      const deleteTask = harness.broker.handleEvent({ type: "session.deleted", data: { sessionID: childID } });
+      expect(broker.unsettledChildGuards.has(childID)).toBe(false);
+      gate.release();
+      await Promise.all([cancelTask, deleteTask]);
+      expect(harness.broker.isChildSession(childID)).toBe(false);
+    });
+  });
+
+  test("guards expire after the TTL and the oldest are evicted past the size cap", async () => {
+    await withHarness(async (harness, ctx) => {
+      const broker = brokerInternals(harness.broker);
+      failSettle(ctx);
+      const now = Date.now();
+      const clock = spyOn(Date, "now").mockImplementation(() => now);
+      try {
+        broker.finishRun(beginUnsettledRun(broker, "ttl-child"));
+        clock.mockImplementation(() => now + 60 * 60_000);
+        expect(harness.broker.isChildSession("ttl-child")).toBe(true);
+        clock.mockImplementation(() => now + 60 * 60_000 + 1);
+        expect(harness.broker.isChildSession("ttl-child")).toBe(false);
+        expect(harness.broker.ownsChildSession("p1", "ttl-child")).toBe(false);
+        for (let i = 0; i <= 100; i += 1) broker.finishRun(beginUnsettledRun(broker, `cap-child-${i}`));
+        expect(broker.unsettledChildGuards.size).toBe(100);
+        expect(harness.broker.isChildSession("cap-child-0")).toBe(false);
+        expect(harness.broker.isChildSession("cap-child-100")).toBe(true);
+      } finally {
+        clock.mockRestore();
+      }
+    });
+  });
+});
+
 describe("SubagentBroker reload awareness", () => {
   test("waitForHydration resolves immediately when idle and waits for in-flight hydration", async () => {
     await withHarness(async (harness, ctx) => {

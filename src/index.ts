@@ -109,10 +109,11 @@ export default Plugin.define({
   async setup(ctx: Plugin.Context) {
     const bridgeGeneration = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
     const rawOpts: Record<string, any> = (ctx.options ?? {}) as Record<string, any>;
-    const readStorage = async (key: string) => ctx.storage.get(key).catch(() => undefined);
     const envQuotaPort = () => parseEnvQuotaBridgePort(process.env[QUOTA_BRIDGE_PORT_ENV]);
-
-    const [rawStoredOverrides, migratedMarker] = await Promise.all([readStorage(SETTINGS_STORAGE_KEY), readStorage(SETTINGS_MIGRATED_STORAGE_KEY)]);
+    const [rawStoredOverrides, migratedMarker] = await Promise.all([
+      ctx.storage.get(SETTINGS_STORAGE_KEY),
+      ctx.storage.get(SETTINGS_MIGRATED_STORAGE_KEY),
+    ]).catch((cause: unknown) => { throw new Error("Could not load saved Antigravity settings.", { cause }); });
     let storedOverrides: StoredSettingsOverrides = sanitizeStoredOverrides(rawStoredOverrides);
     const legacyPresent = hasLegacyPluginOptions(rawOpts);
     let legacyOptionsNotice: string | undefined;

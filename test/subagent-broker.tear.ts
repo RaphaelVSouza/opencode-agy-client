@@ -27,6 +27,9 @@ interface ChildState {
   outcome?: "succeeded" | "failed" | "interrupted";
 }
 
+const UNSETTLED_GUARD_SCENARIOS = ["cancel", "preserve", "deleteRace", "reconcile", "restore", "expiry"] as const;
+type UnsettledGuardScenario = (typeof UNSETTLED_GUARD_SCENARIOS)[number];
+
 interface BrokerApp {
   broker: SubagentBroker;
   cap: SubagentCapability;
@@ -76,6 +79,8 @@ interface BrokerApp {
   restoredParentLifecycleOk: boolean;
   restoredParentLifecycleIssue: string | null;
   unsetModelAttachIssue: string | null;
+  readonly unsettledGuardOk: Set<UnsettledGuardScenario>;
+  unsettledGuardIssue: string | null;
   activeInterruptedWrites: number;
   maxConcurrentInterruptedWrites: number;
   discoveryFaultIssue: string | null;
@@ -121,6 +126,9 @@ interface BrokerSnapshot {
   readonly restoredParentLifecycleOk: boolean;
   readonly restoredParentLifecycleIssue: string | null;
   readonly unsetModelAttachIssue: string | null;
+  readonly unsettledGuardOk: readonly UnsettledGuardScenario[];
+  readonly unsettledGuardIssue: string | null;
+  readonly unsettledGuardsSize: number;
   readonly maxConcurrentInterruptedWrites: number;
   readonly discoveryFaultIssue: string | null;
 }
@@ -142,6 +150,7 @@ type Action =
   | { readonly op: "parentSwitchOrchestrator" }
   | { readonly op: "revokeCapOnlyPreservesActiveRuns" }
   | { readonly op: "restoredParentLifecycleWithoutCap" }
+  | { readonly op: "unsettledGuard"; readonly scenario: UnsettledGuardScenario }
   | { readonly op: "continueChild"; readonly childSlot: 0 | 1 }
   | { readonly op: "cancelChild"; readonly childSlot: 0 | 1 }
   | { readonly op: "issueChildCap"; readonly childSlot: 0 | 1 }
@@ -187,6 +196,7 @@ type Reply =
   | { readonly op: "parentSwitchOrchestrator"; readonly ok: boolean }
   | { readonly op: "revokeCapOnlyPreservesActiveRuns"; readonly ok: boolean }
   | { readonly op: "restoredParentLifecycleWithoutCap"; readonly ok: boolean }
+  | { readonly op: "unsettledGuard"; readonly scenario: UnsettledGuardScenario; readonly ok: boolean }
   | {
       readonly op: "continueChild";
       readonly childSlot: 0 | 1;
@@ -543,6 +553,8 @@ function createBrokerApp(): BrokerApp {
     restoredParentLifecycleOk: false,
     restoredParentLifecycleIssue: null,
     unsetModelAttachIssue: null,
+    unsettledGuardOk: new Set(),
+    unsettledGuardIssue: null,
     activeInterruptedWrites: 0,
     maxConcurrentInterruptedWrites: 0,
     discoveryFaultIssue: null,
@@ -556,6 +568,103 @@ function createBrokerApp(): BrokerApp {
     app.drainedParents.push(parentID);
   });
   return app;
+}
+
+/** Drives one child through a failed settle on an isolated broker; returns a failure description, or null when guards behaved. */
+async function probeUnsettledGuard(scenario: UnsettledGuardScenario): Promise<string | null> {
+  const local = createBrokerApp();
+  local.holdChildPrompts = true;
+  // SAFETY: tear probe reads private guard state and swaps session fakes on this isolated broker.
+  const broker: any = local.broker;
+  const session = broker.ctx.session;
+  const originalWait = session.wait;
+  const originalRemove = session.remove;
+  const settleGate = makeGate("unsettled-settle");
+  let holdSettle = false;
+  let cancelP: Promise<unknown> | undefined;
+  const guardIssue = async (childID: string, expected: boolean): Promise<string | null> => {
+    const event: any = { sessionID: childID, action: "edit", resources: ["src/index.ts"], effect: undefined };
+    await local.hookRefs.evaluate!(event);
+    let toolBlocked = false;
+    try { await local.hookRefs.beforeTool!({ sessionID: childID, tool: "edit", args: { path: "src/index.ts" } }); } catch { toolBlocked = true; }
+    const seen = { child: local.broker.isChildSession(childID), readOnly: local.broker.isReadOnlyChildSession(childID), denied: event.effect === "deny", toolBlocked };
+    return Object.values(seen).every((value) => value === expected) ? null : `expected guarded=${expected}, saw ${JSON.stringify(seen)}`;
+  };
+  try {
+    await local.broker.start();
+    local.cap = await local.broker.issueCapability("p1", process.cwd(), "build");
+    const started = await callSubagentTool(local, "run", { description: "unsettled task", prompt: "work", agent: "explore" });
+    const childID = started.childSessionID;
+    if (!started.ok || !childID) return `child did not start: ${started.errorCode}`;
+    const run = broker.childRuns.get(childID);
+    if (!run) return "started child has no active run";
+    session.wait = async () => {
+      if (holdSettle) { settleGate.markEntered(); await settleGate.releasePromise; }
+      throw new Error("child did not settle");
+    };
+    session.remove = async () => { throw new Error("child could not be removed"); };
+
+    if (scenario === "deleteRace") {
+      holdSettle = true;
+      cancelP = callSubagentTool(local, "cancel", { sessionID: childID });
+      await settleGate.enteredPromise;
+      const deleteP = local.broker.handleEvent({ type: "session.deleted", data: { sessionID: childID } });
+      settleGate.release();
+      await Promise.all([cancelP, deleteP]);
+      return guardIssue(childID, false);
+    }
+
+    if (scenario === "preserve") await broker.cancelRun(run, "CANCELLED", "cancelled", { removeIfUnsettled: false });
+    // A cancel requested through the tool marks the child settled, which makes restore skip it on purpose.
+    else if (scenario === "restore") await broker.cancelRun(run, "PARENT_FAILED", "Parent session failed");
+    else await callSubagentTool(local, "cancel", { sessionID: childID });
+    if (broker.childRuns.has(childID)) return "cancelled run is still active";
+    const retained = await guardIssue(childID, true);
+    if (retained) return retained;
+    if (!local.broker.ownsChildSession("p1", childID)) return "parent lost ownership of the unsettled child";
+
+    if (scenario === "expiry") {
+      const guard = broker.unsettledChildGuards.get(childID);
+      broker.unsettledChildGuards.set(childID, { ...guard, retainedAt: guard.retainedAt - 24 * 60 * 60_000 });
+      return guardIssue(childID, false);
+    }
+
+    if (scenario === "reconcile" || scenario === "restore") {
+      session.wait = originalWait;
+      session.remove = originalRemove;
+      const child = local.sessions.get(childID) as ChildState;
+      const now = Date.now();
+      child.outcome = undefined;
+      child.inFlightPrompts = 1;
+      child.time = { busy: now, idle: now - 10 };
+      if (scenario === "reconcile") await local.broker.reconcileActiveRuns("p1");
+      else {
+        local.store.set(broker.interruptedRunsStorageKey(), {
+          savedAt: now - 5, reason: "reload",
+          runs: [makeSubagentRunRecord({ runID: "unsettled-restore-run", childSessionID: childID, description: "unsettled task" })],
+        });
+        await local.broker.restoreInterruptedRuns();
+      }
+      if (!broker.childRuns.has(childID)) return "busy child was not adopted";
+      if (broker.unsettledChildGuards.has(childID)) return "adoption kept the stale guard";
+      child.time = { busy: now, idle: now + 1 };
+      child.messages.push({ type: "assistant", finish: "stop", content: [{ type: "text", text: "done" }] });
+      child.inFlightPrompts = 0;
+      flushWaiters(child);
+      const deadline = Date.now() + 1_000;
+      while (broker.childRuns.has(childID) && Date.now() < deadline) await new Promise<void>((resolve) => setTimeout(resolve, 5));
+      return guardIssue(childID, false);
+    }
+
+    await local.broker.handleEvent({ type: "session.deleted", data: { sessionID: childID } });
+    return guardIssue(childID, false);
+  } finally {
+    settleGate.release();
+    await cancelP?.catch(() => undefined);
+    session.wait = originalWait;
+    session.remove = originalRemove;
+    await local.broker.dispose();
+  }
 }
 
 const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
@@ -1118,6 +1227,13 @@ const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
       }
     }
 
+    if (action.op === "unsettledGuard") {
+      const issue = await probeUnsettledGuard(action.scenario);
+      if (issue) app.unsettledGuardIssue ??= `${action.scenario}: ${issue}`;
+      else app.unsettledGuardOk.add(action.scenario);
+      return { op: "unsettledGuard", scenario: action.scenario, ok: issue === null };
+    }
+
     if (action.op === "restoreShutdownAwaitingBg") {
       const local = createBrokerApp();
       const childID = "shutdown-bg-c1";
@@ -1536,6 +1652,9 @@ const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
       restoredParentLifecycleOk: app.restoredParentLifecycleOk,
       restoredParentLifecycleIssue: app.restoredParentLifecycleIssue,
       unsetModelAttachIssue: app.unsetModelAttachIssue,
+      unsettledGuardOk: [...app.unsettledGuardOk],
+      unsettledGuardIssue: app.unsettledGuardIssue,
+      unsettledGuardsSize: broker.unsettledChildGuards.size,
       maxConcurrentInterruptedWrites: app.maxConcurrentInterruptedWrites,
       discoveryFaultIssue: app.discoveryFaultIssue,
     };
@@ -1584,6 +1703,7 @@ export default test<Action, undefined, { broker: typeof brokerHost }>({
     options.push(choice({ op: "parentSwitchOrchestrator" }, 2));
     options.push(choice({ op: "revokeCapOnlyPreservesActiveRuns" }, 2));
     options.push(choice({ op: "restoredParentLifecycleWithoutCap" }, 2));
+    for (const scenario of UNSETTLED_GUARD_SCENARIOS) options.push(choice({ op: "unsettledGuard", scenario }, 1));
     options.push(choice({ op: "reissueCap", parentAgent: "build" }, 2));
     options.push(choice({ op: "reissueCap", parentAgent: "plan" }, 2));
     options.push(choice({ op: "parentInterrupt" }, 2));
@@ -1737,6 +1857,17 @@ export default test<Action, undefined, { broker: typeof brokerHost }>({
     if (snap.parentSwitchOrchestratorOk) w.collect("parent-switch-orchestrator");
     if (snap.revokeCapOnlyPreservesRunsOk) w.collect("revoke-cap-only-preserves-runs");
     if (snap.restoredParentLifecycleOk) w.collect("restored-parent-lifecycle-without-cap");
+    for (const scenario of snap.unsettledGuardOk) w.collect(`unsettled-guard-${scenario}`);
+    assert(
+      snap.unsettledGuardIssue === null,
+      "unsettled-child-guard-lifecycle",
+      `unsettledGuard failed: ${snap.unsettledGuardIssue ?? ""}`,
+    );
+    assert(
+      snap.unsettledGuardsSize <= 100 && (!snap.disposed || snap.unsettledGuardsSize === 0),
+      "unsettled-guards-bounded",
+      `${snap.unsettledGuardsSize} unsettled guard(s) retained (disposed=${snap.disposed})`,
+    );
     assert(
       snap.unexpectedRunError === null,
       "run-new-resolves-configured-subagent",
