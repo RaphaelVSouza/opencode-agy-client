@@ -2105,17 +2105,21 @@ describe("code-mode-mcp polish: search shorthand, read/glob/grep, and warnings",
   );
 
   workerTest(
-    "tools.read lists directories without sensitive entries, pages with next, and adds next for truncated files",
+    "tools.read lists directories without sensitive entries, pages with next, clamps offset 0, and adds next for truncated files",
     [
       'const first = await tools.read({ path: "sub", limit: 2 });',
+      'const firstOffset0 = await tools.read({ path: "sub", offset: 0, limit: 2 });',
+      'const emptyDirOffset0 = await tools.read({ path: "empty-sub", offset: 0, limit: 2 });',
       'const second = await tools.read({ path: "sub", offset: first.next, limit: 2 });',
       'const file = await tools.read({ path: "notes.txt", offset: 1, limit: 2 });',
-      "return { first, second, file };",
+      "return { first, firstOffset0, emptyDirOffset0, second, file };",
     ].join("\n"),
     ({ done }) => {
-      const { first, second, file } = done.output.result;
+      const { first, firstOffset0, emptyDirOffset0, second, file } = done.output.result;
       expect(first.path).toBe("sub");
       expect(first.entries).toEqual(["a.txt", "b.txt"]);
+      expect(firstOffset0).toEqual(first);
+      expect(emptyDirOffset0).toEqual({ path: "empty-sub", entries: [], totalEntries: 0, truncated: false });
       expect(first.totalEntries).toBe(3);
       expect(first.truncated).toBe(true);
       expect(first.next).toBe(3);
@@ -2131,6 +2135,7 @@ describe("code-mode-mcp polish: search shorthand, read/glob/grep, and warnings",
     {
       prepare: (root) => {
         fs.mkdirSync(path.join(root, "sub", "nested"), { recursive: true });
+        fs.mkdirSync(path.join(root, "empty-sub"), { recursive: true });
         writeWorkspaceFile(root, "sub/a.txt", "a");
         writeWorkspaceFile(root, "sub/b.txt", "b");
         writeWorkspaceFile(root, "sub/.env", "SECRET=1");
@@ -3140,6 +3145,7 @@ describe("tools.read index-window slicing parity with split", () => {
         'out.lf = await tools.read({ path: "lf.txt" });',
         'out.lfSlice = await tools.read({ path: "lf.txt", offset: 2, limit: 1 });',
         'out.lfOffset0 = await tools.read({ path: "lf.txt", offset: 0, limit: 2 });',
+        'out.lfOffset05 = await tools.read({ path: "lf.txt", offset: 0.5, limit: 2 });',
         'out.lfPastEof = await tools.read({ path: "lf.txt", offset: 999, limit: 2 });',
         'out.lfNegative = await tools.read({ path: "lf.txt", offset: -2 });',
         'out.limit0 = await tools.read({ path: "lf.txt", limit: 0 });',
@@ -3163,9 +3169,10 @@ describe("tools.read index-window slicing parity with split", () => {
             const rawLines = text.split(/\r?\n/);
             const totalLines = rawLines.length;
             const limit = Math.min(20_000, Math.max(1, Math.floor(rawLimit)));
-            let startOffset = offset, tail = false;
-            if (offset < 0) { startOffset = Math.max(1, totalLines + offset + 1); tail = true; }
-            else if (offset > totalLines && totalLines > 0) { startOffset = Math.max(1, totalLines - limit + 1); tail = true; }
+            const normalizedOffset = offset === 0 ? 1 : offset;
+            let startOffset = normalizedOffset, tail = false;
+            if (normalizedOffset < 0) { startOffset = Math.max(1, totalLines + normalizedOffset + 1); tail = true; }
+            else if (normalizedOffset > totalLines && totalLines > 0) { startOffset = Math.max(1, totalLines - limit + 1); tail = true; }
             const startIdx = startOffset - 1, endIdx = Math.min(totalLines, startIdx + limit);
             const selected = rawLines.slice(startIdx, endIdx);
             const truncated = startIdx + selected.length < totalLines;
@@ -3190,6 +3197,7 @@ describe("tools.read index-window slicing parity with split", () => {
             ["lf", texts["lf.txt"]!, 1, 2_000],
             ["lfSlice", texts["lf.txt"]!, 2, 1],
             ["lfOffset0", texts["lf.txt"]!, 0, 2],
+            ["lfOffset05", texts["lf.txt"]!, 0, 2],
             ["lfPastEof", texts["lf.txt"]!, 999, 2],
             ["lfNegative", texts["lf.txt"]!, -2, 2_000],
             ["limit0", texts["lf.txt"]!, 1, 0],
@@ -3209,6 +3217,7 @@ describe("tools.read index-window slicing parity with split", () => {
             expect(typeof result[key].content).toBe("string");
             expect(result[key].totalLines).toBe(expectedRead(text, offset, limit).totalLines);
           }
+          expect(result.lfOffset05).toEqual(result.lfOffset0);
           expect(result.lineNumbers.content).toBe("2: beta\n3: gamma");
           expect(result.lineNumbers.totalLines).toBe(4);
           expect(result.lineNumbers.truncated).toBe(true);
@@ -4359,9 +4368,10 @@ describe("code-mode-mcp Round 1 regressions", () => {
       const newlines: number[] = [];
       for (let pos = text.indexOf("\n"); pos !== -1; pos = text.indexOf("\n", pos + 1)) newlines.push(pos);
       const totalLines = newlines.length + 1;
-      let startOffset = offset, tail = false;
-      if (offset < 0) { startOffset = Math.max(1, totalLines + offset + 1); tail = true; }
-      else if (offset > totalLines && totalLines > 0) { startOffset = Math.max(1, totalLines - limit + 1); tail = true; }
+      const normalizedOffset = offset === 0 ? 1 : offset;
+      let startOffset = normalizedOffset, tail = false;
+      if (normalizedOffset < 0) { startOffset = Math.max(1, totalLines + normalizedOffset + 1); tail = true; }
+      else if (normalizedOffset > totalLines && totalLines > 0) { startOffset = Math.max(1, totalLines - limit + 1); tail = true; }
       const startIdx = startOffset - 1, endIdx = Math.min(totalLines, startIdx + limit);
       const windowed = totalLines > limit + 128;
       const winStart = windowed ? Math.max(0, startIdx - 64) : 0;
@@ -4394,6 +4404,11 @@ describe("code-mode-mcp Round 1 regressions", () => {
       expect(actual.totalLines).toBeGreaterThan(0);
       expect(typeof actual.rawText).toBe("string");
     }
+    const zeroWindow = scanReadLineWindow(crlfLarge, 0, 10);
+    expect(zeroWindow.windowed).toBe(true);
+    expect(zeroWindow.startOffset).toBe(1);
+    expect(zeroWindow.startIdx).toBe(0);
+    expect(zeroWindow.rawText.length).toBeLessThan(crlfLarge.length);
   });
 });
 

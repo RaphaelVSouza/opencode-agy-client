@@ -623,18 +623,20 @@ async function buildMissingReadError(root, requested, absoluteLexical, options) 
 }
 
 function readPaginationWindow(total, offset, limit) {
-  const tail = offset < 0 || (offset > total && total > 0), startOffset = offset < 0 ? Math.max(1, total + offset + 1) : tail ? Math.max(1, total - limit + 1) : offset, startIdx = startOffset - 1;
+  const normalizedOffset = offset === 0 ? 1 : offset;
+  const tail = normalizedOffset < 0 || (normalizedOffset > total && total > 0), startOffset = normalizedOffset < 0 ? Math.max(1, total + normalizedOffset + 1) : tail ? Math.max(1, total - limit + 1) : normalizedOffset, startIdx = startOffset - 1;
   return { startOffset, tail, startIdx, endIdx: Math.min(total, startIdx + limit) };
 }
 export function scanReadLineWindow(text, offset, limit) {
-  const reqStartIdx = offset - 1;
+  const normalizedOffset = offset === 0 ? 1 : offset;
+  const reqStartIdx = normalizedOffset - 1;
   const reqWinStart = Math.max(0, reqStartIdx - 64);
   const reqWinEnd = reqStartIdx + limit + 64;
-  const needBeforeIdx = offset >= 0 && reqWinStart > 0 ? reqWinStart - 1 : -1;
-  const needAfterIdx = offset >= 0 ? reqWinEnd - 1 : -1;
-  const ringCap = offset > 0 ? Math.max(0, limit + 64) : offset < 0 ? Math.max(0, -offset + 64) : 0;
+  const needBeforeIdx = normalizedOffset >= 0 && reqWinStart > 0 ? reqWinStart - 1 : -1;
+  const needAfterIdx = normalizedOffset >= 0 ? reqWinEnd - 1 : -1;
+  const ringCap = normalizedOffset > 0 ? Math.max(0, limit + 64) : normalizedOffset < 0 ? Math.max(0, -normalizedOffset + 64) : 0;
   const ring = [];
-  const stopRingAt = offset < 0 ? Infinity : offset;
+  const stopRingAt = normalizedOffset < 0 ? Infinity : normalizedOffset;
   let nlCount = 0, posBefore = -1, posAfter = -1;
   for (let pos = text.indexOf("\n"); pos !== -1; pos = text.indexOf("\n", pos + 1)) {
     if (nlCount === needBeforeIdx) posBefore = pos;
@@ -645,7 +647,7 @@ export function scanReadLineWindow(text, offset, limit) {
     }
     nlCount += 1;
   }
-  const totalLines = nlCount + 1; const { startOffset, tail, startIdx, endIdx } = readPaginationWindow(totalLines, offset, limit);
+  const totalLines = nlCount + 1; const { startOffset, tail, startIdx, endIdx } = readPaginationWindow(totalLines, normalizedOffset, limit);
   const windowed = totalLines > limit + 128;
   const winStart = windowed ? Math.max(0, startIdx - 64) : 0;
   const winEnd = windowed ? Math.min(totalLines, endIdx + 64) : totalLines;
