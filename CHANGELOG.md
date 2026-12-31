@@ -2,6 +2,43 @@
 
 ## Unreleased
 
+### Highlights
+
+- **OpenCode v2.7 and Psychoscript 0.22 Compatibility**: Updated `@opencode/plugin` to `^2.7.0` and `psychoscript` to `^0.22.0`, guarded OpenCode v2.7 `opencode_api` and `handoff` actions in subagent children, and subscribed to `skill.updated` for instant skill cache invalidation. ([`a571b14`](https://github.com/bukanpeneliti/opencode-agy-client/commit/a571b14), [`c480a8d`](https://github.com/bukanpeneliti/opencode-agy-client/commit/c480a8d), [`b226776`](https://github.com/bukanpeneliti/opencode-agy-client/commit/b226776))
+- **ACP Handoff Budgeting and Compaction Checkpoints**: Enforced a 128,000-byte UTF-8 handoff budget with stale-revival rebuilds and native compaction checkpoint carry across session resets. ([#9](https://github.com/bukanpeneliti/opencode-agy-client/issues/9), [`bd30fc2`](https://github.com/bukanpeneliti/opencode-agy-client/commit/bd30fc2))
+- **Bridge, Security, and Subagent Hardening**: Fixed auth, credential-switch, fork, teardown, abort, and restore races across `SessionBridge`, Code Mode, `mcp-http`, and `SubagentBroker`, hardened `worktree_create` edit gating and shell/search guards, and allowed generic `*`/`**` search globs in subagents while keeping secret globs blocked. ([`6a80f5f`](https://github.com/bukanpeneliti/opencode-agy-client/commit/6a80f5f), [`94f12ac`](https://github.com/bukanpeneliti/opencode-agy-client/commit/94f12ac), [`3d86da9`](https://github.com/bukanpeneliti/opencode-agy-client/commit/3d86da9))
+- **Runtime Performance and UI Streamlining**: Added auth single-flight, catalog and lookup caching, warm probe reuse, charCode tokenizers, single-pass quota/UI helpers, Rune quota-poll disposal wakes, and TUI expired-reset timer idling. ([`45ae294`](https://github.com/bukanpeneliti/opencode-agy-client/commit/45ae294), [`b226776`](https://github.com/bukanpeneliti/opencode-agy-client/commit/b226776), [`fced138`](https://github.com/bukanpeneliti/opencode-agy-client/commit/fced138), [`c88952e`](https://github.com/bukanpeneliti/opencode-agy-client/commit/c88952e), [`aaf58fc`](https://github.com/bukanpeneliti/opencode-agy-client/commit/aaf58fc), [`19aaa60`](https://github.com/bukanpeneliti/opencode-agy-client/commit/19aaa60))
+
+### Provider
+
+#### Improvements
+
+- Added auth single-flight deduplication, warm probe reuse, catalog index and diagnostic caches, unified `admitTurn`/`/btw` framing, drained-subagent flush coalescing, and pre-indexed model catalog construction. ([`45ae294`](https://github.com/bukanpeneliti/opencode-agy-client/commit/45ae294), [`b226776`](https://github.com/bukanpeneliti/opencode-agy-client/commit/b226776), [`c88952e`](https://github.com/bukanpeneliti/opencode-agy-client/commit/c88952e))
+- Enforced the 128,000-byte UTF-8 handoff budget, rebuilt stale revivals, and carried native compaction checkpoints across ACP resets. ([#9](https://github.com/bukanpeneliti/opencode-agy-client/issues/9), [`bd30fc2`](https://github.com/bukanpeneliti/opencode-agy-client/commit/bd30fc2))
+- Cached quota bridge v1 payloads by snapshot identity, removed redundant per-turn prompt scans and duplicate secret scrubbing, and idled the TUI 60-second reset countdown timer once quota resets expire.
+
+#### Bug fixes
+
+- Guarded credential switches, `agentSystem` cache invalidation, `pendingBatchFlush` resets, `overlapTeardown`/fork races, `btw` stream notices, model-select `429`/ToS classification, 5xx status matching, and env-fallback API key scrubbing. ([`6a80f5f`](https://github.com/bukanpeneliti/opencode-agy-client/commit/6a80f5f), [`98e02db`](https://github.com/bukanpeneliti/opencode-agy-client/commit/98e02db), [`da25568`](https://github.com/bukanpeneliti/opencode-agy-client/commit/da25568), [`7defb08`](https://github.com/bukanpeneliti/opencode-agy-client/commit/7defb08), [`382b246`](https://github.com/bukanpeneliti/opencode-agy-client/commit/382b246), [`fc34abc`](https://github.com/bukanpeneliti/opencode-agy-client/commit/fc34abc), [`dd57e49`](https://github.com/bukanpeneliti/opencode-agy-client/commit/dd57e49), [`c88952e`](https://github.com/bukanpeneliti/opencode-agy-client/commit/c88952e))
+- Fixed UI block-state updates, TUI `syncNowTimer` leaks, Rune settings/quota races, mid-wait cooldown re-arm, disposal wakes, and command title documentation. ([`39d7d03`](https://github.com/bukanpeneliti/opencode-agy-client/commit/39d7d03), [`2932d80`](https://github.com/bukanpeneliti/opencode-agy-client/commit/2932d80), [`df456e8`](https://github.com/bukanpeneliti/opencode-agy-client/commit/df456e8), [`fced138`](https://github.com/bukanpeneliti/opencode-agy-client/commit/fced138), [`19aaa60`](https://github.com/bukanpeneliti/opencode-agy-client/commit/19aaa60))
+
+### Code Mode, Skills, and Worktrees
+
+#### Improvements
+
+- Upgraded `psychoscript` to `^0.22.0`, subscribed `SkillBridge` to `skill.updated`, hoisted static skill schemas, gated `worktree_create` on `edit` permission, added ASCII fast paths for sensitive-path checks and windowed `read` line scanning, and merged Code Mode derived instruction/tool caches. ([`94f12ac`](https://github.com/bukanpeneliti/opencode-agy-client/commit/94f12ac), [`b226776`](https://github.com/bukanpeneliti/opencode-agy-client/commit/b226776), [`c480a8d`](https://github.com/bukanpeneliti/opencode-agy-client/commit/c480a8d), [`aaf58fc`](https://github.com/bukanpeneliti/opencode-agy-client/commit/aaf58fc))
+
+#### Bug fixes
+
+- Added `codeMode.mcpAllowlistOnly` so removing the last allowed MCP server in Code Mode no longer turns the other servers back on, and added **Allow all servers** to the TUI MCP picker. ([#28](https://github.com/bukanpeneliti/opencode-agy-client/pull/28))
+- Scrubbed before grep windowing and code-mode output capping, fixed nested HTML conversion, re-verified capability/token identity after `mcp-http` body streaming, fixed NDJSON tail buffering and `splitToolWords` edge cases, surfaced stale stdio catalog fallback warnings, and routed `mcp-http` unexpected 500 errors through scrubbed formatting. ([`cd4099d`](https://github.com/bukanpeneliti/opencode-agy-client/commit/cd4099d), [`83ddf76`](https://github.com/bukanpeneliti/opencode-agy-client/commit/83ddf76), [`0ebf657`](https://github.com/bukanpeneliti/opencode-agy-client/commit/0ebf657), [`5223152`](https://github.com/bukanpeneliti/opencode-agy-client/commit/5223152), [`94f12ac`](https://github.com/bukanpeneliti/opencode-agy-client/commit/94f12ac), [`c480a8d`](https://github.com/bukanpeneliti/opencode-agy-client/commit/c480a8d))
+
+### Subagents
+
+#### Bug fixes
+
+- Hardened shell continuation, PowerShell encoded-argument, and `opencode_api`/`handoff` child guards, allowed generic `*`/`**` search globs while blocking targeted secret globs, enforced per-item restore TTLs, generation-guarded `agentCatalogInFlight` against stale invalidation writes, and bounded restored-background reconcile polling. ([`4e95196`](https://github.com/bukanpeneliti/opencode-agy-client/commit/4e95196), [`0bb0524`](https://github.com/bukanpeneliti/opencode-agy-client/commit/0bb0524), [`60a53eb`](https://github.com/bukanpeneliti/opencode-agy-client/commit/60a53eb), [`c480a8d`](https://github.com/bukanpeneliti/opencode-agy-client/commit/c480a8d), [`3d86da9`](https://github.com/bukanpeneliti/opencode-agy-client/commit/3d86da9), [`aaf58fc`](https://github.com/bukanpeneliti/opencode-agy-client/commit/aaf58fc))
+
 ## 0.12.6 - 2026-12-29
 
 ### Highlights

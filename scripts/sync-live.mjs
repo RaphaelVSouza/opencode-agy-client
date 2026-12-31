@@ -14,6 +14,7 @@ import {
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { findOpenCodeExeOnWindows, gitCmd, runNpm, runSync, samePath } from "./lib/isolated-opencode.mjs";
+import { isMainEntry } from "./lib/walk-src.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -331,19 +332,21 @@ if (dryRun) {
   process.exit(0);
 }
 
-tryOrFail(() => ensureRuntimeDependenciesInstalled(target, desiredPackageJsonText, { restorePackageJsonOnFailure: !workingTree }));
-
-if (workingTree) {
-  console.log(`Copying working-tree src/ and package.json into ${target}`);
-  syncDirectoryInPlace(repoSrc, targetSrc);
-  syncFileInPlace(repoPackageJson, targetPackageJson);
-} else {
+if (!workingTree) {
   console.log(`Checking out ${headSha} in ${target}`);
   checkResult(
     runSync(gitCmd(), ["-C", target, "checkout", "--detach", "--force", headSha], { stdio: "inherit" }),
     `git -C ${target} checkout --detach --force ${headSha}`,
   );
   checkResult(runSync(gitCmd(), ["-C", target, "clean", "-fd", "--", "src"], { stdio: "inherit" }), `git -C ${target} clean -fd -- src`);
+}
+
+tryOrFail(() => ensureRuntimeDependenciesInstalled(target, desiredPackageJsonText, { restorePackageJsonOnFailure: !workingTree }));
+
+if (workingTree) {
+  console.log(`Copying working-tree src/ and package.json into ${target}`);
+  syncDirectoryInPlace(repoSrc, targetSrc);
+  syncFileInPlace(repoPackageJson, targetPackageJson);
 }
 
 // --- Restart the OpenCode service --------------------------------------------------
@@ -361,18 +364,6 @@ checkResult(runSync(exe, ["service", "restart"], { stdio: "inherit" }), "opencod
 console.log("OpenCode service restart complete.");
 }
 
-function canonicalEntryPath(filePath) {
-  const resolved = path.resolve(filePath);
-  try { return realpathSync(resolved); } catch { return resolved; }
-}
-
-function isMainEntry() {
-  if (!process.argv[1]) return false;
-  const entryPath = canonicalEntryPath(process.argv[1]);
-  const modulePath = canonicalEntryPath(fileURLToPath(import.meta.url));
-  return process.platform === "win32" ? entryPath.toLowerCase() === modulePath.toLowerCase() : entryPath === modulePath;
-}
-
-if (isMainEntry()) {
+if (isMainEntry(import.meta.url)) {
   main();
 }

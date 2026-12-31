@@ -374,7 +374,7 @@ const bridgeHost = host<App, Action, void, Snap>({
           const message = err instanceof Error ? err.message : String(err);
           const bucket: CallbackBucket = message.includes("timed out")
             ? "errorTimeout"
-            : message.includes("stdout exceeded")
+            : message.includes("output exceeded")
               ? "errorOversized"
               : "errorOther";
           app.callbacks[bucket] += 1;
@@ -540,7 +540,7 @@ const bridgeHost = host<App, Action, void, Snap>({
         }
         assert(
           typeof outcome.body?.error === "string" &&
-            outcome.body.error.includes("stdout exceeded 1048576 bytes"),
+            outcome.body.error.includes("output exceeded the 1024 KB limit."),
           "oversized-stdout-error-message",
           "unexpected oversized error: " + outcome.text,
         );
@@ -557,7 +557,7 @@ const bridgeHost = host<App, Action, void, Snap>({
         );
         assert(
           typeof outcome.body?.error === "string" &&
-            outcome.body.error.includes("No quota buckets returned by agy usage"),
+            outcome.body.error.includes("No Antigravity quota data available. Run /agy-status to verify your sign-in."),
           "empty-buckets-error-message",
           "unexpected empty buckets error: " + outcome.text,
         );

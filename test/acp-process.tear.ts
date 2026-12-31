@@ -542,7 +542,7 @@ const acpHost = host<AcpApp, Action, void, AcpSnapshot>({
         assert(JSON.stringify(app.proc.authMethods) === JSON.stringify([{ id: "oauth-personal" }]), "initialize-auth-methods-filtered", JSON.stringify(app.proc.authMethods));
         let unavailable = false;
         try { await track(app, app.proc.authenticate("oauth-business")); }
-        catch (err) { unavailable = /ACP auth method "oauth-business" is unavailable/.test(err instanceof Error ? err.message : String(err)); }
+        catch (err) { unavailable = /Sign-in method "oauth-business" is unavailable/.test(err instanceof Error ? err.message : String(err)); }
         assert(unavailable, "authenticate-unlisted-method-rejected", "unlisted auth method was not rejected before wire call");
         if (app.disposed || app.proc.isClosed) return;
         const ok = await track(app, app.proc.authenticate("oauth-personal"));

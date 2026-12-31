@@ -10,9 +10,9 @@ import {
   type AgySettingsChangedEvent, type AgySettingsErrorCode, type AgySettingsOverrides,
   type AgySettingsSnapshot, type AgyTuiSettings, type AgyUpdateSettingsInput,
 } from "./rpc.js";
-import { AGY_RPC_EVENT_TYPES, AUTH_METHODS, BLOCK_KINDS, MCP_STATUSES, MCP_TYPES, QUOTA_BRIDGE_TOKEN_MIN_LENGTH, SETTINGS_ERROR_CODES } from "./rpc-events.js";
+import { AGY_RPC_EVENT_TYPES, AUTH_METHODS, BLOCK_KINDS, MCP_STATUSES, MCP_TYPES, QUOTA_BRIDGE_PORT_ENV, QUOTA_BRIDGE_TOKEN_ENV, QUOTA_BRIDGE_TOKEN_MIN_LENGTH, SETTINGS_ERROR_CODES } from "./rpc-events.js";
 
-export { QUOTA_BRIDGE_TOKEN_MIN_LENGTH };
+export { QUOTA_BRIDGE_PORT_ENV, QUOTA_BRIDGE_TOKEN_ENV, QUOTA_BRIDGE_TOKEN_MIN_LENGTH };
 export type { AgyBlockState };
 
 export interface AgyTuiOptions { readonly enabled: boolean; readonly commands: boolean; readonly quotaIndicator: "auto" | boolean; readonly sidebar: boolean; }
@@ -20,17 +20,15 @@ export type QuotaBadgeLevel = "ok" | "warn" | "low";
 export interface QuotaEntryLike { readonly name: string; readonly percentRemaining: number; readonly label: string; readonly resetTimeIso?: string; }
 export interface QuotaUpdatedEventPayload { readonly entries: readonly QuotaEntryLike[]; readonly text: string; readonly updatedAt: number; }
 export interface QuotaBadgeView { readonly prefix: string; readonly filled: string; readonly empty: string; readonly pctText: string; readonly resetText: string; readonly level: QuotaBadgeLevel; readonly isAlert?: boolean; }
-export interface QuotaSidebarRow { readonly key: string; readonly label: string; readonly filled: string; readonly empty: string; readonly pct: number; readonly pctText: string; readonly resetText: string; readonly level: QuotaBadgeLevel; }
+export interface QuotaSidebarRow { readonly label: string; readonly filled: string; readonly empty: string; readonly pct: number; readonly pctText: string; readonly resetText: string; readonly level: QuotaBadgeLevel; }
 export interface QuotaSidebarAlert { readonly level: "warn" | "low"; readonly text: string; }
 export interface QuotaSidebarView { readonly title: string; readonly rows: readonly QuotaSidebarRow[]; readonly alert?: QuotaSidebarAlert; }
 
 const QUOTA_PLUGIN_PATTERN = /opencode-quota/i;
-const TOS_DISABLED_PATTERN = /terms of service|account disabled|\btos\b|violation/i;
-const COOLDOWN_PAUSE_PATTERN = /cooldown|paused|rate.?limit|429|resource_exhausted/i;
+const TOS_DISABLED_PATTERN = /terms of service|account disabled|\btos\s+violation\b/i;
+const COOLDOWN_PAUSE_PATTERN = /cooldown|quota[^.\n]*paused|paused[^.\n]*cooldown|rate.?limit|429|resource_exhausted/i;
 
-export const QUOTA_BRIDGE_PORT_ENV = "OPENCODE_AGY_QUOTA_BRIDGE_PORT";
-export const QUOTA_BRIDGE_TOKEN_ENV = "OPENCODE_AGY_QUOTA_BRIDGE_TOKEN";
-export const TOS_DISABLED_MESSAGE = "Google disabled Antigravity on this account for a Terms of Service violation.";
+export const TOS_DISABLED_MESSAGE = "Google disabled Antigravity on this account for a Terms of Service violation. Switch accounts with /connect or check /agy-status.";
 export const AUTO_UPDATE_TOAST_MESSAGES = { on: "Automatic update checks are on.", off: "Automatic update checks are off." } as const;
 
 export const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -54,7 +52,7 @@ export function parseStatusResponse(raw: unknown): { readonly summary: string; r
   const rec = isRecord(raw) ? raw : {};
   const markdown = typeof rec.markdown === "string" && rec.markdown.trim() ? rec.markdown : undefined;
   const block = parseBlockState(rec.block);
-  return { summary: optStr(rec.summary) ?? "No Antigravity status summary returned.", ...(markdown !== undefined ? { markdown } : {}), ...(block !== undefined ? { block } : {}) };
+  return { summary: optStr(rec.summary) ?? "Antigravity did not return a status summary. Run /agy-status again or check the OpenCode server.", ...(markdown !== undefined ? { markdown } : {}), ...(block !== undefined ? { block } : {}) };
 }
 
 export function parseQuotaResponse(raw: unknown): { readonly text: string; readonly entries: readonly QuotaEntryLike[] } {
@@ -95,8 +93,8 @@ interface BlockTransitionNotice { readonly transition: "blocked" | "unblocked"; 
 export function formatBlockTransitionNotice(previous: AgyBlockState | undefined, next: AgyBlockState | undefined, nowMs = Date.now()): BlockTransitionNotice | undefined {
   const wasBlocked = isBlockActive(previous, nowMs), blocked = isBlockActive(next, nowMs);
   if (wasBlocked === blocked) return undefined;
-  if (!blocked) return { transition: "unblocked", title: "Antigravity resumed", message: "Antigravity quota checks are active again." };
-  return { transition: "blocked", title: "Antigravity paused", message: next?.kind === "tos_disabled" ? TOS_DISABLED_MESSAGE : "Antigravity quota is paused during cooldown." };
+  if (!blocked) return { transition: "unblocked", title: "Antigravity resumed", message: "Antigravity requests and quota checks are active again." };
+  return { transition: "blocked", title: "Antigravity paused", message: next?.kind === "tos_disabled" ? TOS_DISABLED_MESSAGE : "Antigravity requests and quota checks are paused during cooldown." };
 }
 
 interface BlockAlertTransition {
@@ -117,7 +115,7 @@ export function nextBlockAlertState(
   return { block, alert, wasBlocked, isBlocked, resumed: wasBlocked && !isBlocked, ...(notice ? { notice } : {}) };
 }
 
-export const SESSION_RESET_TOAST_MESSAGE = "Antigravity session reset.";
+export const SESSION_RESET_TOAST_MESSAGE = "Antigravity session refreshed. OpenCode keeps your chat history.";
 
 export function parseSessionResetEvent(raw: unknown): { readonly sessionID?: string } | undefined {
   if (!isRecord(raw)) return undefined;
@@ -189,21 +187,17 @@ export function hasOpencodeQuotaPlugin(plugins: unknown): boolean {
   });
 }
 
-export const shouldShowQuotaIndicator = (mode: "auto" | boolean, quotaPluginActive: boolean): boolean =>
-  mode === "auto" ? !quotaPluginActive : mode;
-
-function parseResetTiming(entry: QuotaEntryLike, nowMs: number): { readonly iso?: string; readonly resetMs: number; readonly diffMin: number } {
-  const iso = optStr(entry.resetTimeIso);
-  const resetMs = iso ? Date.parse(iso) : Number.NaN;
+export const shouldShowQuotaIndicator = (mode: "auto" | boolean, quotaPluginActive: boolean): boolean => (mode === "auto" ? !quotaPluginActive : mode);
+interface QuotaPaceAssessment { readonly level: QuotaBadgeLevel; readonly mode: "pace" | "static"; readonly expectedPct?: number; readonly delta?: number; readonly summary: string; readonly paceText?: string; readonly tooltip: string; }
+interface QuotaRowTiming { readonly iso?: string; readonly resetMs: number; readonly diffMin: number; readonly level: QuotaBadgeLevel; readonly pace: QuotaPaceAssessment; readonly badgeReset: string; readonly resetCell: string; readonly sidebarResetCell: string; }
+const parseResetTiming = (entry: QuotaEntryLike | undefined, nowMs: number) => {
+  const iso = optStr(entry?.resetTimeIso), resetMs = iso ? Date.parse(iso) : Number.NaN;
   return { ...(iso !== undefined ? { iso } : {}), resetMs, diffMin: Math.floor((resetMs - nowMs) / 60_000) };
-}
-
-export function formatBadgeReset(entry: QuotaEntryLike, roundedPct: number, nowMs: number): string {
-  if (roundedPct >= 100) return "";
-  const t = parseResetTiming(entry, nowMs);
-  if (!Number.isFinite(t.resetMs)) return "";
-  return t.diffMin <= 0 ? " · now" : ` · ${formatDurationMinutes(t.diffMin)}`;
-}
+};
+const formatBadgeResetFromTiming = (t: { readonly resetMs: number; readonly diffMin: number }, roundedPct: number): string =>
+  roundedPct >= 100 || !Number.isFinite(t.resetMs) ? "" : t.diffMin <= 0 ? " · now" : ` · ${formatDurationMinutes(t.diffMin)}`;
+const formatResetCellFromTiming = (t: { readonly iso?: string; readonly resetMs: number; readonly diffMin: number }, roundedPct: number, prefix = "resets in"): string =>
+  t.iso === undefined ? (roundedPct >= 100 ? "full" : "") : !Number.isFinite(t.resetMs) ? t.iso : t.diffMin <= 0 ? "resetting" : `${prefix} ${formatDurationMinutes(t.diffMin, " ")}`;
 
 export type QuotaModelClass = "claude-gpt" | "gemini" | "other";
 
@@ -212,54 +206,31 @@ export function classifyQuotaModel(modelID?: string): QuotaModelClass {
   return id.includes("claude") || id.includes("gpt") ? "claude-gpt" : id.includes("gemini") || id.includes("orchestrator") ? "gemini" : "other";
 }
 
-export function selectLowestQuotaEntry(
-  entries: readonly QuotaEntryLike[],
-  classKey: QuotaModelClass,
-  normalized?: ReturnType<typeof normalizeQuotaEntries>,
-): ReturnType<typeof normalizeQuotaEntries>[number] | undefined {
-  const pattern = classKey === "claude-gpt" ? /claude|gpt/i : classKey === "gemini" ? /gemini/i : undefined;
-  const all = normalized ?? normalizeQuotaEntries(entries);
-  let selected = all;
-  if (pattern) {
-    const filtered = all.filter((item) => pattern.test(`${item.entry.label ?? ""} ${item.entry.name ?? ""}`));
-    if (filtered.length > 0) selected = filtered;
-  }
-  return selected.reduce<ReturnType<typeof normalizeQuotaEntries>[number] | undefined>(
-    (best, cur) => (!best || cur.remaining < best.remaining ? cur : best), undefined,
-  );
+export function selectLowestQuotaEntry(entries: readonly QuotaEntryLike[], classKey: QuotaModelClass, normalized?: ReturnType<typeof normalizeQuotaEntries>): ReturnType<typeof normalizeQuotaEntries>[number] | undefined {
+  const pattern = classKey === "claude-gpt" ? /claude|gpt/i : classKey === "gemini" ? /gemini/i : undefined, all = normalized ?? normalizeQuotaEntries(entries);
+  const filtered = pattern ? all.filter((item) => pattern.test(`${item.entry.label ?? ""} ${item.entry.name ?? ""}`)) : [];
+  return (filtered.length > 0 ? filtered : all).reduce<ReturnType<typeof normalizeQuotaEntries>[number] | undefined>((best, cur) => (!best || cur.remaining < best.remaining ? cur : best), undefined);
 }
-
-function resolveQuotaWindow(entry?: QuotaEntryLike): { readonly windowMs: number } | undefined {
+const resolveQuotaWindow = (entry?: QuotaEntryLike): { readonly windowMs: number } | undefined => {
   const text = `${entry?.label ?? ""} ${entry?.name ?? ""}`;
   if (/\b5\s*h(?:our)?s?\b|five\s*hour/i.test(text)) return { windowMs: 5 * 60 * 60 * 1000 };
-  if (/\bweek(?:ly)?\b|\b7\s*d(?:ays?)?\b/i.test(text)) return { windowMs: 7 * 24 * 60 * 60 * 1000 };
-  return undefined;
-}
+  return /\bweek(?:ly)?\b|\b7\s*d(?:ays?)?\b/i.test(text) ? { windowMs: 7 * 24 * 60 * 60 * 1000 } : undefined;
+};
 
-interface QuotaPaceAssessment {
-  readonly level: QuotaBadgeLevel;
-  readonly mode: "pace" | "static";
-  readonly expectedPct?: number;
-  readonly delta?: number;
-  readonly summary: string;
-  readonly tooltip: string;
-}
-
-export function describeQuotaPace(pct: number, entry?: QuotaEntryLike, nowMs = Date.now()): QuotaPaceAssessment {
+export function describeQuotaPace(pct: number, entry?: QuotaEntryLike, nowMs = Date.now(), timing = parseResetTiming(entry, nowMs)): QuotaPaceAssessment {
   const label = entry?.label?.trim() || entry?.name?.trim() || "Quota";
   let level: QuotaBadgeLevel = pct <= 15 ? "low" : pct <= 35 ? "warn" : "ok";
   let mode: QuotaPaceAssessment["mode"] = "static";
   let expectedPct: number | undefined, delta: number | undefined;
-  let summary = "", tooltip = "";
+  let summary = "", paceText: string | undefined, tooltip = "";
   const win = entry ? resolveQuotaWindow(entry) : undefined;
-  const iso = entry ? optStr(entry.resetTimeIso) : undefined;
-  const resetMs = iso ? Date.parse(iso) : Number.NaN;
+  const resetMs = timing.resetMs;
   const head = `${label}: ${pct}% left`;
   if (win && Number.isFinite(resetMs)) {
     mode = "pace";
     const remainingMs = resetMs - nowMs;
     if (remainingMs <= 0) {
-      level = "ok"; expectedPct = 0; delta = pct; summary = "resetting"; tooltip = `${head}, resetting now.`;
+      level = "ok"; expectedPct = 0; delta = pct; summary = "resetting"; paceText = "resetting"; tooltip = `${head}, resetting now.`;
     } else {
       const clampedRemainingMs = Math.max(0, Math.min(win.windowMs, remainingMs));
       const elapsedMs = win.windowMs - clampedRemainingMs;
@@ -271,32 +242,32 @@ export function describeQuotaPace(pct: number, entry?: QuotaEntryLike, nowMs = D
       const runwayMs = usedPct > 0 && elapsedMs >= win.windowMs * 0.05 ? elapsedMs * (pct / usedPct) : undefined;
       const runwayText = runwayMs !== undefined ? formatDurationMinutes(Math.max(1, Math.round(runwayMs / 60_000)), " ") : undefined;
       if (pct >= 100) tooltip = `${head}.`;
-      else if (pct <= 0) { summary = "empty"; tooltip = `${head}, resets in ${resetText}.`; }
+      else if (pct <= 0) { summary = "empty"; paceText = "empty"; tooltip = `${head}, resets in ${resetText}.`; }
       else {
         const paceTag = level === "low" ? "very fast pace" : level === "warn" ? "fast pace" : "normal pace";
         const useRunway = runwayMs !== undefined && (level !== "ok" || runwayMs < clampedRemainingMs);
         summary = level === "ok" ? (useRunway ? `normal pace (~${runwayText} left)` : "normal pace (enough until reset)") : useRunway ? `${paceTag} (~${runwayText} left)` : `${paceTag} (${usedPct}% used early)`;
+        paceText = level === "ok" ? (useRunway ? `~${runwayText} left` : "enough until reset") : summary;
         const detail = useRunway ? `${paceTag}, ~${runwayText} left` : level === "ok" ? "normal pace, enough until reset" : `${paceTag}, ${usedPct}% used early`;
         tooltip = `${head}, resets in ${resetText} (${detail}).`;
       }
     }
   } else if (pct >= 100) tooltip = `${head}.`;
-  else if (pct <= 0) { summary = "empty"; tooltip = `${head}.`; }
+  else if (pct <= 0) { summary = "empty"; paceText = "empty"; tooltip = `${head}.`; }
   else {
     summary = level === "low" ? "very low" : level === "warn" ? "low" : "good";
+    paceText = summary;
     tooltip = `${head} (${summary}).`;
   }
-  return { level, mode, ...(expectedPct !== undefined ? { expectedPct } : {}), ...(delta !== undefined ? { delta } : {}), summary, tooltip };
+  return { level, mode, ...(expectedPct !== undefined ? { expectedPct } : {}), ...(delta !== undefined ? { delta } : {}), summary, ...(paceText !== undefined ? { paceText } : {}), tooltip };
+}
+/** Parses reset timing and computes pace/levels once for a single quota entry. */
+export function assessQuotaRow(entry: QuotaEntryLike | undefined, roundedPct: number, nowMs: number): QuotaRowTiming {
+  const timing = parseResetTiming(entry, nowMs), pace = describeQuotaPace(roundedPct, entry, nowMs, timing);
+  return { ...timing, level: pace.level, pace, badgeReset: formatBadgeResetFromTiming(timing, roundedPct), resetCell: formatResetCellFromTiming(timing, roundedPct), sidebarResetCell: formatResetCellFromTiming(timing, roundedPct, "in") };
 }
 
-export function quotaLevel(pct: number, entry?: QuotaEntryLike, nowMs = Date.now()): QuotaBadgeLevel {
-  return describeQuotaPace(pct, entry, nowMs).level;
-}
-
-const buildBarCells = (pct: number, cells: number) => {
-  const n = Math.max(0, Math.min(cells, Math.round((pct / 100) * cells)));
-  return { filled: "█".repeat(n), empty: "░".repeat(cells - n) };
-};
+const buildBarCells = (pct: number, cells: number) => { const n = Math.max(0, Math.min(cells, Math.round((pct / 100) * cells))); return { filled: "█".repeat(n), empty: "░".repeat(cells - n) }; };
 
 export function normalizeQuotaEntries(entries: readonly QuotaEntryLike[] | undefined) {
   if (!Array.isArray(entries)) return [];
@@ -304,9 +275,7 @@ export function normalizeQuotaEntries(entries: readonly QuotaEntryLike[] | undef
   for (let index = 0; index < entries.length; index += 1) {
     const entry = entries[index];
     if (!entry || typeof entry.percentRemaining !== "number" || !Number.isFinite(entry.percentRemaining)) continue;
-    const remaining = Math.min(100, Math.max(0, entry.percentRemaining));
-    const name = entry.name?.trim();
-    const label = entry.label?.trim() || name || "Quota";
+    const remaining = Math.min(100, Math.max(0, entry.percentRemaining)), name = entry.name?.trim(), label = entry.label?.trim() || name || "Quota";
     out.push({ index, key: `${name || label}#${index}`, label, pct: Math.round(remaining), remaining, entry });
   }
   return out;
@@ -317,57 +286,41 @@ export function resolveActiveBlockForBadge(alertInput: { readonly block?: AgyBlo
   const block = alertInput.block;
   if (block?.kind === "tos_disabled") return { kind: "tos_disabled" };
   if (block?.kind === "cooldown") return isBlockActive(block, nowMs) ? { kind: "cooldown", ...(block.untilMs !== undefined ? { untilMs: block.untilMs } : {}) } : undefined;
-  const raw = typeof alertInput.alert === "string" ? normalizeSingleLine(alertInput.alert) : "";
-  const severity = raw ? classifyAlertText(raw) : "other";
+  const raw = typeof alertInput.alert === "string" ? normalizeSingleLine(alertInput.alert) : "", severity = raw ? classifyAlertText(raw) : "other";
   return severity === "other" ? undefined : { kind: severity };
 }
 
 export function formatQuotaBadge(
-  entries: readonly QuotaEntryLike[],
-  modelID?: string,
-  nowMs = Date.now(),
+  entries: readonly QuotaEntryLike[], modelID?: string, nowMs = Date.now(),
   alertInput?: { readonly block?: AgyBlockState; readonly alert?: string },
   options?: { readonly activeBlock?: ReturnType<typeof resolveActiveBlockForBadge>; readonly normalizedEntries?: ReturnType<typeof normalizeQuotaEntries> },
 ): QuotaBadgeView | undefined {
-  const active = options && Object.prototype.hasOwnProperty.call(options, "activeBlock")
-    ? options.activeBlock
-    : resolveActiveBlockForBadge(alertInput, nowMs);
-  if (active) {
-    return active.kind === "tos_disabled"
-      ? { prefix: "AGY", filled: "", empty: "", pctText: " disabled", resetText: "", level: "low", isAlert: true }
-      : { prefix: "AGY", filled: "", empty: "", pctText: " paused", resetText: formatCompactCooldown(active.untilMs, nowMs), level: "warn", isAlert: true };
-  }
+  const active = options && Object.prototype.hasOwnProperty.call(options, "activeBlock") ? options.activeBlock : resolveActiveBlockForBadge(alertInput, nowMs);
+  if (active) return active.kind === "tos_disabled"
+    ? { prefix: "AGY", filled: "", empty: "", pctText: " disabled", resetText: "", level: "low", isAlert: true }
+    : { prefix: "AGY", filled: "", empty: "", pctText: " paused", resetText: formatCompactCooldown(active.untilMs, nowMs), level: "warn", isAlert: true };
   const lowest = selectLowestQuotaEntry(Array.isArray(entries) ? entries : [], classifyQuotaModel(modelID), options?.normalizedEntries);
-  return lowest
-    ? { prefix: "AGY ", ...buildBarCells(lowest.pct, 5), pctText: ` ${lowest.pct}%`, resetText: formatBadgeReset(lowest.entry, lowest.pct, nowMs), level: quotaLevel(lowest.pct, lowest.entry, nowMs) }
-    : undefined;
+  if (!lowest) return undefined;
+  const row = assessQuotaRow(lowest.entry, lowest.pct, nowMs);
+  return { prefix: "AGY ", ...buildBarCells(lowest.pct, 5), pctText: ` ${lowest.pct}%`, resetText: row.badgeReset, level: row.level };
 }
 
 /** Compacts a quota badge for narrow terminals: shed the reset suffix below 64 columns and the prefix below 44. */
 export function compactQuotaBadgeForWidth<T extends QuotaBadgeView>(badge: T, terminalWidth: number | undefined): T {
   if (!badge || typeof terminalWidth !== "number" || !Number.isFinite(terminalWidth) || terminalWidth >= 64) return badge;
-  if (terminalWidth < 44) return { ...badge, prefix: "", resetText: "" };
-  return { ...badge, resetText: "" };
-}
-
-function formatResetCell(entry: QuotaEntryLike, roundedPct: number, nowMs: number, prefix = "resets in"): string {
-  const t = parseResetTiming(entry, nowMs);
-  if (t.iso === undefined) return roundedPct >= 100 ? "full" : "";
-  if (!Number.isFinite(t.resetMs)) return t.iso;
-  return t.diffMin <= 0 ? "resetting" : `${prefix} ${formatDurationMinutes(t.diffMin, " ")}`;
+  return terminalWidth < 44 ? { ...badge, prefix: "", resetText: "" } : { ...badge, resetText: "" };
 }
 
 export const formatDialogCloseTitle = (title: string): string => title.trim() ? `Close ${title.trim().toLowerCase()}` : "Close dialog";
 
 export function formatQuotaDialogMessage(entries: readonly QuotaEntryLike[], fallbackText?: string, nowMs = Date.now()): string {
   const rows = normalizeQuotaEntries(entries).map((item) => {
-    const { filled, empty } = buildBarCells(item.pct, 10);
-    return { label: item.label, bar: `${filled}${empty}`, pct: `${item.pct}%`, reset: formatResetCell(item.entry, item.pct, nowMs), pace: describeQuotaPace(item.pct, item.entry, nowMs).summary };
+    const { filled, empty } = buildBarCells(item.pct, 10), row = assessQuotaRow(item.entry, item.pct, nowMs);
+    return { label: item.label, bar: `${filled}${empty}`, pct: `${item.pct}%`, reset: row.resetCell, pace: row.pace.summary };
   });
-  if (rows.length === 0) return fallbackText?.trim() || "No Antigravity quota data available.";
+  if (rows.length === 0) return fallbackText?.trim() || "No Antigravity quota data available. Run /agy-status to verify your sign-in.";
   const width = Math.max(...rows.map((r) => r.label.length));
-  const tableLines = rows.map((r) => `${r.label.padEnd(width)}  ${r.bar}  ${r.pct.padStart(4)}${r.reset ? `  ${r.reset}` : ""}${r.pace && r.pace !== r.reset ? `  ·  ${r.pace}` : ""}`);
-  return tableLines.join("\n");
+  return rows.map((r) => `${r.label.padEnd(width)}  ${r.bar}  ${r.pct.padStart(4)}${r.reset ? `  ${r.reset}` : ""}${r.pace && r.pace !== r.reset ? `  ·  ${r.pace}` : ""}`).join("\n");
 }
 
 export function truncateText(text: string, maxLength = 160): string {
@@ -381,24 +334,19 @@ export function truncateText(text: string, maxLength = 160): string {
 }
 
 export function formatSidebarAlert(rawAlert?: string, block?: AgyBlockState, nowMs = Date.now()): QuotaSidebarAlert | undefined {
-  if (block?.kind === "tos_disabled") {
-    const line = normalizeSingleLine(block.message ?? "") || normalizeSingleLine(rawAlert ?? "") || TOS_DISABLED_MESSAGE;
-    return line ? { level: "low", text: truncateText(line) } : undefined;
-  }
+  const raw = typeof rawAlert === "string" ? normalizeSingleLine(rawAlert) : "";
+  if (block?.kind === "tos_disabled") { const line = normalizeSingleLine(block.message ?? "") || raw || TOS_DISABLED_MESSAGE; return line ? { level: "low", text: truncateText(line) } : undefined; }
   if (block?.kind === "cooldown") {
     if (!isBlockActive(block, nowMs)) return undefined;
-    const line = normalizeSingleLine(block.message ?? "") || normalizeSingleLine(rawAlert ?? "") || "Antigravity cooldown active.";
+    const line = normalizeSingleLine(block.message ?? "") || raw || "Antigravity cooldown is active. Open /agy-status for remaining time.";
     return line ? { level: "warn", text: truncateText(line) } : undefined;
   }
-  const line = typeof rawAlert === "string" ? normalizeSingleLine(rawAlert) : "";
-  return line ? { level: classifyAlertText(line) === "cooldown" ? "warn" : "low", text: truncateText(line) } : undefined;
+  return raw ? { level: classifyAlertText(raw) === "cooldown" ? "warn" : "low", text: truncateText(raw) } : undefined;
 }
 
 export function formatQuotaSidebar(entries: readonly QuotaEntryLike[], options?: { readonly alert?: string; readonly block?: AgyBlockState; readonly nowMs?: number }): QuotaSidebarView | undefined {
   const nowMs = options?.nowMs ?? Date.now();
-  const rows: QuotaSidebarRow[] = normalizeQuotaEntries(entries).map((item) => ({
-    key: item.key, label: item.label, ...buildBarCells(item.pct, 24), pct: item.pct, pctText: `${item.pct}%`, resetText: formatResetCell(item.entry, item.pct, nowMs, "in"), level: quotaLevel(item.pct, item.entry, nowMs),
-  }));
+  const rows: QuotaSidebarRow[] = normalizeQuotaEntries(entries).map((item) => { const row = assessQuotaRow(item.entry, item.pct, nowMs); return { label: item.label, ...buildBarCells(item.pct, 24), pct: item.pct, pctText: `${item.pct}%`, resetText: row.sidebarResetCell, level: row.level }; });
   const alert = formatSidebarAlert(options?.alert, options?.block, nowMs);
   return rows.length > 0 || alert ? { title: "Antigravity Quota", rows, ...(alert ? { alert } : {}) } : undefined;
 }
@@ -406,19 +354,8 @@ export function formatQuotaSidebar(entries: readonly QuotaEntryLike[], options?:
 type ComposerTopBannerKind = "blocked" | "refresh" | "update";
 type ComposerTopBannerLevel = "warn" | "low" | "info";
 
-export interface ComposerTopBannerView {
-  readonly kind: ComposerTopBannerKind;
-  readonly text: string;
-  readonly level: ComposerTopBannerLevel;
-}
-
-interface ComposerTopBannerInput {
-  readonly blocked?: boolean;
-  readonly requiresRefresh?: boolean;
-  readonly updateAvailable?: boolean;
-  readonly alertText?: string;
-  readonly level?: "warn" | "low";
-}
+export interface ComposerTopBannerView { readonly kind: ComposerTopBannerKind; readonly text: string; readonly level: ComposerTopBannerLevel; }
+interface ComposerTopBannerInput { readonly blocked?: boolean; readonly requiresRefresh?: boolean; readonly updateAvailable?: boolean; readonly alertText?: string; readonly level?: "warn" | "low"; }
 
 const COMPOSER_BANNER_MAX_LENGTH = 160;
 
@@ -426,13 +363,18 @@ const COMPOSER_BANNER_MAX_LENGTH = 160;
 export function buildComposerTopBanner(input: ComposerTopBannerInput = {}): ComposerTopBannerView | null {
   if (input.blocked) {
     const detail = normalizeSingleLine(input.alertText ?? "");
-    return { kind: "blocked", level: input.level ?? "warn", text: truncateText(detail ? `Antigravity paused: ${detail}` : "Antigravity paused. Click for status.", COMPOSER_BANNER_MAX_LENGTH) };
+    const prefix = "Antigravity paused: ";
+    const suffix = " Click for status.";
+    const text = detail
+      ? `${prefix}${truncateText(detail, Math.max(0, COMPOSER_BANNER_MAX_LENGTH - prefix.length - suffix.length))}${suffix}`
+      : "Antigravity paused. Click for status.";
+    return { kind: "blocked", level: input.level ?? "warn", text };
   }
   if (input.requiresRefresh) {
     return { kind: "refresh", level: "warn", text: "Antigravity settings changed. Click to refresh this session." };
   }
   if (input.updateAvailable) {
-    return { kind: "update", level: "info", text: "Antigravity update available. Click to check for updates." };
+    return { kind: "update", level: "info", text: "Antigravity update available. Click to install." };
   }
   return null;
 }
@@ -440,10 +382,10 @@ export function buildComposerTopBanner(input: ComposerTopBannerInput = {}): Comp
 export function formatRpcError(err: unknown): string {
   const raw = err instanceof Error && err.message.trim() ? err.message : typeof err === "string" ? err
     : isRecord(err) ? (typeof err.message === "string" && err.message.trim() ? err.message : isRecord(err.data) && typeof err.data.message === "string" ? err.data.message : "") : "";
-  return normalizeSingleLine(raw) || "Antigravity request failed.";
+  return normalizeSingleLine(raw) || "Antigravity request failed. Check that the OpenCode server is running and try again.";
 }
 
-export function extractHttpPluginErrorMessage(response: unknown, fallback = "Antigravity request failed."): string {
+export function extractHttpPluginErrorMessage(response: unknown, fallback = "Antigravity request failed. Check that the OpenCode server is running and try again."): string {
   if (!isRecord(response)) return fallback;
   const body = isRecord(response.json) ? response.json : undefined;
   const data = body && isRecord(body.data) ? body.data : undefined;
@@ -502,8 +444,8 @@ function subscribeHostEvent(data: HostEventSource | undefined, type: string, onE
   return () => { if (!active) return; active = false; if (typeof dispose === "function") dispose(); };
 }
 
-/** Subscribes to plugin inventory changes; returns a no-op cleanup when the host event bus is unavailable. */
 export const subscribeServerReconnect = (data: HostEventSource | undefined, onReconnect: () => void): () => void => subscribeHostEvent(data, "server.connected", () => onReconnect());
+/** Subscribes to plugin inventory changes; returns a no-op cleanup when the host event bus is unavailable. */
 export const subscribePluginUpdated = (data: HostEventSource | undefined, onPluginUpdated: () => void): () => void => subscribeHostEvent(data, "plugin.updated", () => onPluginUpdated(), true);
 
 export function subscribeAgyRpcEvents(
@@ -567,7 +509,7 @@ export function shouldRunAutoUpdateCheck(prefs: { readonly autoCheck?: boolean; 
   return !(typeof t === "number" && Number.isFinite(t) && t > 0 && nowMs - t < intervalMs);
 }
 
-export const formatUpdateAvailableMessage = (v?: string): string => v ? `Update available for Antigravity plugin (current: ${v}).` : "Update available for Antigravity plugin.";
+export const formatUpdateAvailableMessage = (v?: string): string => v ? `Antigravity plugin update available (${v}).` : "Antigravity plugin update available.";
 const formatUpToDateMessage = (v?: string): string => v ? `Antigravity plugin is up to date (${v}).` : "Antigravity plugin is up to date.";
 export const formatLocalInstallMessage = (p?: string): string => p ? `Antigravity plugin loads from a local folder (${p}). Automatic updates work only for npm installs.` : "Antigravity plugin loads from a local folder. Automatic updates work only for npm installs.";
 
@@ -614,7 +556,7 @@ export async function runAgyUpdateFlow(adapter: AgyUpdateFlowAdapter, options: {
     if (adapter.isAborted()) return;
     if (install.kind !== "package") {
       adapter.setUpdateAvailable?.(false);
-      if (options.manual) adapter.showInfo(adapter.describeUnavailableInstall?.(install) ?? (install.kind === "local" ? formatLocalInstallMessage(install.path) : "Antigravity plugin is not installed from npm."));
+      if (options.manual) adapter.showInfo(adapter.describeUnavailableInstall?.(install) ?? (install.kind === "local" ? formatLocalInstallMessage(install.path) : install.kind === "not_found" ? "Antigravity plugin was not found in OpenCode's plugin list." : "Antigravity plugin is not installed from npm. Update it from its install source."));
       return;
     }
     const checked = findAgyPluginInstall(await adapter.checkPlugin(install.target));
@@ -692,7 +634,7 @@ function parseEffectiveSettings(raw: unknown): AgyEffectiveSettings | undefined 
   return {
     tui: { quotaIndicator: isQuotaIndicatorSetting(tui.quotaIndicator) ? tui.quotaIndicator : "auto", sidebar: tui.sidebar !== false, commands: tui.commands !== false },
     gui: { quotaPill: normalizeGuiQuotaPillSetting(gui.quotaPill), commands: gui.commands !== false }, updates: { autoCheck: upd.autoCheck !== false },
-    codeMode: { enabled: cm.enabled !== false, mcpAllow: strArr(cm.mcpAllow), mcpDeny: strArr(cm.mcpDeny) }, skills: raw.skills !== false, worktrees: raw.worktrees !== false,
+    codeMode: { enabled: cm.enabled !== false, mcpAllow: strArr(cm.mcpAllow), mcpDeny: strArr(cm.mcpDeny), mcpAllowlistOnly: cm.mcpAllowlistOnly === true }, skills: raw.skills !== false, worktrees: raw.worktrees !== false,
     quotaBridge: { enabled: qb.enabled !== false, port: typeof qb.port === "number" ? qb.port : 0 }, authMethod: isAuthMethodSetting(raw.authMethod) ? raw.authMethod : "",
     mcpForward: { enabled: mf.enabled !== false, allow: strArr(mf.allow), deny: strArr(mf.deny) },
   };
@@ -736,36 +678,33 @@ const formatBooleanLabel = (v: boolean) => (v ? "On" : "Off");
 export const formatMcpListSummary = (names: readonly string[], emptyLabel = "None"): string =>
   names.length === 0 ? emptyLabel : names.length <= 2 ? names.join(", ") : `${names.length} selected (${names.slice(0, 2).join(", ")}, …)`;
 
-function isMcpServerEnabled(allow: readonly string[], deny: readonly string[], serverName: string, scope: "codeMode" | "mcpForward"): boolean {
+/**
+ * Reports whether Code Mode is restricted to `mcpAllow`.
+ * @param codeMode Effective Code Mode settings.
+ * @returns True when `mcpAllowlistOnly` is set or `mcpAllow` names at least one server.
+ */
+export function isCodeModeAllowlistActive(codeMode: { readonly mcpAllow: readonly string[]; readonly mcpAllowlistOnly?: boolean }): boolean {
+  return codeMode.mcpAllowlistOnly === true || codeMode.mcpAllow.some((x) => x.trim().length > 0);
+}
+
+function isMcpServerEnabled(allow: readonly string[], deny: readonly string[], serverName: string, scope: "codeMode" | "mcpForward", allowlistOnly: boolean): boolean {
   if (deny.includes(serverName)) return false;
   if (allow.includes(serverName)) return true;
-  return scope === "codeMode" ? !allow.some((x) => x.trim().length > 0) : false;
+  return scope === "codeMode" && !isCodeModeAllowlistActive({ mcpAllow: allow, mcpAllowlistOnly: allowlistOnly });
 }
 
-const CODE_MODE_PLUGIN_TOOL_SENTINEL = "opencode-plugin-tools";
-
-function appendOtherKnownServersToDeny(nextDeny: string[], knownServers: readonly string[] | undefined, excluded?: string): void {
-  if (!knownServers?.length) return;
-  const seen = new Set(nextDeny);
-  for (const raw of [...knownServers, CODE_MODE_PLUGIN_TOOL_SENTINEL]) {
-    const name = raw.trim();
-    if (!name || name === excluded || seen.has(name)) continue;
-    seen.add(name);
-    nextDeny.push(name);
-  }
-}
-
-export function toggleMcpServerAccess(allow: readonly string[], deny: readonly string[], serverName: string, enabled: boolean, scope: "codeMode" | "mcpForward", knownServers?: readonly string[]): { readonly allow: string[]; readonly deny: string[] } {
+/**
+ * Computes the allow/deny lists after switching one MCP server on or off.
+ * @param allowlistOnly Current `codeMode.mcpAllowlistOnly`; ignored for `mcpForward`.
+ * @returns New lists; the inputs are not mutated.
+ */
+export function toggleMcpServerAccess(allow: readonly string[], deny: readonly string[], serverName: string, enabled: boolean, scope: "codeMode" | "mcpForward", allowlistOnly = false): { readonly allow: string[]; readonly deny: string[] } {
   const target = serverName.trim();
   const { allow: nextAllow, deny: nextDeny } = removeMcpServerFromLists(allow, deny, target);
-  const hadExplicitAllow = allow.some((x) => x.trim().length > 0);
   if (target) {
     if (scope === "codeMode") {
-      if (enabled) { if (hadExplicitAllow) nextAllow.push(target); }
-      else {
-        nextDeny.push(target);
-        if (hadExplicitAllow && nextAllow.length === 0) appendOtherKnownServersToDeny(nextDeny, knownServers, target);
-      }
+      if (enabled) { if (isCodeModeAllowlistActive({ mcpAllow: allow, mcpAllowlistOnly: allowlistOnly })) nextAllow.push(target); }
+      else nextDeny.push(target);
     } else if (enabled) {
       nextAllow.push(target);
     }
@@ -773,20 +712,14 @@ export function toggleMcpServerAccess(allow: readonly string[], deny: readonly s
   return { allow: nextAllow, deny: nextDeny };
 }
 
-export function removeMcpServerFromLists(allow: readonly string[], deny: readonly string[], serverName: string, options?: { readonly scope?: "codeMode" | "mcpForward"; readonly knownServers?: readonly string[] }): { readonly allow: string[]; readonly deny: string[] } {
+export function removeMcpServerFromLists(allow: readonly string[], deny: readonly string[], serverName: string): { readonly allow: string[]; readonly deny: string[] } {
   const target = serverName.trim();
   const clean = (arr: readonly string[]) => [...new Set(arr.map((x) => x.trim()).filter(Boolean))].filter((x) => x !== target);
-  const nextAllow = clean(allow);
-  const nextDeny = clean(deny);
-  const hadExplicitAllow = allow.some((x) => x.trim().length > 0);
-  if (options?.scope === "codeMode" && hadExplicitAllow && nextAllow.length === 0) {
-    appendOtherKnownServersToDeny(nextDeny, options.knownServers, target);
-  }
-  return { allow: nextAllow, deny: nextDeny };
+  return { allow: clean(allow), deny: clean(deny) };
 }
 
 export function formatMcpServerDetail(server: AgyAvailableMcpServer, scope: "codeMode" | "mcpForward", hasExplicitAllow: boolean, entryAllow: boolean, entryDeny: boolean): string {
-  const parts: string[] = [server.type, server.status];
+  const parts: string[] = [server.type, server.status === "needs_auth" ? "needs sign-in" : server.status];
   if (server.disabled === true) parts.push("disabled in OpenCode config");
   if (scope === "codeMode") {
     if (server.codemode === false) parts.push("turned off for Code Mode in OpenCode settings");
@@ -798,8 +731,8 @@ export function formatMcpServerDetail(server: AgyAvailableMcpServer, scope: "cod
   return parts.join(" · ");
 }
 
-export function buildMcpServerRowModels(availableServers: readonly AgyAvailableMcpServer[], allow: readonly string[], deny: readonly string[], scope: "codeMode" | "mcpForward") {
-  const allowSet = new Set(allow), denySet = new Set(deny), seen = new Set<string>(), hasExplicitAllow = allow.length > 0;
+export function buildMcpServerRowModels(availableServers: readonly AgyAvailableMcpServer[], allow: readonly string[], deny: readonly string[], scope: "codeMode" | "mcpForward", allowlistOnly = false) {
+  const allowSet = new Set(allow), denySet = new Set(deny), seen = new Set<string>(), hasExplicitAllow = isCodeModeAllowlistActive({ mcpAllow: allow, mcpAllowlistOnly: allowlistOnly });
   const rows: Array<{ name: string; enabled: boolean; available: boolean; eligible: boolean; stale: boolean; type: AgyAvailableMcpServer["type"] | "unknown"; status: AgyAvailableMcpServer["status"] | "unknown"; detail: string }> = [];
   const pushRow = (name: string, server?: AgyAvailableMcpServer) => {
     if (!name.trim() || seen.has(name)) return;
@@ -809,36 +742,36 @@ export function buildMcpServerRowModels(availableServers: readonly AgyAvailableM
       return;
     }
     const eligible = scope === "codeMode" ? server.codeModeEligible : server.forwardEligible;
-    rows.push({ name, enabled: eligible && isMcpServerEnabled(allow, deny, name, scope), available: true, eligible, stale: false, type: server.type, status: server.status, detail: formatMcpServerDetail(server, scope, hasExplicitAllow, allowSet.has(name), denySet.has(name)) });
+    rows.push({ name, enabled: eligible && isMcpServerEnabled(allow, deny, name, scope, allowlistOnly), available: true, eligible, stale: false, type: server.type, status: server.status, detail: formatMcpServerDetail(server, scope, hasExplicitAllow, allowSet.has(name), denySet.has(name)) });
   };
   for (const s of availableServers) pushRow(s.name.trim(), s);
   for (const name of new Set([...allow, ...deny])) pushRow(name);
   return rows;
 }
 
-export function buildMcpServerPickerItems(availableServers: readonly AgyAvailableMcpServer[], allow: readonly string[], deny: readonly string[], scope: "codeMode" | "mcpForward") {
-  return buildMcpServerRowModels(availableServers, allow, deny, scope).map((m) => ({
+export function buildMcpServerPickerItems(availableServers: readonly AgyAvailableMcpServer[], allow: readonly string[], deny: readonly string[], scope: "codeMode" | "mcpForward", allowlistOnly = false) {
+  return buildMcpServerRowModels(availableServers, allow, deny, scope, allowlistOnly).map((m) => ({
     name: m.name, enabled: m.enabled, selected: m.enabled, stale: m.stale, eligible: m.eligible, type: m.type, status: m.status, detail: m.detail,
   }));
 }
 
-export const resolveQuotaBridgeTokenState = (info: AgyQuotaBridgeTokenInfo) => {
+const resolveQuotaBridgeTokenState = (info: AgyQuotaBridgeTokenInfo) => {
   const masked = info.masked || "••••••••";
   return info.readOnly ? { kind: "env" as const, masked } : info.source === "storage" ? { kind: "stored" as const, masked } : { kind: "auto" as const };
 };
-export const resolveQuotaBridgePortState = (info: AgyQuotaBridgePortInfo) =>
+const resolveQuotaBridgePortState = (info: AgyQuotaBridgePortInfo) =>
   info.readOnly ? ("env" as const) : info.source === "storage" ? ("stored" as const) : ("auto" as const);
 
 function formatQuotaBridgeStatusDescription(field: "token" | "port", state: "env" | "stored" | "auto", surface: "tui" | "gui", detail: { readonly masked?: string; readonly configured?: boolean; readonly port?: number } = {}): string {
-  const gui = surface === "gui";
+  const gui = surface === "gui", lock = (envVar: string, extra: string) => `Read-only. Set by ${envVar}${extra}. Remove that variable to edit it here.`;
   if (field === "token") {
-    const masked = gui && detail.masked ? ` (${detail.masked})` : "";
-    if (state === "env") return gui ? `Read-only. Set by ${QUOTA_BRIDGE_TOKEN_ENV}${masked}. Remove that variable to edit it here.` : `Read-only. Set by ${QUOTA_BRIDGE_TOKEN_ENV}. Remove that variable to edit it here.`;
-    if (state === "stored" && (!gui || detail.configured === true)) return gui ? `Using a saved token${masked}. Enter ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH}+ characters to replace it, or click Clear.` : `Using a saved token. Press Enter to replace it (${QUOTA_BRIDGE_TOKEN_MIN_LENGTH}+ characters) or clear it below.`;
-    return gui ? `Using a temporary session token. Enter ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH}+ characters to set a fixed token.` : `Using a temporary session token. Press Enter to set a fixed token (${QUOTA_BRIDGE_TOKEN_MIN_LENGTH}+ characters).`;
+    const masked = gui && detail.masked ? ` (${detail.masked})` : "", min = QUOTA_BRIDGE_TOKEN_MIN_LENGTH;
+    if (state === "env") return lock(QUOTA_BRIDGE_TOKEN_ENV, masked);
+    if (state === "stored" && (!gui || detail.configured === true)) return gui ? `Using a saved token${masked}. Enter ${min}+ characters to replace it, or click Clear.` : `Using a saved token. Press Enter to replace it (${min}+ characters) or clear it below.`;
+    return gui ? `Using a temporary session token. Enter ${min}+ characters to set a fixed token.` : `Using a temporary session token. Press Enter to set a fixed token (${min}+ characters).`;
   }
   const shownPort = typeof detail.port === "number" && detail.port > 0 ? String(detail.port) : "Auto";
-  if (state === "env") return gui ? `Read-only. Set by ${QUOTA_BRIDGE_PORT_ENV} (${shownPort}). Remove that variable to edit it here.` : `Read-only. Set by ${QUOTA_BRIDGE_PORT_ENV}. Remove that variable to edit it here.`;
+  if (state === "env") return lock(QUOTA_BRIDGE_PORT_ENV, gui ? ` (${shownPort})` : "");
   if (state === "stored") return gui ? `Using fixed localhost port ${shownPort}. Enter 1 to 65535 to change it, or save an empty box for an automatic port.` : "Using a saved port. Press Enter to change it (1 to 65535), or submit empty for an automatic port.";
   return gui ? "Using an automatic localhost port. Enter 1 to 65535 to set a fixed port." : "Using an automatic localhost port. Press Enter to set a fixed port (1 to 65535).";
 }
@@ -857,20 +790,17 @@ export function formatQuotaBridgePortFieldStatus(info: AgyQuotaBridgePortInfo, s
   return st === "stored" ? { valueText: `${info.port} (saved)`, description, canEdit: true } : { valueText: "Automatic", description, canEdit: true };
 }
 
-export const formatQuotaBridgeTokenStatus = (info: AgyQuotaBridgeTokenInfo) => formatQuotaBridgeTokenFieldStatus(info, "tui");
-export const formatQuotaBridgePortStatus = (info: AgyQuotaBridgePortInfo) => formatQuotaBridgePortFieldStatus(info, "tui");
-
 export function validateQuotaBridgePortInput(raw: string): { readonly ok: true; readonly port: number | null } | { readonly ok: false; readonly message: string } {
   const trimmed = raw.trim();
   if (trimmed === "" || trimmed === "0") return { ok: true, port: null };
-  if (!/^\d+$/.test(trimmed)) return { ok: false, message: "Enter a whole number from 1 to 65535, or leave empty for automatic." };
+  if (!/^\d+$/.test(trimmed)) return { ok: false, message: "Enter a whole number from 1 to 65535, or leave empty (or 0) for automatic." };
   const parsed = Number(trimmed);
-  return Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535 ? { ok: true, port: parsed } : { ok: false, message: "Enter a whole number from 1 to 65535, or leave empty for automatic." };
+  return Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535 ? { ok: true, port: parsed } : { ok: false, message: "Enter a whole number from 1 to 65535, or leave empty (or 0) for automatic." };
 }
 
 export function validateQuotaBridgeTokenInput(raw: unknown): { readonly ok: true; readonly token: string } | { readonly ok: false; readonly message: string } {
-  if (typeof raw !== "string") return { ok: false, message: `Quota bridge token must be at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters.` };
-  if (raw !== raw.trim()) return { ok: false, message: "Remove spaces at the start or end of the token." };
+  if (typeof raw !== "string") return { ok: false, message: "Quota bridge token must be text, or leave empty to clear." };
+  if (raw !== raw.trim()) return { ok: false, message: "Remove spaces or whitespace at the start or end of the token." };
   return raw.length >= QUOTA_BRIDGE_TOKEN_MIN_LENGTH ? { ok: true, token: raw } : { ok: false, message: `Quota bridge token must be at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters.` };
 }
 
@@ -881,13 +811,13 @@ export function extractSettingsErrorCode(err: unknown): AgySettingsErrorCode | u
 }
 
 const SETTINGS_ERROR_FALLBACKS: Record<AgySettingsErrorCode, string> = {
-  token_env_locked: `Quota bridge token is read-only (set by ${QUOTA_BRIDGE_TOKEN_ENV}).`,
+  token_env_locked: `Quota bridge token is read-only while ${QUOTA_BRIDGE_TOKEN_ENV} is set. Unset that variable to edit it here.`,
   invalid_token: `Quota bridge token must be at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters.`,
-  port_env_locked: `Quota bridge port is read-only (set by ${QUOTA_BRIDGE_PORT_ENV}).`,
-  invalid_port: "Enter a whole number from 1 to 65535, or leave empty for automatic.",
-  invalid_auth_method: "Invalid sign-in method.",
-  invalid_input: "Invalid setting value.",
-  storage_failed: "Failed to save Antigravity settings.",
+  port_env_locked: `Quota bridge port is read-only while ${QUOTA_BRIDGE_PORT_ENV} is set. Unset that variable to edit it here.`,
+  invalid_port: "Enter a whole number from 1 to 65535, or leave empty (or 0) for automatic.",
+  invalid_auth_method: "Invalid sign-in method. Choose a supported sign-in method in Antigravity Settings.",
+  invalid_input: "Invalid setting value. Check the field format and try again.",
+  storage_failed: "Could not save Antigravity settings. Check that the OpenCode server is running and try again.",
 };
 
 export function formatSettingsError(err: unknown): string {
@@ -933,7 +863,7 @@ interface RuneSettingsControlSpec<Id extends string = string> {
   readonly read: (e: AgyEffectiveSettings) => any; readonly readSelect?: (e: AgyEffectiveSettings) => string; readonly patch: (next: any) => AgyUpdateSettingsInput; readonly patchSelect?: (value: string) => AgyUpdateSettingsInput; readonly toastMessage?: (next: boolean) => string;
 }
 interface AgySettingsControlSpec extends RuneSettingsControlSpec {
-  readonly rowId: SettingsRowId; readonly tuiLabel: string; readonly keywords: string; readonly searchDesc?: string; readonly overridden: (o: AgySettingsOverrides) => boolean; readonly formatTuiValue?: (e: AgyEffectiveSettings) => string;
+  readonly rowId: SettingsRowId; readonly tuiLabel: string; readonly searchDesc?: string; readonly overridden: (o: AgySettingsOverrides) => boolean; readonly formatTuiValue?: (e: AgyEffectiveSettings) => string;
 }
 
 export function describeAgyControlValue(spec: Pick<AgySettingsControlSpec, "kind" | "options" | "readSelect" | "description">, effective: AgyEffectiveSettings): string {
@@ -971,25 +901,25 @@ export const RUNE_SETTINGS_CONTROL_ROWS = [
 ] as const satisfies readonly RuneSettingsControlSpec[];
 
 type RuneSettingsControlId = (typeof RUNE_SETTINGS_CONTROL_ROWS)[number]["id"];
-type TuiControlMeta = { readonly rowId: SettingsRowId; readonly keywords: string; readonly searchDesc?: string; readonly formatTuiValue?: (e: AgyEffectiveSettings) => string };
+type TuiControlMeta = { readonly rowId: SettingsRowId; readonly searchDesc?: string; readonly formatTuiValue?: (e: AgyEffectiveSettings) => string };
 const TUI_CONTROL_META: Record<RuneSettingsControlId, TuiControlMeta> = {
-  "agy-gui-quota-pill": { rowId: "gui.quotaPill", keywords: "antigravity agy gui desktop quota pill composer badge auto always off", formatTuiValue: (e) => formatGuiQuotaPillLabel(e.gui.quotaPill) },
-  "agy-gui-commands": { rowId: "gui.commands", keywords: "antigravity agy gui desktop commands palette" },
-  "agy-tui-quota-indicator": { rowId: "tui.quotaIndicator", keywords: "antigravity agy tui quota indicator footer badge auto", formatTuiValue: (e) => formatQuotaIndicatorLabel(e.tui.quotaIndicator) },
-  "agy-tui-sidebar": { rowId: "tui.sidebar", keywords: "antigravity agy tui sidebar quota panel" },
-  "agy-tui-commands": { rowId: "tui.commands", keywords: "antigravity agy tui commands palette" },
-  "agy-updates-auto-check": { rowId: "updates.autoCheck", keywords: "antigravity agy updates auto check 24h npm" },
-  "agy-bridge-code-mode": { rowId: "codeMode.enabled", keywords: "antigravity agy bridge codemode code mode mcp servers allow deny", searchDesc: "Allow Antigravity to run Code Mode scripts with OpenCode tools" },
-  "agy-bridge-skills": { rowId: "skills", keywords: "antigravity agy bridge skills opencode-skill mcp" },
-  "agy-bridge-worktrees": { rowId: "worktrees", keywords: "antigravity agy bridge worktrees git opencode-worktree mcp" },
-  "agy-bridge-auth-method": { rowId: "authMethod", keywords: "antigravity agy auth authentication oauth gemini-api-key agent-platform", formatTuiValue: (e) => formatAuthMethodLabel(e.authMethod) },
-  "agy-mcp-forward-enabled": { rowId: "mcpForward.enabled", keywords: "antigravity agy mcpForward mcp forwarding allow deny acp" },
-  "agy-quota-bridge-enabled": { rowId: "quotaBridge.enabled", keywords: "antigravity agy quotaBridge quota bridge http opencode-quota" },
+  "agy-gui-quota-pill": { rowId: "gui.quotaPill", formatTuiValue: (e) => formatGuiQuotaPillLabel(e.gui.quotaPill) },
+  "agy-gui-commands": { rowId: "gui.commands" },
+  "agy-tui-quota-indicator": { rowId: "tui.quotaIndicator", formatTuiValue: (e) => formatQuotaIndicatorLabel(e.tui.quotaIndicator) },
+  "agy-tui-sidebar": { rowId: "tui.sidebar" },
+  "agy-tui-commands": { rowId: "tui.commands" },
+  "agy-updates-auto-check": { rowId: "updates.autoCheck" },
+  "agy-bridge-code-mode": { rowId: "codeMode.enabled", searchDesc: "Allow Antigravity to run Code Mode scripts with OpenCode tools" },
+  "agy-bridge-skills": { rowId: "skills" },
+  "agy-bridge-worktrees": { rowId: "worktrees" },
+  "agy-bridge-auth-method": { rowId: "authMethod", formatTuiValue: (e) => formatAuthMethodLabel(e.authMethod) },
+  "agy-mcp-forward-enabled": { rowId: "mcpForward.enabled" },
+  "agy-quota-bridge-enabled": { rowId: "quotaBridge.enabled" },
 };
 
 export const AGY_SETTINGS_CONTROL_ROWS: readonly AgySettingsControlSpec[] = /* @__PURE__ */ RUNE_SETTINGS_CONTROL_ROWS.map((row) => {
   const meta = TUI_CONTROL_META[row.id];
-  return { ...row, rowId: meta.rowId, tuiLabel: row.title, keywords: meta.keywords, overridden: (o: AgySettingsOverrides) => getRowValue(o, meta.rowId) !== undefined, ...(meta.searchDesc !== undefined ? { searchDesc: meta.searchDesc } : {}), ...(meta.formatTuiValue ? { formatTuiValue: meta.formatTuiValue } : {}) };
+  return { ...row, rowId: meta.rowId, tuiLabel: row.title, overridden: (o: AgySettingsOverrides) => getRowValue(o, meta.rowId) !== undefined, ...(meta.searchDesc !== undefined ? { searchDesc: meta.searchDesc } : {}), ...(meta.formatTuiValue ? { formatTuiValue: meta.formatTuiValue } : {}) };
 });
 
 let cachedControlByRowId: Map<SettingsRowId, AgySettingsControlSpec> | undefined;
@@ -1001,20 +931,21 @@ function formatMcpSummary(snapshot: AgySettingsSnapshot, scope: "codeMode" | "mc
   const eff = snapshot.effective;
   const allow = scope === "codeMode" ? eff.codeMode.mcpAllow : eff.mcpForward.allow;
   const deny = scope === "codeMode" ? eff.codeMode.mcpDeny : eff.mcpForward.deny;
+  const allowlistActive = scope === "codeMode" && isCodeModeAllowlistActive(eff.codeMode);
   if (scope === "mcpForward" && snapshot.availableMcpServers.length === 0) return formatMcpListSummary(allow, "None") + " ▸";
   const eligible: string[] = [], enabledNames: string[] = [];
-  for (const row of buildMcpServerRowModels(snapshot.availableMcpServers, allow, deny, scope)) if (!row.stale && row.eligible) { eligible.push(row.name); if (row.enabled) enabledNames.push(row.name); }
+  for (const row of buildMcpServerRowModels(snapshot.availableMcpServers, allow, deny, scope, allowlistActive)) if (!row.stale && row.eligible) { eligible.push(row.name); if (row.enabled) enabledNames.push(row.name); }
   if (scope === "codeMode" && eligible.length === 0) {
-    const fallback = allow.length > 0 ? formatMcpListSummary(allow) : deny.length > 0 ? `${deny.length} blocked` : "All connected";
+    const fallback = allowlistActive ? formatMcpListSummary(allow) : deny.length > 0 ? `${deny.length} blocked` : "All connected";
     return fallback + " ▸";
   }
-  if (scope === "codeMode" && allow.length === 0 && enabledNames.length === eligible.length) return "All connected ▸";
+  if (scope === "codeMode" && !allowlistActive && enabledNames.length === eligible.length) return "All connected ▸";
   return `${formatMcpListSummary(enabledNames, "None")} ▸`;
 }
 
 export function buildSettingsMenuRows(snapshot: AgySettingsSnapshot): SettingsMenuItem[] {
   const { effective: eff, overrides } = snapshot;
-  const tokenView = formatQuotaBridgeTokenStatus(snapshot.quotaBridgeToken), portView = formatQuotaBridgePortStatus(snapshot.quotaBridgePort);
+  const tokenView = formatQuotaBridgeTokenFieldStatus(snapshot.quotaBridgeToken, "tui"), portView = formatQuotaBridgePortFieldStatus(snapshot.quotaBridgePort, "tui");
   const ctrl = (id: SettingsRowId): SettingsMenuItem => {
     const s = getAgyControlByRowId(id)!;
     return { kind: "row", id, label: s.tuiLabel, value: s.formatTuiValue ? s.formatTuiValue(eff) : formatBooleanLabel(Boolean(s.read(eff))), description: describeAgyControlValue(s, eff), overridden: s.overridden(overrides) };
@@ -1032,7 +963,7 @@ export function buildSettingsMenuRows(snapshot: AgySettingsSnapshot): SettingsMe
     ...(tokenView.canClear ? [row("quotaBridge.token.clear", "Clear saved token", "Clear", "Remove the saved token and use a temporary session token.")] : []),
     { kind: "section", title: "MCP Servers" },
     ctrl("codeMode.enabled"),
-    row("codeMode.mcpServers", "Code Mode MCP servers", formatMcpSummary(snapshot, "codeMode"), "Choose which MCP servers Antigravity can use in Code Mode.", { overridden: overrides.codeMode?.mcpAllow !== undefined || overrides.codeMode?.mcpDeny !== undefined }),
+    row("codeMode.mcpServers", "Code Mode MCP servers", formatMcpSummary(snapshot, "codeMode"), "Choose which MCP servers Antigravity can use in Code Mode.", { overridden: overrides.codeMode?.mcpAllow !== undefined || overrides.codeMode?.mcpDeny !== undefined || overrides.codeMode?.mcpAllowlistOnly !== undefined }),
     ctrl("mcpForward.enabled"),
     row("mcpForward.servers", "MCP forwarding servers", formatMcpSummary(snapshot, "mcpForward"), "Choose which MCP servers connect directly to Antigravity.", { overridden: overrides.mcpForward?.allow !== undefined || overrides.mcpForward?.deny !== undefined }),
   ];

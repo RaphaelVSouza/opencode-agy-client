@@ -2,12 +2,13 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import os from "node:os";
 import type { AcpMcpServer } from "./code-mode-config.js";
 import { armTimer, clearTimers, createNdjsonLineParser } from "./mcp-http.js";
-import { SECRET_ENV_KEY_RE } from "./security.mjs";
+import { SECRET_ENV_KEY_RE, scrubDeepValue } from "./security.mjs";
 import { PLUGIN_VERSION } from "./prompt-guard.js";
 import {
   AgyNotFoundError,
   MIN_AGY_ACP_VERSION,
   buildAgySpawnEnv,
+  collectEnvApiKeySecrets,
   hasEnvGeminiApiKey,
   isVersionAtLeast,
   parseSemver,
@@ -98,6 +99,9 @@ export interface AcpProcessOptions {
 }
 
 const cleanDisplayName = (raw: string | undefined, fallback: string) => (raw ?? fallback).replace(/\s*\(ACP\)\s*$/i, "").trim() || fallback;
+const DEFAULT_THOUGHT_ORDER: readonly string[] = ["low", "medium", "high", "xhigh", "max"];
+const posInt = (n: number | undefined) => (typeof n === "number" && Number.isFinite(n) && Math.trunc(n) > 0 ? Math.trunc(n) : undefined);
+const contextLimitFor = (contextLimitsByModel: ReadonlyMap<string, number> | undefined, id: string, defId: string): number | undefined => posInt(contextLimitsByModel?.get(id)) ?? posInt(contextLimitsByModel?.get(defId));
 
 /** Builds the normalized OpenCode model catalog from an ACP `session/new` response. */
 export function buildModelCatalog(
@@ -112,19 +116,12 @@ export function buildModelCatalog(
   const currentModelId: string | undefined = typeof sessionResult?.models?.currentModelId === "string" ? sessionResult.models.currentModelId.trim() : undefined;
   const activeConfigModel: string | undefined = typeof modelOpt?.currentValue === "string" ? modelOpt.currentValue.trim() : undefined;
   const activeThoughtLevel: string | undefined = typeof thoughtOpt?.currentValue === "string" ? thoughtOpt.currentValue.trim().toLowerCase() : undefined;
-  const thoughtOrder: string[] = Array.isArray(thoughtOpt?.options) ? thoughtOpt.options.map((o: any) => String(o.value)) : ["low", "medium", "high", "xhigh", "max"];
+  const thoughtOrder: readonly string[] = Array.isArray(thoughtOpt?.options) ? thoughtOpt.options.map((o: any) => String(o.value)) : DEFAULT_THOUGHT_ORDER;
   const knownLevels = new Set(thoughtOrder);
   const baseList: Array<{ value: string; name: string }> = Array.isArray(modelOpt?.options) ? modelOpt.options.map((o: any) => ({ value: String(o.value), name: String(o.name ?? o.value) })) : [];
 
-  const limitFor = (id: string, defId: string): number | undefined => {
-    for (const k of [id, defId]) {
-      const raw = contextLimitsByModel?.get(k);
-      if (typeof raw === "number" && Number.isFinite(raw) && Math.trunc(raw) > 0) return Math.trunc(raw);
-    }
-    return undefined;
-  };
   const makeEntry = (id: string, name: string | undefined, variants: readonly AcpModelVariant[], defaultAcpModelId: string): AcpDiscoveredModel => {
-    const contextLimit = limitFor(id, defaultAcpModelId);
+    const contextLimit = contextLimitFor(contextLimitsByModel, id, defaultAcpModelId);
     return { id, name: cleanDisplayName(name, id), family: id, variants, defaultAcpModelId, ...(contextLimit ? { contextLimit } : {}) };
   };
 
@@ -132,6 +129,17 @@ export function buildModelCatalog(
   if (baseList.length === 0) return available.map((m) => makeEntry(m.modelId, m.name, [], m.modelId));
 
   const availIds = new Set(available.map((m) => m.modelId)), baseIds = new Set(baseList.map((b) => b.value)), matched = new Set<string>();
+  const availableByBase = new Map<string, Array<{ modelId: string; name?: string }>>();
+  for (const m of available) {
+    if (baseIds.has(m.modelId)) continue;
+    for (let i = m.modelId.indexOf("-"); i !== -1; i = m.modelId.indexOf("-", i + 1)) {
+      const baseId = m.modelId.slice(0, i);
+      if (!baseIds.has(baseId)) continue;
+      let list = availableByBase.get(baseId);
+      if (!list) availableByBase.set(baseId, list = []);
+      list.push(m);
+    }
+  }
   const catalog = baseList.map((base) => {
     const variants: AcpModelVariant[] = [], seen = new Set<string>();
     if (availIds.has(base.value)) matched.add(base.value);
@@ -149,8 +157,8 @@ export function buildModelCatalog(
       }
     }
     const prefix = `${base.value}-`;
-    for (const m of available) {
-      if (!m.modelId.startsWith(prefix) || matched.has(m.modelId) || baseIds.has(m.modelId)) continue;
+    for (const m of availableByBase.get(base.value) ?? []) {
+      if (matched.has(m.modelId)) continue;
       const suffix = m.modelId.slice(prefix.length);
       if (!suffix || seen.has(suffix)) continue;
       variants.push({ id: suffix, acpModelId: m.modelId, thoughtLevel: knownLevels.has(suffix) ? suffix : undefined });
@@ -161,11 +169,16 @@ export function buildModelCatalog(
     if (availIds.has(base.value)) {
       defId = base.value;
     } else {
+      const byAcpId = new Map<string, AcpModelVariant>(), byId = new Map<string, AcpModelVariant>();
+      for (const v of variants) {
+        if (!byAcpId.has(v.acpModelId)) byAcpId.set(v.acpModelId, v);
+        if (!byId.has(v.id)) byId.set(v.id, v);
+      }
       const probedDefault = probedDefaultThoughtLevels?.get(base.value)?.toLowerCase();
-      const reported = (currentModelId ? variants.find((v) => v.acpModelId === currentModelId) : undefined)
-        ?? (activeConfigModel === base.value && activeThoughtLevel ? variants.find((v) => v.id === activeThoughtLevel) : undefined)
-        ?? (probedDefault ? variants.find((v) => v.id === probedDefault) : undefined);
-      defId = reported?.acpModelId ?? variants.find((v) => v.id === "medium")?.acpModelId ?? variants.find((v) => v.id === "high")?.acpModelId ?? variants[0]?.acpModelId ?? base.value;
+      const reported = (currentModelId ? byAcpId.get(currentModelId) : undefined)
+        ?? (activeConfigModel === base.value && activeThoughtLevel ? byId.get(activeThoughtLevel) : undefined)
+        ?? (probedDefault ? byId.get(probedDefault) : undefined);
+      defId = reported?.acpModelId ?? byId.get("medium")?.acpModelId ?? byId.get("high")?.acpModelId ?? variants[0]?.acpModelId ?? base.value;
     }
     return makeEntry(base.value, base.name, variants, defId);
   });
@@ -210,20 +223,6 @@ function collectMcpEnvSecrets(servers?: readonly AcpMcpServer[]): readonly strin
   return [...values];
 }
 
-const collectProcessSecrets = (opts: Pick<AcpProcessOptions, "mcpServers" | "apiKey" | "authMethod" | "env">) => {
-  const secrets = new Set<string>(collectMcpEnvSecrets(opts.mcpServers));
-  if (typeof opts.apiKey === "string" && opts.apiKey.trim()) secrets.add(opts.apiKey.trim());
-  const spawnEnv = buildAgySpawnEnv(process.env, process.platform, opts.authMethod, opts.apiKey, opts.env);
-  const isWin = process.platform === "win32";
-  for (const [key, value] of Object.entries(spawnEnv)) {
-    const normalized = isWin ? key.toUpperCase() : key;
-    if (normalized !== "GEMINI_API_KEY" && normalized !== "GOOGLE_API_KEY") continue;
-    const trimmed = typeof value === "string" ? value.trim() : "";
-    if (trimmed) secrets.add(trimmed);
-  }
-  return [...secrets];
-};
-
 /** Manages a single unmodified `agy acp --stdio` child process over NDJSON JSON-RPC. */
 export class AcpProcess {
   private proc: ChildProcessWithoutNullStreams;
@@ -242,6 +241,9 @@ export class AcpProcess {
   private disposeImmediate = false;
   private binary: string;
   private stderrSecrets: readonly string[];
+  private readonly processEnvSecrets: readonly string[];
+  private readonly mergedEnv: NodeJS.ProcessEnv;
+  private lastMcpServers?: readonly AcpMcpServer[];
   private _agentVersion?: string;
   private _agentCapabilities?: Record<string, any>;
   private _protocolVersion?: number;
@@ -249,13 +251,17 @@ export class AcpProcess {
 
   constructor(private options: AcpProcessOptions) {
     const envOverrides = options.env;
+    this.mergedEnv = envOverrides ? { ...process.env, ...envOverrides } : process.env;
     const resolveEnv = envOverrides && (envOverrides.AGY_BIN !== undefined || envOverrides.PATH !== undefined || envOverrides.Path !== undefined) ? envOverrides : process.env;
     this.binary = options.command ?? options.binaryPath ?? resolveAgyBinary(resolveEnv);
-    this.stderrSecrets = collectProcessSecrets(options);
+    const spawnEnv = buildAgySpawnEnv(process.env, process.platform, options.authMethod, options.apiKey, envOverrides);
+    this.processEnvSecrets = collectEnvApiKeySecrets(options.apiKey, spawnEnv);
+    this.lastMcpServers = options.mcpServers;
+    this.stderrSecrets = [...new Set([...this.processEnvSecrets, ...collectMcpEnvSecrets(options.mcpServers)])];
     this.stdoutParser = createNdjsonLineParser((line) => this.handleLine(line), {
       maxBytes: MAX_STDOUT_BUFFER_BYTES,
       onOverflow: () => {
-        this.failAllPending(new Error(`Antigravity ACP output buffer exceeded ${MAX_STDOUT_BUFFER_BYTES} bytes; stopping agy process`));
+        this.failAllPending(new Error(`Antigravity output exceeded the ${MAX_STDOUT_BUFFER_BYTES}-byte buffer limit; stopping process.`));
         void this.dispose(0);
       },
     });
@@ -263,7 +269,7 @@ export class AcpProcess {
     this.proc = spawn(this.binary, options.args ? [...options.args] : [...DEFAULT_ACP_ARGS], {
       cwd: typeof options.spawnCwd === "string" && options.spawnCwd.trim() ? options.spawnCwd : os.tmpdir(),
       stdio: ["pipe", "pipe", "pipe"],
-      env: buildAgySpawnEnv(process.env, process.platform, options.authMethod, options.apiKey, envOverrides),
+      env: spawnEnv,
       shell: false,
       windowsHide: true,
       detached: process.platform !== "win32",
@@ -332,7 +338,8 @@ export class AcpProcess {
 
   setMcpServers(servers: readonly AcpMcpServer[]): void {
     this.options = { ...this.options, mcpServers: servers };
-    this.stderrSecrets = collectProcessSecrets(this.options);
+    if (servers === this.lastMcpServers) return;
+    this.lastMcpServers = servers; this.stderrSecrets = [...new Set([...this.processEnvSecrets, ...collectMcpEnvSecrets(servers)])];
   }
 
   private sessionCap = (key: "resume" | "fork" | "close") => {
@@ -394,8 +401,7 @@ export class AcpProcess {
     if (rawData === undefined || typeof rawData === "string") {
       scrubbedData = typeof rawData === "string" ? scrubSecrets(rawData, this.stderrSecrets) : rawData;
     } else {
-      const scrubbed = scrubSecrets(JSON.stringify(rawData), this.stderrSecrets);
-      try { scrubbedData = JSON.parse(scrubbed); } catch { scrubbedData = scrubbed; }
+      scrubbedData = scrubDeepValue(rawData, this.stderrSecrets);
     }
     return new AcpRpcError(scrubSecrets(msg, this.stderrSecrets), code, scrubbedData);
   }
@@ -493,14 +499,17 @@ export class AcpProcess {
     const ver = typeof res?.agentInfo?.version === "string" ? res.agentInfo.version.trim() : undefined;
     if (ver) {
       this._agentVersion = ver;
-      if (parseSemver(ver) && !isVersionAtLeast(ver, MIN_AGY_ACP_VERSION)) throw new Error(`Antigravity CLI version ${ver} is unsupported (requires >= ${MIN_AGY_ACP_VERSION.join(".")}). Update "agy" to continue.`);
+      if (parseSemver(ver) && !isVersionAtLeast(ver, MIN_AGY_ACP_VERSION)) throw new Error(`Antigravity CLI v${ver} is unsupported (requires >= ${MIN_AGY_ACP_VERSION.join(".")}). Update "agy" and run /agy-refresh.`);
     }
     return res;
   }
 
-  newSession = (cwd: string, meta?: Record<string, unknown>, signal?: AbortSignal) => this.request("session/new", { cwd, mcpServers: this.options.mcpServers ?? [], ...(meta && Object.keys(meta).length > 0 ? { _meta: meta } : {}) }, 30_000, signal);
-  resumeSession = (sessionId: string, cwd: string, meta?: Record<string, unknown>, signal?: AbortSignal) => this.request("session/resume", { sessionId, cwd, mcpServers: this.options.mcpServers ?? [], ...(meta && Object.keys(meta).length > 0 ? { _meta: meta } : {}) }, 20_000, signal);
-  forkSession = (sessionId: string, cwd: string, meta?: Record<string, unknown>, signal?: AbortSignal) => this.request("session/fork", { sessionId, cwd, mcpServers: this.options.mcpServers ?? [], ...(meta && Object.keys(meta).length > 0 ? { _meta: meta } : {}) }, 20_000, signal);
+  private sessionRpc(method: string, base: Record<string, unknown>, cwd: string, meta: Record<string, unknown> | undefined, timeoutMs: number, signal?: AbortSignal) {
+    return this.request(method, { ...base, cwd, mcpServers: this.options.mcpServers ?? [], ...(meta && Object.keys(meta).length > 0 ? { _meta: meta } : {}) }, timeoutMs, signal);
+  }
+  newSession = (cwd: string, meta?: Record<string, unknown>, signal?: AbortSignal) => this.sessionRpc("session/new", {}, cwd, meta, 30_000, signal);
+  resumeSession = (sessionId: string, cwd: string, meta?: Record<string, unknown>, signal?: AbortSignal) => this.sessionRpc("session/resume", { sessionId }, cwd, meta, 20_000, signal);
+  forkSession = (sessionId: string, cwd: string, meta?: Record<string, unknown>, signal?: AbortSignal) => this.sessionRpc("session/fork", { sessionId }, cwd, meta, 20_000, signal);
   setModel = (sessionId: string, modelId: string, signal?: AbortSignal) => this.request("session/set_model", { sessionId, modelId }, 10_000, signal);
   setConfigOption = (sessionId: string, configId: string, value: string, signal?: AbortSignal) => this.request("session/set_config_option", { sessionId, configId, value }, 10_000, signal);
   prompt = (sessionId: string, prompt: readonly AcpContentBlock[], options?: { readonly signal?: AbortSignal; readonly timeoutMs?: number }): Promise<AcpPromptResult> =>
@@ -508,8 +517,13 @@ export class AcpProcess {
   notifyCancel = (sessionId: string): void => this.notify("session/cancel", { sessionId });
   closeSession = (sessionId: string, timeoutMs = 5_000) => this.request("session/close", { sessionId }, timeoutMs).catch(() => false);
 
+  private effectiveEnv() {
+    return this.mergedEnv;
+  }
+
   async authenticateIfConfigured(authMethod?: string): Promise<boolean> {
-    const methodId = resolveExplicitAcpAuthMethod({ ...process.env, ...this.options.env }, authMethod ?? this.options.authMethod);
+    const env = this.effectiveEnv();
+    const methodId = resolveExplicitAcpAuthMethod(env, authMethod ?? this.options.authMethod);
     if (!methodId) return false;
     await this.authenticate(methodId);
     return true;
@@ -524,13 +538,13 @@ export class AcpProcess {
   }
 
   async authenticate(explicitMethodId?: string): Promise<any | undefined> {
-    const env = { ...process.env, ...this.options.env };
+    const env = this.effectiveEnv();
     const methodId = explicitMethodId ?? resolveExplicitAcpAuthMethod(env, this.options.authMethod) ?? "oauth-personal";
     if (this._authMethods && this._authMethods.length > 0 && !this._authMethods.some((m) => m.id === methodId)) {
-      throw new Error(`ACP auth method "${methodId}" is unavailable (available: ${this._authMethods.map((m) => m.id).join(", ")})`);
+      throw new Error(`Sign-in method "${methodId}" is unavailable (available: ${this._authMethods.map((m) => m.id).join(", ")}). Run /connect to choose a supported method.`);
     }
     const hasKey = Boolean(typeof this.options.apiKey === "string" && this.options.apiKey.trim()) || hasEnvGeminiApiKey(env);
-    if (methodId === "gemini-api-key" && !hasKey) throw new Error('ACP auth method "gemini-api-key" requires a Gemini API key (via /connect or GEMINI_API_KEY).');
+    if (methodId === "gemini-api-key" && !hasKey) throw new Error('Sign-in method "gemini-api-key" requires a Gemini API key (via /connect or GEMINI_API_KEY).');
     try { return await this.request("authenticate", { methodId }, 10_000); }
     catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -551,7 +565,7 @@ export class AcpProcess {
     const immediate = this.closed || this.proc.exitCode !== null || this.proc.signalCode !== null || graceMs <= 0;
     this.disposeImmediate = immediate;
     this.closed = true;
-    this.failAllPending(new Error(graceMs <= 0 ? "AcpProcess halted immediately" : "AcpProcess disposed"));
+    this.failAllPending(new Error(graceMs <= 0 ? "Antigravity process halted immediately" : "Antigravity process closed"));
     this.disposePromise = (async () => {
       if (!immediate) { try { this.proc.stdin.end(); } catch {} }
       await terminateProcessTree(this.proc, immediate ? 0 : graceMs);

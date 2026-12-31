@@ -152,6 +152,12 @@ async function setupMockPlugin(params?: {
     };
   };
 
+  const noopDispose = { dispose: async () => {} };
+  const transformStub = (editor?: any, record?: (fn: (editor: any) => void) => void) => async (fn: (editor: any) => void) => {
+    record?.(fn);
+    if (editor !== undefined) fn(editor);
+    return noopDispose;
+  };
   const mockCtx: any = {
     location: { directory: dir, project: { id: "proj-test" } },
     options: params?.options ?? {},
@@ -170,25 +176,13 @@ async function setupMockPlugin(params?: {
       },
     },
     mcp: {
-      transform: async (fn: (editor: any) => void) => {
-        fn({
-          list: () => params?.mcpConfigEntries ?? [],
-        });
-        return { dispose: async () => {} };
-      },
+      transform: transformStub({ list: () => params?.mcpConfigEntries ?? [] }),
       list: async () => (params?.mcpList ? await params.mcpList() : { data: params?.mcpLiveList ?? [] }),
     },
-    websearch: {
-      transform: async () => ({ dispose: async () => {} }),
-    },
-    tool: {
-      transform: async () => ({ dispose: async () => {} }),
-    },
+    websearch: { transform: transformStub() },
+    tool: { transform: transformStub() },
     integration: {
-      transform: async (fn: (editor: any) => void) => {
-        fn({ update: () => {}, method: { update: ({ method }: any) => { integrationMethods.push(method); } } });
-        return { dispose: async () => {} };
-      },
+      transform: transformStub({ update: () => {}, method: { update: ({ method }: any) => { integrationMethods.push(method); } } }),
       ...(params?.integrationGet ? { get: async (input: any) => await params.integrationGet!(input) } : {}),
       connection: {
         active: async () => params?.integrationConnection,
@@ -207,11 +201,7 @@ async function setupMockPlugin(params?: {
         : {}),
     },
     provider: {
-      transform: async (fn: (editor: any) => void) => {
-        registeredProviderTransform = fn;
-        applyProviderTransform();
-        return { dispose: async () => {} };
-      },
+      transform: transformStub(undefined, (fn) => { registeredProviderTransform = fn; applyProviderTransform(); }),
       reload: async () => {
         providerReloadCount += 1;
         applyProviderTransform();
@@ -242,7 +232,7 @@ async function setupMockPlugin(params?: {
               emittedEvents.push({ type, payload: structuredClone(payload) });
             },
           },
-          dispose: async () => {},
+          ...noopDispose,
         };
       },
     },
@@ -372,7 +362,7 @@ describe("server settings persistence and RPC handlers", () => {
       expect(harness.storageMap.get(SETTINGS_STORAGE_KEY)).toEqual({ ...base, quotaBridge: { enabled: false, port: 43210, token: legacyToken } });
       expect(harness.storageMap.has(SETTINGS_MIGRATED_STORAGE_KEY)).toBe(true);
       const snap = await harness.callRpc("getSettings");
-      expect(snap.effective).toEqual(base);
+      expect(snap.effective).toEqual({ ...base, codeMode: { ...base.codeMode, mcpAllowlistOnly: false } });
       expect(snap.overrides).toEqual({ ...base, quotaBridge: { enabled: false, port: 43210, hasTokenOverride: true } });
       expect(snap.quotaBridgeToken).toEqual({ configured: true, source: "storage", readOnly: false, masked: "••••••••4242" });
       expect(snap.quotaBridgePort).toEqual({ port: 43210, source: "storage", readOnly: false });
@@ -448,28 +438,16 @@ describe("server settings persistence and RPC handlers", () => {
   test("gui.quotaPill validates tri-state modes and normalizes legacy booleans", () => {
     const emptyEnv = () => undefined;
     expect(DEFAULT_EFFECTIVE_SETTINGS.gui.quotaPill).toBe("auto");
-    expect(applyPatchToOverrides({}, { gui: { quotaPill: "auto" } }, emptyEnv)).toEqual({ ok: true, next: { gui: { quotaPill: "auto" } } });
-    expect(applyPatchToOverrides({}, { gui: { quotaPill: "always" } }, emptyEnv)).toEqual({ ok: true, next: { gui: { quotaPill: "always" } } });
-    expect(applyPatchToOverrides({}, { gui: { quotaPill: "off" } }, emptyEnv)).toEqual({ ok: true, next: { gui: { quotaPill: "off" } } });
-    expect(applyPatchToOverrides({}, { gui: { quotaPill: true } }, emptyEnv)).toEqual({ ok: true, next: { gui: { quotaPill: "auto" } } });
-    expect(applyPatchToOverrides({}, { gui: { quotaPill: false } }, emptyEnv)).toEqual({ ok: true, next: { gui: { quotaPill: "off" } } });
-    expect(applyPatchToOverrides({}, { gui: { quotaPill: "invalid" as any } }, emptyEnv)).toEqual({
-      ok: false,
-      code: "invalid_input",
-      message: 'gui.quotaPill must be "auto", "always", or "off".',
-    });
-
-    expect(sanitizeStoredOverrides({ gui: { quotaPill: true } })).toEqual({ gui: { quotaPill: "auto" } });
-    expect(sanitizeStoredOverrides({ gui: { quotaPill: false } })).toEqual({ gui: { quotaPill: "off" } });
-    expect(sanitizeStoredOverrides({ gui: { quotaPill: "always" } })).toEqual({ gui: { quotaPill: "always" } });
-    expect(sanitizeStoredOverrides({ gui: { quotaPill: "bogus" } })).toEqual({});
-
-    expect(importLegacyPluginOptions({ gui: { quotaPill: false } }).imported).toEqual({ gui: { quotaPill: "off" } });
-    expect(importLegacyPluginOptions({ gui: { quotaPill: "off" } }).imported).toEqual({ gui: { quotaPill: "off" } });
-    expect(importLegacyPluginOptions({ gui: { quotaPill: "always" } }).imported).toEqual({ gui: { quotaPill: "always" } });
-    expect(importLegacyPluginOptions({ gui: { quotaPill: true } }).imported).toEqual({});
-    expect(importLegacyPluginOptions({ gui: { quotaPill: "auto" } }).imported).toEqual({});
-    expect(importLegacyPluginOptions({ gui: false }).imported).toEqual({ gui: { quotaPill: "off", commands: false } });
+    for (const [value, normalized] of [["auto", "auto"], ["always", "always"], ["off", "off"], [true, "auto"], [false, "off"]] as const) {
+      expect(applyPatchToOverrides({}, { gui: { quotaPill: value } }, emptyEnv)).toEqual({ ok: true, next: { gui: { quotaPill: normalized } } });
+    }
+    expect(applyPatchToOverrides({}, { gui: { quotaPill: "invalid" as never } }, emptyEnv)).toEqual({ ok: false, code: "invalid_input", message: 'gui.quotaPill must be "auto", "always", "off", or a boolean.' });
+    for (const [value, expected] of [[true, { gui: { quotaPill: "auto" } }], [false, { gui: { quotaPill: "off" } }], ["always", { gui: { quotaPill: "always" } }], ["bogus", {}]] as const) {
+      expect(sanitizeStoredOverrides({ gui: { quotaPill: value } })).toEqual(expected);
+    }
+    for (const [options, expected] of [[{ gui: { quotaPill: false } }, { gui: { quotaPill: "off" } }], [{ gui: { quotaPill: "off" } }, { gui: { quotaPill: "off" } }], [{ gui: { quotaPill: "always" } }, { gui: { quotaPill: "always" } }], [{ gui: { quotaPill: true } }, {}], [{ gui: { quotaPill: "auto" } }, {}], [{ gui: false }, { gui: { quotaPill: "off", commands: false } }]] as const) {
+      expect(importLegacyPluginOptions(options).imported).toEqual(expected);
+    }
   });
 
   test("UI-only updates set requiresRefresh: false and resetSettings clears keys, sections, or all overrides", async () => {
@@ -504,48 +482,41 @@ describe("server settings persistence and RPC handlers", () => {
     const portA = await getFreeLoopbackPort();
     const portB = await getFreeLoopbackPort();
     expect(portA).not.toBe(portB);
-    expect(resolveQuotaBridgePortState({}, undefined)).toEqual({ info: { port: 0, source: "default", readOnly: false }, effectivePort: 0 });
-    expect(resolveQuotaBridgePortState({ quotaBridge: { port: portA } }, undefined)).toEqual({ info: { port: portA, source: "storage", readOnly: false }, effectivePort: portA });
-    expect(resolveQuotaBridgePortState({}, portB)).toEqual({ info: { port: portB, source: "env", readOnly: true }, effectivePort: portB });
+    const portState = (port: number, source: string, readOnly = false) => ({ info: { port, source, readOnly }, effectivePort: port });
+    const defaultPortState = portState(0, "default");
+    for (const [overrides, envPort, expected] of [[{}, undefined, defaultPortState], [{ quotaBridge: { port: portA } }, undefined, portState(portA, "storage")], [{}, portB, portState(portB, "env", true)]] as Array<[any, number | undefined, ReturnType<typeof portState>]>) expect(resolveQuotaBridgePortState(overrides, envPort)).toEqual(expected);
     await withMockPlugin({}, async (harness) => {
       const initial = await harness.callRpc("getSettings");
       expect(initial.effective.quotaBridge).toEqual({ enabled: true, port: 0 });
-      expect(initial.quotaBridgePort).toEqual({ port: 0, source: "default", readOnly: false });
-      for (const invalid of [70000, 1.5, -1, "4800"]) {
-        const bad = await harness.callRpc("updateSettings", { quotaBridge: { port: invalid } });
-        expectRpcError(bad, "invalid_port");
-      }
+      expect(initial.quotaBridgePort).toEqual(defaultPortState.info);
+      for (const invalid of [70000, 1.5, -1, "4800"]) expectRpcError(await harness.callRpc("updateSettings", { quotaBridge: { port: invalid } }), "invalid_port");
       const pinned = await harness.callRpc("updateSettings", { quotaBridge: { port: portA } });
       expect(isRpcError(pinned)).toBe(false);
       expect(pinned.changedKeys).toEqual(["quotaBridge.port"]);
       expect(pinned.effective.quotaBridge).toEqual({ enabled: true, port: portA });
-      expect(pinned.quotaBridgePort).toEqual({ port: portA, source: "storage", readOnly: false });
+      expect(pinned.quotaBridgePort).toEqual(portState(portA, "storage").info);
       expect(pinned.overrides.quotaBridge).toEqual({ port: portA });
-      const pinnedStatus = await harness.callRpc("status", { verbose: true });
-      expect(pinnedStatus.summary).toContain(`http://127.0.0.1:${portA}/quota`);
-      const repinned = await harness.callRpc("updateSettings", { quotaBridge: { port: portB } });
-      expect(repinned.quotaBridgePort).toEqual({ port: portB, source: "storage", readOnly: false });
+      expect((await harness.callRpc("status", { verbose: true })).summary).toContain(`http://127.0.0.1:${portA}/quota`);
+      expect((await harness.callRpc("updateSettings", { quotaBridge: { port: portB } })).quotaBridgePort).toEqual(portState(portB, "storage").info);
       const repinnedStatus = await harness.callRpc("status", { verbose: true });
       expect(repinnedStatus.summary).toContain(`http://127.0.0.1:${portB}/quota`);
       expect(repinnedStatus.summary).not.toContain(`http://127.0.0.1:${portA}/quota`);
       const auto = await harness.callRpc("updateSettings", { quotaBridge: { port: 0 } });
       expect(auto.effective.quotaBridge.port).toBe(0);
-      expect(auto.quotaBridgePort).toEqual({ port: 0, source: "default", readOnly: false });
+      expect(auto.quotaBridgePort).toEqual(defaultPortState.info);
       expect(auto.overrides.quotaBridge).toBeUndefined();
       const rePinned = await harness.callRpc("updateSettings", { quotaBridge: { port: portA } });
       expect(rePinned.effective.quotaBridge.port).toBe(portA);
       const cleared = await harness.callRpc("updateSettings", { quotaBridge: { port: null } });
       expect(cleared.effective.quotaBridge.port).toBe(0);
-      expect(cleared.quotaBridgePort).toEqual({ port: 0, source: "default", readOnly: false });
+      expect(cleared.quotaBridgePort).toEqual(defaultPortState.info);
       process.env[QUOTA_BRIDGE_PORT_ENV] = String(portB);
       const envSnap = await harness.callRpc("getSettings");
       expect(envSnap.effective.quotaBridge.port).toBe(portB);
-      expect(envSnap.quotaBridgePort).toEqual({ port: portB, source: "env", readOnly: true });
-      const locked = await harness.callRpc("updateSettings", { quotaBridge: { port: portA } });
-      expectRpcError(locked, "port_env_locked");
+      expect(envSnap.quotaBridgePort).toEqual(portState(portB, "env", true).info);
+      expectRpcError(await harness.callRpc("updateSettings", { quotaBridge: { port: portA } }), "port_env_locked");
       process.env[QUOTA_BRIDGE_PORT_ENV] = "not-a-port";
-      const ignoredEnv = await harness.callRpc("getSettings");
-      expect(ignoredEnv.quotaBridgePort).toEqual({ port: 0, source: "default", readOnly: false });
+      expect((await harness.callRpc("getSettings")).quotaBridgePort).toEqual(defaultPortState.info);
     });
   });
 
@@ -573,7 +544,7 @@ describe("server settings persistence and RPC handlers", () => {
     await withMockPlugin({ options: { quotaBridge: { enabled: false, token: legacyToken } } }, async (legacyHarness) => {
       const snap = await legacyHarness.callRpc("getSettings");
       expect(snap.quotaBridgeToken).toEqual({ configured: true, source: "storage", readOnly: false, masked: "••••••••9876" });
-      expect(snap.legacyOptionsNotice).toBe("Options from opencode.json(c) were imported into Antigravity Settings. You can remove that options block.");
+      expect(snap.legacyOptionsNotice).toBe("Options from opencode.json(c) were imported into Antigravity Settings. Open Antigravity Settings (Command Palette -> Antigravity: Settings) to manage them, and remove that options block from opencode.json(c).");
       expect(JSON.stringify(snap)).not.toContain(legacyToken);
     });
     const envToken = "e".repeat(32) + "abcd";
@@ -675,7 +646,7 @@ describe("server settings persistence and RPC handlers", () => {
         const snap = await harness.callRpc("getSettings");
         expect(snap.effective.authMethod).toBe("");
         expect(snap.overrides.authMethod).toBe("");
-        expect(snap.legacyOptionsNotice).toBe("Options from opencode.json(c) were imported into Antigravity Settings. You can remove that options block.");
+        expect(snap.legacyOptionsNotice).toBe("Options from opencode.json(c) were imported into Antigravity Settings. Open Antigravity Settings (Command Palette -> Antigravity: Settings) to manage them, and remove that options block from opencode.json(c).");
         const status = await harness.callRpc("status", { verbose: true });
         expect(status.summary).toContain("cached-login");
         expect(status.summary).not.toContain("gemini-api-key");
@@ -721,28 +692,21 @@ describe("quotaBridge.token strict validation and env-lock alignment", () => {
 
     const paddedImport = importLegacyPluginOptions({ quotaBridge: { token: padded } });
     expect(paddedImport.imported.quotaBridge).toBeUndefined();
-    expect(paddedImport.warnings.some((warning) => warning.includes("quotaBridge.token"))).toBe(true);
+    expect(paddedImport.warnings.some((warning) => warning.includes("quota bridge token"))).toBe(true);
     const validImport = importLegacyPluginOptions({ quotaBridge: { token: valid } });
     expect(validImport.imported.quotaBridge).toEqual({ token: valid });
     expect(validImport.warnings).toEqual([]);
     expect(sanitizeStoredOverrides({ quotaBridge: { token: padded } }).quotaBridge).toBeUndefined();
     expect(sanitizeStoredOverrides({ quotaBridge: { token: valid } }).quotaBridge).toEqual({ token: valid });
 
-    const paddedPatch = applyPatchToOverrides({}, { quotaBridge: { token: padded } }, () => undefined);
-    expect(paddedPatch.ok).toBe(false);
-    if (!paddedPatch.ok) {
-      expect(paddedPatch.code).toBe("invalid_token");
-    }
-    const whitespacePatch = applyPatchToOverrides({}, { quotaBridge: { token: " ".repeat(40) } }, () => undefined);
-    expect(whitespacePatch.ok).toBe(false);
-    if (!whitespacePatch.ok) {
-      expect(whitespacePatch.code).toBe("invalid_token");
+    for (const token of [padded, " ".repeat(40)]) {
+      const invalidPatch = applyPatchToOverrides({}, { quotaBridge: { token } }, () => undefined);
+      expect(invalidPatch.ok).toBe(false);
+      if (!invalidPatch.ok) expect(invalidPatch.code).toBe("invalid_token");
     }
     const validPatch = applyPatchToOverrides({}, { quotaBridge: { token: valid } }, () => undefined);
     expect(validPatch.ok).toBe(true);
-    if (validPatch.ok) {
-      expect(validPatch.next.quotaBridge).toEqual({ token: valid });
-    }
+    if (validPatch.ok) expect(validPatch.next.quotaBridge).toEqual({ token: valid });
 
     const state = resolveQuotaBridgeTokenState({ quotaBridge: { token: padded } }, undefined);
     expect(state.info).toEqual({ configured: false, source: "none", readOnly: false });
@@ -788,26 +752,17 @@ describe("live provider activation on authMethod settings changes", () => {
       },
     }, async (harness) => {
       expect(harness.latestProviderEntry?.info?.activation).toBe("auto");
-      let previousReloads = harness.providerReloadCount;
-      const enabled = await harness.callRpc("updateSettings", { authMethod: "oauth-personal" });
-      expect(isRpcError(enabled)).toBe(false);
-      expect(harness.providerReloadCount).toBeGreaterThan(previousReloads);
-      expect(harness.latestProviderEntry?.info?.activation).toBe("enabled");
-      previousReloads = harness.providerReloadCount;
-      const cleared = await harness.callRpc("updateSettings", { authMethod: "" });
-      expect(isRpcError(cleared)).toBe(false);
-      expect(harness.providerReloadCount).toBeGreaterThan(previousReloads);
-      expect(harness.latestProviderEntry?.info?.activation).toBe("auto");
-      previousReloads = harness.providerReloadCount;
-      const platform = await harness.callRpc("updateSettings", { authMethod: "agent-platform" });
-      expect(isRpcError(platform)).toBe(false);
-      expect(harness.providerReloadCount).toBeGreaterThan(previousReloads);
-      expect(harness.latestProviderEntry?.info?.activation).toBe("enabled");
-      previousReloads = harness.providerReloadCount;
-      const reset = await harness.callRpc("resetSettings", { keys: ["authMethod"] });
-      expect(isRpcError(reset)).toBe(false);
-      expect(harness.providerReloadCount).toBeGreaterThan(previousReloads);
-      expect(harness.latestProviderEntry?.info?.activation).toBe("auto");
+      for (const [method, input, activation] of [
+        ["updateSettings", { authMethod: "oauth-personal" }, "enabled"],
+        ["updateSettings", { authMethod: "" }, "auto"],
+        ["updateSettings", { authMethod: "agent-platform" }, "enabled"],
+        ["resetSettings", { keys: ["authMethod"] }, "auto"],
+      ] as const) {
+        const before = harness.providerReloadCount;
+        expect(isRpcError(await harness.callRpc(method, input))).toBe(false);
+        expect(harness.providerReloadCount).toBeGreaterThan(before);
+        expect(harness.latestProviderEntry?.info?.activation).toBe(activation);
+      }
       expect(harness.connectExternalCalls).toBe(0);
       expect(connectCalls).toEqual([]);
     });
@@ -985,8 +940,7 @@ describe("AgySessionBridge.refreshDuplicateConnectionWarning and status snapshot
       expect(await bridge.refreshDuplicateConnectionWarning()).toBeUndefined();
       expect(resolveCalls).toEqual(["personal-1", "business-1"]);
       expect(bridge.getStatusSnapshot().warnings).toEqual([]);
-      expect(bridge.getStatusMarkdown()).not.toContain("Duplicate Google login");
-      expect(bridge.getStatusSummary()).not.toContain("Duplicate Google login");
+      for (const output of [bridge.getStatusMarkdown(), bridge.getStatusSummary()]) expect(output).not.toContain("Duplicate Google login");
     });
   });
 
@@ -1244,7 +1198,7 @@ propTest(
 
     const legacy = importLegacyPluginOptions({ quotaBridge: { token: shortToken } });
     expect(legacy.imported.quotaBridge).toBeUndefined();
-    expect(legacy.warnings.some((warning) => warning.includes("quotaBridge.token"))).toBe(true);
+    expect(legacy.warnings.some((warning) => warning.includes("quota bridge token"))).toBe(true);
     expect(JSON.stringify(legacy.warnings)).not.toContain(shortToken);
 
     const sanitized = sanitizeStoredOverrides({ quotaBridge: { token: shortToken } });
@@ -1446,14 +1400,13 @@ describe("AgyQuotaBridge pause gate, error callback, and closed suppression", ()
 describe("startAgyQuotaBridge dedupe", () => {
   const TOKEN = "d".repeat(40);
 
-  test("fires onQuotaFetched once for cached snapshot hits and again for a fresh snapshot", async () => {
+  test("fires onQuotaFetched once for cached snapshot hits and again for a fresh snapshot", () => withEnv({ AGY_BIN: process.execPath }, async () => {
     const tempDir = createTempWorkspace();
     const usageScript = [
       'const payload = JSON.stringify({ command: { data: { groups: [{ name: "Gemini", buckets: [{ name: "5 Hour Remaining", remaining_fraction: 0.75, reset_time: "2026-12-12T05:00:00Z" }] }] } } });',
       "process.stdout.write(payload);",
     ].join("\n");
     fs.writeFileSync(path.join(tempDir, "usage"), usageScript, "utf8");
-    const previousAgyBin = process.env.AGY_BIN;
     let fetched = 0;
     let handle: Awaited<ReturnType<typeof startAgyQuotaBridge>> | undefined;
     const waitForFetched = async (expected: number) => {
@@ -1463,7 +1416,6 @@ describe("startAgyQuotaBridge dedupe", () => {
     };
     try {
       clearAgyQuotaCache();
-      process.env.AGY_BIN = process.execPath;
       handle = await startAgyQuotaBridge({
         getAgyVersion: () => "1.6.0",
         getAuthMethod: () => "gemini-api-key",
@@ -1503,14 +1455,9 @@ describe("startAgyQuotaBridge dedupe", () => {
     } finally {
       if (handle) await handle.close().catch(() => {});
       clearAgyQuotaCache();
-      if (previousAgyBin === undefined) {
-        delete process.env.AGY_BIN;
-      } else {
-        process.env.AGY_BIN = previousAgyBin;
-      }
       fs.rmSync(tempDir, { recursive: true, force: true });
     }
-  });
+  }));
 });
 
 describe("TOS-5: agy usage failures trip the server breaker", () => {
@@ -1579,24 +1526,25 @@ describe("TOS-5: agy usage failures trip the server breaker", () => {
 const TRACK_A_SECTIONS = ["tui", "gui", "updates", "codeMode", "skills", "worktrees", "quotaBridge", "authMethod", "mcpForward"] as const;
 const TRACK_A_SETTING_KEYS = [
   "tui.quotaIndicator", "tui.sidebar", "tui.commands", "gui.quotaPill", "gui.commands", "updates.autoCheck",
-  "codeMode.enabled", "codeMode.mcpAllow", "codeMode.mcpDeny", "skills", "worktrees",
+  "codeMode.enabled", "codeMode.mcpAllow", "codeMode.mcpDeny", "codeMode.mcpAllowlistOnly", "skills", "worktrees",
   "quotaBridge.enabled", "quotaBridge.port", "authMethod", "mcpForward.enabled", "mcpForward.allow", "mcpForward.deny",
 ] as const;
 const TRACK_A_REFRESH_KEYS = [
-  "codeMode.enabled", "codeMode.mcpAllow", "codeMode.mcpDeny", "skills", "worktrees", "authMethod",
+  "codeMode.enabled", "codeMode.mcpAllow", "codeMode.mcpDeny", "codeMode.mcpAllowlistOnly", "skills", "worktrees", "authMethod",
   "mcpForward.enabled", "mcpForward.allow", "mcpForward.deny",
 ] as const;
 const TRACK_A_KEY_PATHS: Record<string, readonly string[]> = {
   "tui.quotaIndicator": ["tui", "quotaIndicator"], "tui.sidebar": ["tui", "sidebar"], "tui.commands": ["tui", "commands"],
   "gui.quotaPill": ["gui", "quotaPill"], "gui.commands": ["gui", "commands"], "updates.autoCheck": ["updates", "autoCheck"],
   "codeMode.enabled": ["codeMode", "enabled"], "codeMode.mcpAllow": ["codeMode", "mcpAllow"], "codeMode.mcpDeny": ["codeMode", "mcpDeny"],
+  "codeMode.mcpAllowlistOnly": ["codeMode", "mcpAllowlistOnly"],
   skills: ["skills"], worktrees: ["worktrees"], "quotaBridge.enabled": ["quotaBridge", "enabled"],
   "quotaBridge.port": ["quotaBridge", "port"], authMethod: ["authMethod"],
   "mcpForward.enabled": ["mcpForward", "enabled"], "mcpForward.allow": ["mcpForward", "allow"], "mcpForward.deny": ["mcpForward", "deny"],
 };
 const TRACK_A_SECTION_FIELDS: Record<string, readonly string[]> = {
   tui: ["quotaIndicator", "sidebar", "commands"], gui: ["quotaPill", "commands"], updates: ["autoCheck"],
-  codeMode: ["enabled", "mcpAllow", "mcpDeny"], quotaBridge: ["enabled", "port", "token"],
+  codeMode: ["enabled", "mcpAllow", "mcpDeny", "mcpAllowlistOnly"], quotaBridge: ["enabled", "port", "token"],
   mcpForward: ["enabled", "allow", "deny"],
 };
 const TRACK_A_INTERNAL_MCP_SERVERS = ["code", "opencode", "opencode-code-mode", "opencode-skill", "opencode-subagent", "opencode-delegate", "opencode-worktree"];
@@ -1618,7 +1566,7 @@ const trackAValidOverridesGen = gen
     tui: trackAOpt(gen.record({ quotaIndicator: trackAOpt(gen.oneOf(gen.constant("auto" as const), gen.bool())), sidebar: trackAOpt(gen.bool()), commands: trackAOpt(gen.bool()) })),
     gui: trackAOpt(gen.record({ quotaPill: trackAOpt(gen.oneOf(gen.constant("auto" as const), gen.constant("always" as const), gen.constant("off" as const), gen.bool())), commands: trackAOpt(gen.bool()) })),
     updates: trackAOpt(gen.record({ autoCheck: trackAOpt(gen.bool()) })),
-    codeMode: trackAOpt(gen.record({ enabled: trackAOpt(gen.bool()), mcpAllow: trackAOpt(trackAListGen), mcpDeny: trackAOpt(trackAListGen) })),
+    codeMode: trackAOpt(gen.record({ enabled: trackAOpt(gen.bool()), mcpAllow: trackAOpt(trackAListGen), mcpDeny: trackAOpt(trackAListGen), mcpAllowlistOnly: trackAOpt(gen.bool()) })),
     skills: trackAOpt(gen.bool()), worktrees: trackAOpt(gen.bool()),
     quotaBridge: trackAOpt(gen.record({
       enabled: trackAOpt(gen.bool()), port: trackAOpt(gen.oneOf(gen.int({ min: 1, max: 65535 }), gen.constant(0), gen.constant(65536))), token: trackAOpt(validTokenGen),
@@ -1661,7 +1609,8 @@ const trackADirtyOverridesGen = gen.record({
   updates: gen.oneOf(trackAConst(undefined), gen.record({ autoCheck: gen.oneOf(gen.bool(), trackAConst("false"), trackAConst(1)), extraField: gen.constant("drop-me") })),
   codeMode: gen.oneOf(trackAConst(undefined), trackAConst("bad"), gen.record({
     enabled: gen.oneOf(gen.bool(), trackAConst("yes"), trackAConst(0)),
-    mcpAllow: trackADirtyRpcListGen, mcpDeny: trackADirtyRpcListGen, extraField: gen.constant(true),
+    mcpAllow: trackADirtyRpcListGen, mcpDeny: trackADirtyRpcListGen,
+    mcpAllowlistOnly: gen.oneOf(gen.bool(), trackAConst("yes"), trackAConst(1), trackAConst(null)), extraField: gen.constant(true),
   })),
   skills: gen.oneOf(gen.bool(), trackAConst("false"), trackAConst(0), trackAConst(null)),
   worktrees: gen.oneOf(gen.bool(), trackAConst("true"), trackAConst(1)),
@@ -1800,7 +1749,7 @@ const trackAPatchGen: Gen<unknown> = gen.oneOf(
     tui: trackAOpt(trackAPatchSectionGen(gen.record({ quotaIndicator: trackAPatchScalarGen, sidebar: trackAPatchScalarGen, commands: trackAPatchScalarGen }))),
     gui: trackAOpt(trackAPatchSectionGen(gen.record({ quotaPill: trackAPatchScalarGen, commands: trackAPatchScalarGen }))),
     updates: trackAOpt(trackAPatchSectionGen(gen.record({ autoCheck: trackAPatchScalarGen }))),
-    codeMode: trackAOpt(trackAPatchSectionGen(gen.record({ enabled: trackAPatchScalarGen, mcpAllow: trackAPatchScalarGen, mcpDeny: trackAPatchScalarGen }))),
+    codeMode: trackAOpt(trackAPatchSectionGen(gen.record({ enabled: trackAPatchScalarGen, mcpAllow: trackAPatchScalarGen, mcpDeny: trackAPatchScalarGen, mcpAllowlistOnly: trackAPatchScalarGen }))),
     skills: trackAOpt(trackAPatchScalarGen),
     worktrees: trackAOpt(trackAPatchScalarGen),
     quotaBridge: trackAOpt(trackAPatchSectionGen(gen.record({ enabled: trackAPatchScalarGen, port: trackAPatchScalarGen, token: trackAPatchScalarGen }))),
@@ -1915,7 +1864,7 @@ propTest(
     expect(mergeImportedOverrides(result.imported, result.imported)).toEqual(result.imported);
     const tokenResult = importLegacyPluginOptions({ quotaBridge: { token: rawToken } });
     expect(tokenResult.imported.quotaBridge?.token).toBeUndefined();
-    expect(tokenResult.warnings.some((warning) => warning.includes("quotaBridge.token"))).toBe(true);
+    expect(tokenResult.warnings.some((warning) => warning.includes("quota bridge token"))).toBe(true);
     expect(JSON.stringify(tokenResult.warnings)).not.toContain(rawToken);
     expect(tokenResult.warnings.join("\n")).not.toContain(rawToken);
   }),
@@ -2095,6 +2044,8 @@ propTest(
   }),
 );
 
+const connectedServerExpectation = (name: string) => ({ name, type: "unknown", status: "connected", codeModeEligible: true, forwardEligible: false });
+
 test("buildAvailableMcpServers marks live tool namespaces codeModeEligible and non-forwardable", () => {
   const result = buildAvailableMcpServers(
     [
@@ -2105,20 +2056,8 @@ test("buildAvailableMcpServers marks live tool namespaces codeModeEligible and n
     ["darkline", "browser", "code", "search", "static-off", "static-disabled", "bad/name"],
   );
   expect(result).toEqual([
-    {
-      name: "browser",
-      type: "unknown",
-      status: "connected",
-      codeModeEligible: true,
-      forwardEligible: false,
-    },
-    {
-      name: "darkline",
-      type: "unknown",
-      status: "connected",
-      codeModeEligible: true,
-      forwardEligible: false,
-    },
+    connectedServerExpectation("browser"),
+    connectedServerExpectation("darkline"),
     {
       name: "static-disabled",
       type: "local",
@@ -2144,22 +2083,11 @@ test("buildAvailableMcpServers excludes reserved dotted namespaces and collapses
     { data: [] },
     ["opencode.session", "code.internal", "builtin.helpers", "browser", "browser.tabs", "browser.files"],
   );
-  expect(result).toEqual([
-    {
-      name: "browser",
-      type: "unknown",
-      status: "connected",
-      codeModeEligible: true,
-      forwardEligible: false,
-    },
-  ]);
+  expect(result).toEqual([connectedServerExpectation("browser")]);
 });
 
 describe("multi-workspace quota bridge token isolation and lifecycle escalation", () => {
-  test("two plugin workspaces in one process never treat a generated token as an external env override", async () => {
-    const prevToken = process.env[QUOTA_BRIDGE_TOKEN_ENV], prevPort = process.env[QUOTA_BRIDGE_PORT_ENV];
-    delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
-    delete process.env[QUOTA_BRIDGE_PORT_ENV];
+  test("two plugin workspaces in one process never treat a generated token as an external env override", () => withEnv({ [QUOTA_BRIDGE_TOKEN_ENV]: undefined, [QUOTA_BRIDGE_PORT_ENV]: undefined }, async () => {
     let ws1: Awaited<ReturnType<typeof setupMockPlugin>> | undefined;
     let ws2: Awaited<ReturnType<typeof setupMockPlugin>> | undefined;
     try {
@@ -2190,16 +2118,10 @@ describe("multi-workspace quota bridge token isolation and lifecycle escalation"
     } finally {
       await ws2?.cleanup().catch(() => {});
       await ws1?.cleanup().catch(() => {});
-      if (prevToken === undefined) delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
-      else process.env[QUOTA_BRIDGE_TOKEN_ENV] = prevToken;
-      if (prevPort === undefined) delete process.env[QUOTA_BRIDGE_PORT_ENV];
-      else process.env[QUOTA_BRIDGE_PORT_ENV] = prevPort;
     }
-  });
+  }));
 
-  test("refcounted generated env token survives one bridge closing and never deletes an external env override", async () => {
-    const prevToken = process.env[QUOTA_BRIDGE_TOKEN_ENV];
-    delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
+  test("refcounted generated env token survives one bridge closing and never deletes an external env override", () => withEnv({ [QUOTA_BRIDGE_TOKEN_ENV]: undefined }, async () => {
     const handles: Awaited<ReturnType<typeof startAgyQuotaBridge>>[] = [];
     try {
       const b1 = await startAgyQuotaBridge({ getAgyVersion: () => undefined });
@@ -2241,35 +2163,26 @@ describe("multi-workspace quota bridge token isolation and lifecycle escalation"
       expect(unauth).toBeNull();
     } finally {
       for (const h of handles) await h.close().catch(() => {});
-      if (prevToken === undefined) delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
-      else process.env[QUOTA_BRIDGE_TOKEN_ENV] = prevToken;
     }
-  });
+  }));
 
-  test("location.shutdown during reload cleanup drains bounded chains and disposes once", async () => {
-    const prevToken = process.env[QUOTA_BRIDGE_TOKEN_ENV];
-    delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
+  test("location.shutdown during reload cleanup drains bounded chains and disposes once", () => withEnv({ [QUOTA_BRIDGE_TOKEN_ENV]: undefined }, async () => {
     const harness = await setupMockPlugin({ initialStorage: { [SETTINGS_STORAGE_KEY]: { quotaBridge: { enabled: false } } } });
-    try {
-      for (let i = 0; i < 12; i++) {
-        harness.pushEvent({ type: "mcp.status.changed", data: { server: `srv-${i % 3}` } });
-        harness.pushEvent({ type: "websearch.updated" });
-      }
-      const startedAt = Date.now();
-      const results = await Promise.allSettled([
-        harness.cleanup(),
-        (async () => {
-          harness.pushEvent({ type: "location.shutdown", location: { directory: harness.dir } });
-          await new Promise((resolve) => setTimeout(resolve, 100));
-        })(),
-      ]);
-      expect(results.every((r) => r.status === "fulfilled")).toBe(true);
-      expect(Date.now() - startedAt).toBeLessThan(3_500);
-    } finally {
-      if (prevToken === undefined) delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
-      else process.env[QUOTA_BRIDGE_TOKEN_ENV] = prevToken;
+    for (let i = 0; i < 12; i++) {
+      harness.pushEvent({ type: "mcp.status.changed", data: { server: `srv-${i % 3}` } });
+      harness.pushEvent({ type: "websearch.updated" });
     }
-  });
+    const startedAt = Date.now();
+    const results = await Promise.allSettled([
+      harness.cleanup(),
+      (async () => {
+        harness.pushEvent({ type: "location.shutdown", location: { directory: harness.dir } });
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      })(),
+    ]);
+    expect(results.every((r) => r.status === "fulfilled")).toBe(true);
+    expect(Date.now() - startedAt).toBeLessThan(3_500);
+  }));
 });
 
 function writeFakeUsageScript(dir: string, mode: "success" | "quota-error" | "tos-error"): void {
@@ -2493,7 +2406,7 @@ describe("B14 settings mutation stopped recheck", () => {
       releaseGate();
       const result = await updatePromise;
       expectRpcError(result, "storage_failed", "settings_error");
-      expect((result as RpcErrorEnvelope).message).toBe("Plugin is disposing.");
+      expect((result as RpcErrorEnvelope).message).toBe("Antigravity plugin is shutting down. Try again after reload.");
       expect(harness.emittedEvents.filter((event) => event.type === "settings_changed").length).toBe(emittedBefore);
       expect(harness.storageMap.get(SETTINGS_STORAGE_KEY)?.skills).toBe(false);
       await disposePromise;

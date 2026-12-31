@@ -2,10 +2,11 @@
 // Extract and validate one release section from CHANGELOG.md.
 // Usage: node scripts/extract-release-notes.mjs [version] [--out <path>] [--check]
 
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { escapeRegExp } from "./lib/isolated-opencode.mjs";
+import { isMainEntry } from "./lib/walk-src.mjs";
 
 const ALLOWED_AREAS = ["Provider", "Code Mode", "Subagents", "Commands"];
 const ALLOWED_SUBSECTIONS = ["Improvements", "Bug fixes"];
@@ -323,18 +324,6 @@ function main() {
   process.stdout.write(`${extracted.body}\n`);
 }
 
-function canonicalEntryPath(filePath) {
-  const resolved = resolve(filePath);
-  try { return realpathSync(resolved); } catch { return resolved; }
-}
-
-function isMainEntry() {
-  if (!process.argv[1]) return false;
-  const entryPath = canonicalEntryPath(process.argv[1]);
-  const modulePath = canonicalEntryPath(fileURLToPath(import.meta.url));
-  return process.platform === "win32" ? entryPath.toLowerCase() === modulePath.toLowerCase() : entryPath === modulePath;
-}
-
-if (isMainEntry()) {
+if (isMainEntry(import.meta.url)) {
   main();
 }

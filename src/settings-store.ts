@@ -43,6 +43,7 @@ const SETTING_FIELDS: readonly SettingFieldSpec[] = [
   { key: "codeMode.enabled", section: "codeMode", field: "enabled", kind: "boolean", requiresRefresh: true },
   { key: "codeMode.mcpAllow", section: "codeMode", field: "mcpAllow", kind: "stringList", requiresRefresh: true },
   { key: "codeMode.mcpDeny", section: "codeMode", field: "mcpDeny", kind: "stringList", requiresRefresh: true },
+  { key: "codeMode.mcpAllowlistOnly", section: "codeMode", field: "mcpAllowlistOnly", kind: "boolean", requiresRefresh: true },
   { key: "skills", section: "skills", kind: "boolean", requiresRefresh: true },
   { key: "worktrees", section: "worktrees", kind: "boolean", requiresRefresh: true },
   { key: "quotaBridge.enabled", section: "quotaBridge", field: "enabled", kind: "boolean" },
@@ -69,7 +70,7 @@ export type StoredSettingsOverrides = Omit<AgySettingsOverrides, "quotaBridge"> 
 /** Built-in defaults used whenever `ctx.storage` holds no override for a field. */
 export const DEFAULT_EFFECTIVE_SETTINGS: AgyEffectiveSettings = {
   tui: { quotaIndicator: "auto", sidebar: true, commands: true }, gui: { quotaPill: "auto", commands: true }, updates: { autoCheck: true },
-  codeMode: { enabled: true, mcpAllow: [], mcpDeny: [] }, skills: true, worktrees: true, quotaBridge: { enabled: true, port: 0 }, authMethod: "",
+  codeMode: { enabled: true, mcpAllow: [], mcpDeny: [], mcpAllowlistOnly: false }, skills: true, worktrees: true, quotaBridge: { enabled: true, port: 0 }, authMethod: "",
   mcpForward: { enabled: true, allow: [], deny: [] },
 };
 
@@ -92,14 +93,15 @@ function normalizeAuthMethodValue(raw: unknown): AgyAuthMethodSetting | undefine
   return normalized === "" ? "" : isKnownAcpAuthMethod(normalized) ? (normalized as AgyAuthMethodSetting) : undefined;
 }
 
+const NON_EMPTY_AUTH_METHODS = AUTH_METHODS.filter((method) => method !== "");
 const SPEC_HANDLERS: Record<SettingFieldKind, { sanitize: (v: unknown) => unknown; error: (k: string) => [AgySettingsErrorCode, string] }> = {
   boolean: { sanitize: (v) => (typeof v === "boolean" ? v : undefined), error: (k) => ["invalid_input", `${k} must be a boolean.`] },
   quotaIndicator: { sanitize: (v) => (v === "auto" || typeof v === "boolean" ? v : undefined), error: (k) => ["invalid_input", `${k} must be "auto", true, or false.`] },
-  guiQuotaPill: { sanitize: (v) => (v === "auto" || v === "always" || v === "off" ? v : v === true ? "auto" : v === false ? "off" : undefined), error: (k) => ["invalid_input", `${k} must be "auto", "always", or "off".`] },
+  guiQuotaPill: { sanitize: (v) => (v === "auto" || v === "always" || v === "off" ? v : v === true ? "auto" : v === false ? "off" : undefined), error: (k) => ["invalid_input", `${k} must be "auto", "always", "off", or a boolean.`] },
   stringList: { sanitize: (v) => (Array.isArray(v) ? normalizeStringList(v) : undefined), error: (k) => ["invalid_input", `${k} must be an array of server names.`] },
-  authMethod: { sanitize: normalizeAuthMethodValue, error: () => ["invalid_auth_method", `authMethod must be ${AUTH_METHODS.slice(0, -1).map((method) => `"${method}"`).join(", ")}, or "${AUTH_METHODS[AUTH_METHODS.length - 1]}".`] },
-  port: { sanitize: normalizeStoredPort, error: () => ["invalid_port", "Enter a whole number from 1 to 65535, or leave empty for automatic."] },
-  token: { sanitize: (v) => (typeof v === "string" && isValidQuotaBridgeToken(v) ? v : undefined), error: () => ["invalid_token", `Quota bridge token must be at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters with no spaces at the start or end, or empty to clear.`] },
+  authMethod: { sanitize: normalizeAuthMethodValue, error: () => ["invalid_auth_method", `Sign-in method must be ${NON_EMPTY_AUTH_METHODS.map((method) => `"${method}"`).join(", ")}, or empty to use the saved login.`] },
+  port: { sanitize: normalizeStoredPort, error: () => ["invalid_port", "Enter a whole number from 1 to 65535, or leave empty (or 0) for automatic."] },
+  token: { sanitize: (v) => (typeof v === "string" && isValidQuotaBridgeToken(v) ? v : undefined), error: () => ["invalid_token", `Quota bridge token must be at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters with no leading or trailing whitespace, or empty to clear.`] },
 };
 
 const readSpec = (obj: Record<string, any>, spec: SettingFieldSpec): unknown =>
@@ -133,8 +135,16 @@ export const sanitizeStoredOverrides = (raw: unknown): StoredSettingsOverrides =
 
 export const pruneEmptyOverrides = (overrides: StoredSettingsOverrides): StoredSettingsOverrides => copyOverrides(overrides, false) as StoredSettingsOverrides;
 
-export const areStoredOverridesEqual = (a: StoredSettingsOverrides, b: StoredSettingsOverrides): boolean =>
-  JSON.stringify(copyOverrides(a, false)) === JSON.stringify(copyOverrides(b, false));
+const sameStringList = (a: unknown, b: unknown): boolean => !Array.isArray(a) || !Array.isArray(b) ? a === b : a.length === b.length && a.every((v, i) => v === b[i]);
+
+export function areStoredOverridesEqual(a: StoredSettingsOverrides, b: StoredSettingsOverrides): boolean {
+  const left = isPlainRecord(a) ? a : {}, right = isPlainRecord(b) ? b : {};
+  for (const spec of SETTING_FIELDS) {
+    const lv = readSpec(left, spec), rv = readSpec(right, spec);
+    if (spec.kind === "stringList" ? !sameStringList(lv, rv) : lv !== rv) return false;
+  }
+  return true;
+}
 
 export function toPublicOverrides(overrides: StoredSettingsOverrides): AgySettingsOverrides {
   const out = copyOverrides(overrides, false, true);
@@ -151,6 +161,7 @@ export function mergeEffectiveSettings(overrides: StoredSettingsOverrides, exter
 const cloneSection = (value: unknown): unknown =>
   isPlainRecord(value) ? Object.fromEntries(Object.entries(value).filter(([, v]) => v !== undefined).map(([k, v]) => [k, Array.isArray(v) ? [...v] : v]))
     : Array.isArray(value) ? [...value] : value;
+const cloneOverrides = (current: StoredSettingsOverrides, deep = false): Record<string, any> => isPlainRecord(current) ? Object.fromEntries(Object.entries(current).map(([k, v]) => [k, deep ? cloneSection(v) : isPlainRecord(v) ? { ...v } : v])) : {};
 
 type LegacyPicker = (value: unknown) => unknown;
 const falseOnly = (v: unknown): false | undefined => (v === false ? false : undefined);
@@ -191,11 +202,11 @@ export function importLegacyPluginOptions(rawOpts: unknown): { readonly imported
     if (rawQb.port !== undefined) {
       const validPort = normalizeStoredPort(rawQb.port);
       if (validPort !== undefined) qb.port = validPort;
-      else if (rawQb.port !== 0) warnings.push("Invalid quotaBridge.port in opencode.json(c); it was not imported.");
+      else if (rawQb.port !== 0) warnings.push("The quota bridge port in opencode.json(c) is invalid and was not imported. Set a valid port from 1 to 65535 in Antigravity Settings.");
     }
     if (rawQb.token !== undefined) {
       if (isValidQuotaBridgeToken(rawQb.token)) qb.token = rawQb.token;
-      else warnings.push("Invalid quotaBridge.token in opencode.json(c); it was not imported.");
+      else warnings.push("The quota bridge token in opencode.json(c) is invalid and was not imported. Set a valid token in Antigravity Settings.");
     }
     if (Object.keys(qb).length > 0) imported.quotaBridge = qb;
   }
@@ -228,7 +239,7 @@ export function diffEffectiveSettings(
     if (spec.secret) continue;
     const a = readSpec(prev as unknown as Record<string, any>, spec);
     const b = readSpec(next as unknown as Record<string, any>, spec);
-    const same = spec.kind === "stringList" ? Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v, i) => v === b[i]) : a === b;
+    const same = spec.kind === "stringList" ? sameStringList(a, b) : a === b;
     if (!same) changed.push(spec.key);
   }
   if (prevToken !== nextToken) {
@@ -259,7 +270,7 @@ export function applyPatchToOverrides(
   getExternalEnvQuotaPort?: () => number | undefined,
 ): OverridesMutationResult {
   if (!isPlainRecord(patch)) return err("invalid_input", "Settings update request must be an object.");
-  const next: Record<string, any> = pruneEmptyOverrides(current);
+  const next = cloneOverrides(current, true);
   for (const section of VALID_SECTIONS) {
     const sectionPatch = (patch as Record<string, unknown>)[section];
     if (sectionPatch === undefined) continue;
@@ -299,9 +310,9 @@ export function applyResetToOverrides(current: StoredSettingsOverrides, input: A
   if (input !== undefined && !isPlainRecord(input)) return err("invalid_input", "Settings reset request must be an object.");
   const sections = Array.isArray(input?.sections) ? input.sections : [], keys = Array.isArray(input?.keys) ? input.keys : [];
   if (sections.length === 0 && keys.length === 0) return { ok: true, next: {} };
-  const next: Record<string, any> = pruneEmptyOverrides(current);
+  const next = cloneOverrides(current);
   for (const rawSection of sections) {
-    if (typeof rawSection !== "string" || !VALID_SECTIONS.has(rawSection as AgySettingsSection)) return err("invalid_input", `Unknown settings section "${String(rawSection)}".`);
+    if (typeof rawSection !== "string" || !VALID_SECTIONS.has(rawSection as AgySettingsSection)) return err("invalid_input", `Unknown settings section "${String(rawSection)}". Valid sections: ${[...VALID_SECTIONS].join(", ")}.`);
     delete next[rawSection];
   }
   for (const rawKey of keys) {
@@ -341,6 +352,7 @@ export function buildAvailableMcpServers(
     const rootNs = getSafeRootMcpNamespace(rawNs);
     if (rootNs && !INTERNAL_MCP_SERVER_NAMES.has(rootNs.toLowerCase())) liveNamespaceSet.add(rootNs);
   }
+  const cfgEntries = [...configByName.entries()], cfgNames = cfgEntries.map(([n]) => n), cmNames = new Set(resolveCodeModeMcpTargets(cfgEntries, { enabled: true, mcpAllow: cfgNames, mcpDeny: [] }).map((t) => t.name)), fwdNames = new Set(buildForwardedMcpServers(cfgEntries, { enabled: true, allow: cfgNames, deny: [] }).names);
   return [...new Set([...configByName.keys(), ...statusByName.keys(), ...liveNamespaceSet])]
     .sort((a, b) => a.localeCompare(b)).map((name) => {
       const cfg = configByName.get(name);
@@ -352,15 +364,13 @@ export function buildAvailableMcpServers(
         status: statusByName.get(name) ?? (cfg ? normalizeMcpServerStatus(undefined, disabled) : inLiveNamespaces ? "connected" : "unknown"),
         ...(disabled !== undefined ? { disabled } : {}),
         ...(typeof cfg?.codemode === "boolean" ? { codemode: cfg.codemode } : {}),
-        codeModeEligible: cfg
-          ? resolveCodeModeMcpTargets([[name, cfg]], { enabled: true, mcpAllow: [name], mcpDeny: [] }).length > 0
-          : inLiveNamespaces || statusByName.get(name) === "connected",
-        forwardEligible: cfg ? buildForwardedMcpServers([[name, cfg]], { enabled: true, allow: [name], deny: [] }).names.length > 0 : false,
+        codeModeEligible: cfg ? cmNames.has(name) : inLiveNamespaces || statusByName.get(name) === "connected",
+        forwardEligible: cfg ? fwdNames.has(name) : false,
       };
     });
 }
 
-export const toBridgeCodeModeOptions = (s: AgyEffectiveSettings): CodeModeOptions => ({ enabled: s.codeMode.enabled, mcpAllow: [...s.codeMode.mcpAllow], mcpDeny: [...s.codeMode.mcpDeny] });
+export const toBridgeCodeModeOptions = (s: AgyEffectiveSettings): CodeModeOptions => ({ enabled: s.codeMode.enabled, mcpAllow: [...s.codeMode.mcpAllow], mcpDeny: [...s.codeMode.mcpDeny], mcpAllowlistOnly: s.codeMode.mcpAllowlistOnly });
 export const toBridgeMcpForwardOptions = (s: AgyEffectiveSettings): McpForwardOptions => ({ enabled: s.mcpForward.enabled, allow: [...s.mcpForward.allow], deny: [...s.mcpForward.deny] });
 
 export function createSettingsMutationQueue(): { readonly enqueue: <T>(fn: () => Promise<T>) => Promise<T>; readonly drain: () => Promise<void> } {

@@ -19,7 +19,7 @@ import {
   mapFormAnswerToElicitationContent,
 } from "../src/session-forms.js";
 import { AcpProcess } from "../src/acp-client.js";
-import { canonicalizePluginMcpToolName, isCodeModeToolName, resolveWorktreeToolKind } from "../src/session-permissions.js";
+import { canonicalizePluginMcpToolName, deriveSafeShellSavePattern, isCodeModeToolName, resolveWorktreeToolKind } from "../src/session-permissions.js";
 import {
   deriveToolTitle,
   extractEditPermissionMetadata,
@@ -27,6 +27,7 @@ import {
   extractToolExitCode,
   extractToolResult,
   formatCodeModeToolOutput,
+  formatStepsTitle,
   mapCodeModeInnerToolName,
   normalizeToolDisplayName,
   normalizeToolInput,
@@ -49,6 +50,7 @@ import {
   clearDeferredShutdownTurns,
   clearReloadHandoverRegistry,
   extractOpenCodeInstructionsAsync,
+  filterSettledBackgroundPrompt,
   formatDuplicateConnectionsWarning,
 } from "../src/session-bridge.js";
 import { createAcpApiCallError, toUpstreamApiCallError } from "../src/session-errors.js";
@@ -601,7 +603,7 @@ describe("AgySessionBridge reload auto-resume", () => {
       expect(synthetic[0]).toEqual({
         sessionID: "ses_idle",
         text: RELOAD_RESUME_PROMPT,
-        description: "opencode-agy-client reload resume",
+        description: "Antigravity reload resume",
         delivery: "queue",
         resume: true,
       });
@@ -652,8 +654,7 @@ describe("AgySessionBridge reload auto-resume", () => {
       const warnings = reloading.getStartupWarnings();
       expect(warnings).toHaveLength(1);
       expect(warnings[0].category).toBe("reload resume");
-      expect(warnings[0].message).toContain("ses_exhaust");
-      expect(warnings[0].message).toContain("permanent delivery failure");
+      expect(warnings[0].message).toBe("Could not resume interrupted session automatically (permanent delivery failure). Open the session and send a message to continue.");
       expect(storage.data.size).toBe(0);
       expect(reloading.getStatusSummary()).toContain("reload resume");
     }, {
@@ -723,7 +724,7 @@ describe("AgySessionBridge reload auto-resume", () => {
       }),
       (savedAt: number) => ({
         type: "synthetic",
-        description: "opencode-agy-client reload resume",
+        description: "Antigravity reload resume",
         text: "[OpenCode plugin reloaded; continue from where you left off.]",
         time: { created: savedAt + 100 },
       }),
@@ -794,7 +795,7 @@ describe("AgySessionBridge reload auto-resume", () => {
       const reloaded2 = makeBridge({ session: alwaysFailingSession });
       await reloaded2.resumeInterruptedTurns({ retryDelaysMs: [1, 1], jitterMaxMs: 0 });
       expect(getAttempts).toBe(3);
-      expect(reloaded2.getStartupWarnings().some((w) => w.category === "reload resume" && w.message.includes("ses_fail_get"))).toBe(true);
+      expect(reloaded2.getStartupWarnings().some((w) => w.category === "reload resume" && w.message === "Could not inspect interrupted session (DB unavailable). Open the session manually to continue.")).toBe(true);
     }, {
       get: async ({ sessionID }: any) => {
         getAttempts += 1;
@@ -855,7 +856,7 @@ describe("AgySessionBridge reload auto-resume", () => {
       expect(storage.data.size).toBe(0);
       await ownerStopped.disposeAll({ allowHandover: false, reason: "reload" });
       expect(storage.data.size).toBe(0);
-      expect(enqueuedStopped.some((c) => c?.type === "text-delta" && c.delta === "> **Antigravity** · `stopped`\n> Plugin unloaded; this session stopped.")).toBe(true);
+      expect(enqueuedStopped.some((c) => c?.type === "text-delta" && c.delta === "> **Antigravity** · `stopped`\n> Plugin stopped before this turn finished. Restart OpenCode or send a new message to continue.")).toBe(true);
       expect(enqueuedStopped.some((c) => c?.type === "text-delta" && String(c.delta).includes("will resume automatically"))).toBe(false);
 
       const reloadedStopped = makeBridge();
@@ -878,7 +879,7 @@ describe("AgySessionBridge reload auto-resume", () => {
         close() {},
       };
       await ownerSteered.disposeAll({ allowHandover: false, reason: "reload" });
-      expect(enqueuedSteered.some((c) => c?.type === "text-delta" && c.delta === "> **Antigravity** · `reloading`\n> Plugin is reloading; this session will resume automatically.")).toBe(true);
+      expect(enqueuedSteered.some((c) => c?.type === "text-delta" && c.delta === "> **Antigravity** · `reloading`\n> Plugin is reloading. This session will resume automatically.")).toBe(true);
 
       const reloadedSteered = makeBridge();
       await reloadedSteered.resumeInterruptedTurns({ retryDelaysMs: [], jitterMaxMs: 0 });
@@ -1105,7 +1106,7 @@ describe("AgySessionBridge reload auto-resume", () => {
         expect(storage.data.size).toBe(0);
       });
     await resumeCase("shutdown", "ses_native_restart", nativeText, "Continuing after restart");
-    await resumeCase("reload", "ses_reload_restart", RELOAD_RESUME_PROMPT, "opencode-agy-client reload resume");
+    await resumeCase("reload", "ses_reload_restart", RELOAD_RESUME_PROMPT, "Antigravity reload resume");
 
     const dedupSavedAt = Date.now();
     await withReloadHarness("agy-shutdown-resume-text-", async ({ storage, synthetic, makeBridge }) => {
@@ -1153,10 +1154,10 @@ describe("AgySessionBridge reload auto-resume", () => {
       } as any);
       await ensureStarted;
       await owner.disposeAll({ allowHandover: false, reason: "reload" });
-      rejectEnsure(new Error("opencode-agy-client plugin was disposed"));
+      rejectEnsure(new Error("Antigravity plugin was disposed."));
       const prepResult = await prepCall;
       const prepChunks = await readAllChunks(prepResult.stream);
-      expect(prepChunks.some((c) => c?.type === "text-delta" && c.delta === "> **Antigravity** · `reloading`\n> Plugin is reloading; this session will resume automatically.")).toBe(true);
+      expect(prepChunks.some((c) => c?.type === "text-delta" && c.delta === "> **Antigravity** · `reloading`\n> Plugin is reloading. This session will resume automatically.")).toBe(true);
 
       const replacement = makeBridge();
       await replacement.resumeInterruptedTurns({ retryDelaysMs: [], jitterMaxMs: 0 });
@@ -1167,7 +1168,7 @@ describe("AgySessionBridge reload auto-resume", () => {
         headers: { "x-opencode-request-kind": "primary", "x-opencode-session-id": "ses_late_disposed" },
       } as any);
       const lateChunks = await readAllChunks(lateResult.stream);
-      expect(lateChunks.some((c) => c?.type === "text-delta" && c.delta === "> **Antigravity** · `reloading`\n> Plugin is reloading; this session will resume automatically.")).toBe(true);
+      expect(lateChunks.some((c) => c?.type === "text-delta" && c.delta === "> **Antigravity** · `reloading`\n> Plugin is reloading. This session will resume automatically.")).toBe(true);
 
       await delay(50);
       expect(synthetic.map((input) => input.sessionID)).toEqual(["ses_prestream", "ses_late_disposed"]);
@@ -1238,14 +1239,14 @@ describe("AgySessionBridge reload auto-resume", () => {
         {
           type: "assistant",
           time: { created: savedAt + 50 },
-          content: [{ type: "text", text: "> **Antigravity** · `reloading`\n> Plugin is reloading; this session will resume automatically." }],
+          content: [{ type: "text", text: "> **Antigravity** · `reloading`\n> Plugin is reloading. This session will resume automatically." }],
         },
       ],
       ses_reloaded_notice_only: [
         {
           type: "assistant",
           time: { created: savedAt + 50 },
-          content: [{ type: "text", text: "> **Antigravity** · `reloaded`\n> Plugin reloaded. Send a new message to continue." }],
+          content: [{ type: "text", text: "> **Antigravity** · `reloaded`\n> Plugin reloaded while this turn was waiting. Send a new message to continue." }],
         },
       ],
       ses_legacy_reloading_notice_only: [
@@ -1968,6 +1969,11 @@ describe("status formatting and diagnostics", () => {
     expect(untieredMd).toContain("| Auth | `oauth-personal` (source: connection: Google login) |");
   });
 
+  test("formatStatusMarkdown escapes Markdown characters in the session heading", () => {
+    const snapshot: AgyStatusSnapshot = { ...sampleSnapshot, session: { ...sampleSnapshot.session!, sessionID: "ses_a|b\nc" } };
+    expect(formatStatusMarkdown(snapshot)).toContain("### Current Session (`ses_a\\|b c`)");
+  });
+
   test("formatStatusMarkdown and formatStatusPlain surface live and recent Code Mode telemetry", () => {
     const enabledCodeMode = sampleSnapshot.bridges.codeMode as Extract<AgyStatusSnapshot["bridges"]["codeMode"], { state: "enabled" }>;
     const telemetry: AgyStatusSnapshot = {
@@ -1994,14 +2000,14 @@ describe("status formatting and diagnostics", () => {
     const mdVerbose = formatStatusMarkdown(telemetry, { verbose: true });
     expect(mdVerbose).toContain("active runs: 1, running: read");
     expect(mdVerbose).toContain("| Code Mode active | read (running), grep (completed) |");
-    expect(mdVerbose).toContain("| Code Mode recent | ok 42ms (read, grep); err 18ms (fetch) |");
+    expect(mdVerbose).toContain("| Code Mode recent | ok 42ms (read, grep); err 18ms (fetch) err: blocked |");
 
     const plain = formatStatusPlain(telemetry);
     expect(plain).toContain("enabled (3 OpenCode tools, 1 proxied MCP, 1 active run, running: read)");
     const plainVerbose = formatStatusPlain(telemetry, { verbose: true });
     expect(plainVerbose).toContain("Code Mode active");
     expect(plainVerbose).toContain("read (running), grep (completed)");
-    expect(plainVerbose).toContain("ok 42ms (read, grep); err 18ms (fetch)");
+    expect(plainVerbose).toContain("ok 42ms (read, grep); err 18ms (fetch) err: blocked");
   });
 
   test("getLastSeenAgyQuota returns undefined when cache is cold", () => {
@@ -2025,8 +2031,8 @@ describe("status formatting and diagnostics", () => {
           warnings: [],
           cooldowns: [],
         },
-        markdown: 'Setup (`agy`): Antigravity CLI ("agy") was not found. Install agy, sign in with "agy", and add it to PATH, set AGY_BIN, or run "opencode service set env AGY_BIN <path>".',
-        plain: 'Setup [agy]: Antigravity CLI ("agy") was not found. Install agy, sign in with "agy", and add it to PATH, set AGY_BIN, or run "opencode service set env AGY_BIN <path>".',
+        markdown: 'Setup (`agy`): Antigravity CLI ("agy") was not found. Install "agy" and add it to PATH (or set AGY_BIN, or run "opencode service set env AGY_BIN <path>"), then sign in with "agy".',
+        plain: 'Setup [agy]: Antigravity CLI ("agy") was not found. Install "agy" and add it to PATH (or set AGY_BIN, or run "opencode service set env AGY_BIN <path>"), then sign in with "agy".',
         expectHoist: true,
       },
       {
@@ -2093,6 +2099,50 @@ describe("status formatting and diagnostics", () => {
       expect(formatStatusMarkdown(snap)).toContain(`Setup (\`code-mode\`): ${runtimeError}`);
       expect(formatStatusPlain(snap)).toContain(`Setup [code-mode]: ${runtimeError}`);
     });
+  });
+
+  test("formatStatus promotes unavailable skills/worktrees/subagents to Setup Alerts and marks zero-API Worktrees unavailable without a Setup Alert", () => {
+    const unavailableBridges: AgyStatusSnapshot = {
+      ...sampleSnapshot,
+      auth: { ...sampleSnapshot.auth, warning: undefined },
+      warnings: [],
+      cooldowns: [],
+      bridges: {
+        ...sampleSnapshot.bridges,
+        skills: { state: "unavailable", warning: "skills bridge offline" },
+        worktrees: { state: "unavailable", warning: "worktrees bridge offline" },
+        subagents: { state: "unavailable", warning: "subagents bridge offline" },
+      },
+    };
+    const mdUnavailable = formatStatusMarkdown(unavailableBridges);
+    const plainUnavailable = formatStatusPlain(unavailableBridges);
+    expect(mdUnavailable.indexOf("> **Alerts**")).toBeLessThan(mdUnavailable.indexOf("| Runtime | Value |"));
+    expect(plainUnavailable.indexOf("Alerts\n")).toBe(0);
+    for (const [tag, msg] of [
+      ["skills", "skills bridge offline"],
+      ["worktrees", "worktrees bridge offline"],
+      ["subagents", "subagents bridge offline"],
+    ] as const) {
+      expect(mdUnavailable).toContain(`Setup (\`${tag}\`): ${msg}`);
+      expect(plainUnavailable).toContain(`Setup [${tag}]: ${msg}`);
+    }
+
+    const zeroApiWorktrees: AgyStatusSnapshot = {
+      ...sampleSnapshot,
+      auth: { ...sampleSnapshot.auth, warning: undefined },
+      warnings: [],
+      cooldowns: [],
+      bridges: {
+        ...sampleSnapshot.bridges,
+        worktrees: { state: "enabled", tools: [], activeSessions: 0 },
+      },
+    };
+    const mdZero = formatStatusMarkdown(zeroApiWorktrees);
+    const plainZero = formatStatusPlain(zeroApiWorktrees);
+    expect(mdZero).toContain("| Worktrees | unavailable | OpenCode host does not expose worktree APIs |");
+    expect(plainZero).toContain("Worktrees     unavailable (OpenCode host does not expose worktree APIs)");
+    expect(mdZero).not.toContain("Setup (`worktrees`)");
+    expect(plainZero).not.toContain("Setup [worktrees]");
   });
 });
 
@@ -2367,7 +2417,7 @@ describe("Code Mode tool result wire format", () => {
         expect(strOut.endsWith(" [REDACTED] TAIL_MARKER")).toBe(true);
         expect(strOut).not.toContain(headSecret);
         expect(strOut).not.toContain(tailSecret);
-        expect(strOut).toMatch(/\n\.\.\.\[truncated \d+ chars by agy-client at 65536 chars\]\.\.\.\n/);
+        expect(strOut).toMatch(/\n\.\.\.\[truncated \d+ chars at 65536-char limit\]\.\.\.\n/);
 
         const hugeObj = {
           head: `OBJ_HEAD ${headSecret}`,
@@ -2386,7 +2436,7 @@ describe("Code Mode tool result wire format", () => {
         expect(objOut.endsWith('"tail":"[REDACTED] OBJ_TAIL"}')).toBe(true);
         expect(objOut).not.toContain(headSecret);
         expect(objOut).not.toContain(tailSecret);
-        expect(objOut).toMatch(/\n\.\.\.\[truncated \d+ chars by agy-client at 65536 chars\]\.\.\.\n/);
+        expect(objOut).toMatch(/\n\.\.\.\[truncated \d+ chars at 65536-char limit\]\.\.\.\n/);
     });
   });
 });
@@ -2486,6 +2536,27 @@ describe("provider model registration", () => {
         const preservedInput: any = { sessionID: "sess_uncompacted", result: existingResult };
         await compactionHook!(preservedInput);
         expect(preservedInput.result).toBe(existingResult);
+
+        const compactSpy = spyOn(AgySessionBridge.prototype, "compactSession");
+        try {
+          compactSpy.mockResolvedValueOnce({ compacted: false, summary: "", reason: "Quota exhausted." });
+          const reasonInput: any = { sessionID: "sess_reason", result: undefined };
+          await compactionHook!(reasonInput);
+          expect(reasonInput.result).toEqual({
+            summary: "Antigravity could not compact this session: Quota exhausted.",
+            metadata: { "agy-client": { localStatus: true, compactionSkipped: true } },
+          });
+          expect(reasonInput.result.summary).not.toContain("Local compaction was skipped.");
+
+          compactSpy.mockRejectedValueOnce(new Error(`boom ghp_${"A".repeat(20)}`));
+          const rejectedInput: any = { sessionID: "sess_rejected", result: undefined };
+          await compactionHook!(rejectedInput);
+          expect(rejectedInput.result?.metadata).toEqual({ "agy-client": { localStatus: true, compactionSkipped: true } });
+          expect(rejectedInput.result?.summary).toBe("Antigravity could not compact this session: Compaction failed (boom [REDACTED]). Try again or run /agy-refresh.");
+          expect(rejectedInput.result?.summary).not.toContain("Local compaction was skipped.");
+        } finally {
+          compactSpy.mockRestore();
+        }
       } finally {
         await cleanup?.();
       }
@@ -3456,7 +3527,7 @@ describe("quota error classification and bucket cooldown policy", () => {
         expect(burstErr.statusCode).toBe(429);
         expect(burstErr.isRetryable).toBe(false);
         expect(Number(burstErr.responseHeaders?.["retry-after"])).toBeGreaterThanOrEqual(59);
-        expect(burstErr.message).toContain("cooldown 60s");
+        expect(burstErr.message).toContain("Wait 60s before retrying");
         expect(burstErr.message).toContain("15s");
 
         // Unavailable / zero-quota model stays at 60s floor and suggests switching model or API key.
@@ -3498,7 +3569,7 @@ describe("quota error classification and bucket cooldown policy", () => {
         expect(blockedErr.statusCode).toBe(429);
         expect(blockedErr.isRetryable).toBe(false);
         expect(Number(blockedErr.responseHeaders?.["retry-after"])).toBeGreaterThanOrEqual(1);
-        expect(blockedErr.message).toContain("model unavailable or out of quota");
+        expect(blockedErr.message).toContain("model is unavailable or out of quota");
         expect(blockedErr.message).toContain("/connect");
     });
   });
@@ -3567,11 +3638,11 @@ describe("quota error classification and bucket cooldown policy", () => {
         expect(capAllowanceErr.statusCode).toBe(429);
         expect(capAllowanceErr.isRetryable).toBe(false);
         expect(Number(capAllowanceErr.responseHeaders?.["retry-after"])).toBeGreaterThanOrEqual(19_100);
-        expect(capAllowanceErr.message).toContain("resets in 5h 18m");
+        expect(capAllowanceErr.message).toContain("Wait 5h 18m");
 
         // Status surfaces human-readable remaining duration and kind.
-        expect(bridge.getStatusMarkdown("ses_ext")).toContain("Cooldown (`gemini`, allowance): 5h 18m remaining");
-        expect(bridge.getStatusSummary("ses_ext")).toContain("Cooldown [gemini allowance]: 5h 18m remaining");
+        expect(bridge.getStatusMarkdown("ses_ext")).toContain("Cooldown (`Gemini`, allowance): 5h 18m remaining");
+        expect(bridge.getStatusSummary("ses_ext")).toContain("Cooldown [Gemini allowance]: 5h 18m remaining");
 
         // Covered gemini model is blocked by circuit_open with human-readable duration.
         const blocked = await runModelStream(bridge, "gemini-4-neon", "ses_ext", "blocked?");
@@ -3613,7 +3684,7 @@ describe("quota error classification and bucket cooldown policy", () => {
         expect(cappedCooldown.until - beforeCap).toBeGreaterThanOrEqual(COOLDOWN_MAX_MS - 2_000);
         expect(cappedCooldown.until - beforeCap).toBeLessThanOrEqual(COOLDOWN_MAX_MS + 2_000);
         expect(APICallError.isInstance(capCaptured.error)).toBe(true);
-        expect((capCaptured.error as APICallError).message).toContain("cooldown 1d");
+        expect((capCaptured.error as APICallError).message).toContain("Wait 1d");
 
         const cappedBlocked = await runModelStream(bridge, "gemini-4-hydrogen-low", "ses_ext", "still capped?");
         expect(cappedBlocked.text).toBe("");
@@ -4449,6 +4520,41 @@ describe("catalog and health probe", () => {
       expect(second.status).toBe("skipped");
       expect(second.reason).toContain("Terms of Service");
       expect(tosProbeCalls).toBe(1);
+    });
+  });
+
+  test("does not publish needs_auth on transient startup or session-start quota 429 errors", async () => {
+    await withProbeHarness({
+      probeRunner: async () => {
+        throw new Error("RESOURCE_EXHAUSTED (code 429): Quota exceeded for metric requests");
+      },
+    }, async (h) => {
+      await h.bridge.resolveAuth();
+      const outcome = await h.bridge.probeCatalogAndHealth({ force: true });
+      expect(outcome.status).toBe("error");
+      expect(outcome.reason).toContain("RESOURCE_EXHAUSTED");
+      expect(h.publishedStatuses.some((entry) => entry?.status?.status === "needs_auth")).toBe(false);
+    });
+
+    await withProbeHarness({
+      createProc: () => makeFakeAcpProc({
+        newSession: async () => {
+          throw new Error("RESOURCE_EXHAUSTED (code 429): Too many requests");
+        },
+      }),
+    }, async (h) => {
+      await h.bridge.resolveAuth();
+      const internal = h.bridge as unknown as Loose;
+      let caught: unknown;
+      try {
+        await internal.ensureAcpSession(internal.getOrCreateSession("ses_quota_start"), "gemini-4-neon");
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(Error);
+      expect((caught as Error).message).toContain("RESOURCE_EXHAUSTED");
+      expect(h.bridge.getModelBlockReason("gemini-4-neon")).toContain("rate-limit cooldown is active");
+      expect(h.publishedStatuses.some((entry) => entry?.status?.status === "needs_auth")).toBe(false);
     });
   });
 
@@ -5680,6 +5786,102 @@ describe("subagent batch suppression deduplication", () => {
       expect(sentPrompts.length).toBe(0);
     }, { opts: { subagentBroker: fakeBroker } });
   });
+
+  test("handles companion subagent metric blocks across suppression, mixed live turns, batch/restart waiting, and prose", async () => {
+    const sentPrompts: any[][] = [];
+    const activeChildren = new Set<string>();
+    const suppressCancelled = new Set<string>(["ses_1"]);
+    const activeByParent = new Map<string, Array<{ sessionID: string; agent: string; description: string }>>();
+    const origins = new Map<string, "reload" | "restart">([["ses_1", "reload"]]);
+    const fakeBroker = makeFakeBroker({
+      owned: ["ses_1", "ses_completed_1", "ses_child_active"],
+      active: activeChildren,
+      suppressed: suppressCancelled,
+      reasons: new Map([["ses_1", "reload"]]),
+      extra: {
+        listActiveRuns: (parentSessionID: string) => activeByParent.get(parentSessionID) ?? [],
+        resumedRunOrigin: (childID: string) => origins.get(childID),
+      },
+    });
+    await withReloadBridge("proj_subagent_metrics", async (bridge) => {
+      installFakeAcp(bridge, sentPrompts, { acpSessionId: "acp-subagent-metrics-1", sessionState: () => "live", history: { contextList: [] } });
+      const model = bridge.createLanguageModel("gemini-4-neon");
+      const sysUpdate = "<system-update>Code Mode catalog updated.</system-update>";
+      const metricSucceeded = "[subagent ses_1 | general | agy-client/gemini-helium#xhigh] outcome=succeeded wall=38.5s\ntools: 2 calls (shell=2)";
+      const metricInterrupted = '[subagent ses_1 | general | agy-client/gemini-helium#xhigh] outcome=interrupted error="user" wall=5m26s\ntools: 8 calls (shell=8)';
+      const bgCancelled = '<background-result kind="subagent" sessionID="ses_1" state="cancelled">Subagent cancelled</background-result>';
+      const userParts = (parts: string[]) => ({
+        role: "user" as const,
+        content: parts.map((text) => ({ type: "text" as const, text })),
+      });
+
+      // 1. Exact repro: reload-cancelled notice plus system-update and succeeded/interrupted metric blocks suppresses the turn.
+      const r1 = await drainStream((await model.doStream({
+        prompt: [userParts([sysUpdate, metricSucceeded, metricInterrupted, bgCancelled])],
+        headers: headersFor("ses_d3616d407ffe6Li7iG1vDpDgyE"),
+      })).stream);
+      expect(r1.rawFinish).toBe("subagent_background_suppressed");
+      expect(sentPrompts.length).toBe(0);
+
+      // 2. Mixed real user prompt strips cancelled notice and interrupted metric, keeps succeeded metric, and injects active subagents on a live session.
+      activeByParent.set("ses_metrics_mixed", [{ sessionID: "ses_1", agent: "general", description: "Long task" }]);
+      const r2 = await drainStream((await model.doStream({
+        prompt: [userParts([sysUpdate, metricSucceeded, metricInterrupted, bgCancelled, "what is the status?"])],
+        headers: headersFor("ses_metrics_mixed"),
+      })).stream);
+      expect(r2.rawFinish).toBe("end_turn");
+      expect(sentPrompts.length).toBe(1);
+      const mixedText = promptText(sentPrompts[0]);
+      expect(mixedText).not.toContain("Subagent cancelled");
+      expect(mixedText).not.toContain("outcome=interrupted");
+      expect(mixedText).toContain("what is the status?");
+      expect(mixedText).toContain(metricSucceeded);
+      expect(mixedText).toContain("[OpenCode active subagents: 1 running]");
+      expect(mixedText).toContain("- ses_1 (general, resumed after plugin reload): Long task");
+      expect(mixedText).toContain("including any resumed automatically after an OpenCode plugin reload or server restart");
+
+      // 3. Piggyback metrics preserve subagent_batch_waiting and subagent_restart_waiting for restart and reload notices.
+      sentPrompts.length = 0;
+      const piggybackMetric = "[subagent ses_old | explore] outcome=succeeded wall=10s";
+      activeChildren.add("ses_child_active");
+      const bgCompleted = '<background-result kind="subagent" sessionID="ses_completed_1" state="completed">Result completed</background-result>';
+      const rBatch = await drainStream((await model.doStream({
+        prompt: [userParts([bgCompleted, piggybackMetric])],
+        headers: headersFor("ses_metrics_batch"),
+      })).stream);
+      expect(rBatch.rawFinish).toBe("subagent_batch_waiting");
+      expect(sentPrompts.length).toBe(0);
+
+      activeByParent.set("ses_metrics_restart", [{ sessionID: "ses_child_active", agent: "explore", description: "Restart task" }]);
+      const rRestart = await drainStream((await model.doStream({
+        prompt: [userParts(["The server restarted while you were working. Continue from where you left off without repeating completed work.", piggybackMetric])],
+        headers: headersFor("ses_metrics_restart"),
+      })).stream);
+      expect(rRestart.rawFinish).toBe("subagent_restart_waiting");
+      expect(sentPrompts.length).toBe(0);
+
+      activeByParent.set("ses_metrics_reload", [{ sessionID: "ses_child_active", agent: "explore", description: "Reload task" }]);
+      const rReload = await drainStream((await model.doStream({
+        prompt: [userParts(["[OpenCode plugin reloaded; continue from where you left off.]", piggybackMetric])],
+        headers: headersFor("ses_metrics_reload"),
+      })).stream);
+      expect(rReload.rawFinish).toBe("subagent_restart_waiting");
+      expect(sentPrompts.length).toBe(0);
+
+      // 7. User prose mentioning a metric block mid-sentence is neither stripped nor treated as non-substantive.
+      const proseText = "Please inspect [subagent ses_1 | general] outcome=interrupted in the log";
+      const proseMsg = { role: "user", content: proseText };
+      const proseOnly = filterSettledBackgroundPrompt([proseMsg], fakeBroker);
+      expect(proseOnly.suppressTurn).toBe(false);
+      expect(proseOnly.prompt[0]).toBe(proseMsg);
+      const proseMixed = filterSettledBackgroundPrompt([userParts([bgCancelled, proseText])], fakeBroker);
+      expect(proseMixed.suppressTurn).toBe(false);
+      expect(proseMixed.strippedReloadOrActiveCancelled).toBe(true);
+      const proseMixedText = promptText(proseMixed.prompt.flatMap((m) => (Array.isArray(m.content) ? m.content : [])));
+      expect(proseMixedText).toContain(proseText);
+      expect(proseMixedText).not.toContain("Subagent cancelled");
+    }, { opts: { subagentBroker: fakeBroker } });
+  });
 });
 
 describe("subagent batch idle-drain flush", () => {
@@ -5739,9 +5941,9 @@ describe("subagent batch idle-drain flush", () => {
       expect(result.text).toBe([
         "> **Background tasks** · `2 done` · `3 running`",
         ">",
-        `> - \`${task3}\``,
-        `> - \`${task4}\``,
-        `> - \`${task5}\``,
+        `> - explore: Trace auth flow`,
+        `> - explore: Inspect config`,
+        `> - explore: Check tests`,
       ].join("\n"));
       const s = (bridge as any).sessions.get(sessionID);
       expect(s.batchFlushTimer).toBeUndefined();
@@ -6003,9 +6205,9 @@ describe("subagent batch waiting status blockquote", () => {
       lines: [
         header(2, 3),
         ">",
-        "> - `ses_d6454e598ffe37QvTqLesuvW01`",
-        "> - `ses_d6454e598ffe37QvTqLesuvW02`",
-        "> - `ses_d6454e598ffe37QvTqLesuvW03`",
+        "> - explore: Trace auth flow",
+        "> - explore: Inspect config",
+        "> - general: Check tests",
       ],
     },
     {
@@ -6023,7 +6225,7 @@ describe("subagent batch waiting status blockquote", () => {
       projectID: "waiting_escape",
       completedIDs: ["ses_done_1"],
       tasks: [{ sessionID: "ses_escape", agent: "explore", description: "  Fix\t(parens) [b] *e* _u_ `c` $100 \\ <t> #1 ~a~ | !\n  now   " }],
-      lines: [header(1, 1), ">", "> - Fix (parens) \\[b\\] \\*e\\* \\_u\\_ \\`c\\` \\$100 \\\\ \\<t\\> \\#1 \\~a\\~ \\| \\! now"],
+      lines: [header(1, 1), ">", "> - explore: Fix (parens) \\[b\\] \\*e\\* \\_u\\_ \\`c\\` \\$100 \\\\ \\<t\\> \\#1 \\~a\\~ \\| \\!…"],
     },
     {
       name: "truncates plain waiting titles to 60 code points before escaping",
@@ -6035,7 +6237,7 @@ describe("subagent batch waiting status blockquote", () => {
         { sessionID: "ses_trunc_exact", agent: "explore", description: "b".repeat(60) },
         { sessionID: "ses_trunc_emoji", agent: "explore", description: "😀".repeat(61) },
       ],
-      lines: [header(1, 4), ">", `> - ${"a".repeat(59)}…`, `> - ${"x".repeat(58)}\\[…`, `> - ${"b".repeat(60)}`, `> - ${"😀".repeat(59)}…`],
+      lines: [header(1, 4), ">", `> - explore: ${"a".repeat(50)}…`, `> - explore: ${"x".repeat(50)}…`, `> - explore: ${"b".repeat(50)}…`, `> - explore: ${"😀".repeat(50)}…`],
     },
   ])("$name", async ({ projectID, completedIDs, tasks, lines }) => {
     const result = await renderWaiting(projectID, completedIDs, tasks);
@@ -6054,7 +6256,7 @@ describe("subagent batch waiting status blockquote", () => {
     expect(result.text).toBe([
       header(2, 7),
       ">",
-      ...tasks.slice(0, 5).map((task) => `> - \`${task.sessionID}\``),
+      ...tasks.slice(0, 5).map((task) => `> - ${task.agent}: ${task.description}`),
       "> - + 2 more",
     ].join("\n"));
   });
@@ -6071,11 +6273,11 @@ describe("subagent batch waiting status blockquote", () => {
     expect(invalidSessionIDs.text).toBe([
       header(1, 5),
       ">",
-      "> - Missing session id",
-      "> - Short session id",
-      "> - Underscore session id",
-      "> - Overlong session id",
-      "> - Invalid session id",
+      "> - explore: Missing session id",
+      "> - explore: Short session id",
+      "> - explore: Underscore session id",
+      "> - explore: Overlong session id",
+      "> - explore: Invalid session id",
     ].join("\n"));
 
     const agentFallbacks = await renderWaiting("waiting_agent_fallbacks", ["ses_done_1"], [
@@ -6226,14 +6428,14 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
           reasons: [["ses_d6454e598ffe37QvTqLesuvS01", "reload"]],
           messages: [bgBlock('sessionID="ses_d6454e598ffe37QvTqLesuvS01" state="cancelled" description="Fix (parens) [b] *e* _u_ `c` $100 \\ <t #1 ~a~ | !"')],
           expectedFinish: "subagent_background_suppressed",
-          expectedText: "> **Background task** · `resuming`\n> Interrupted by a plugin reload or server restart; resuming automatically.\n>\n> - `ses_d6454e598ffe37QvTqLesuvS01`",
+          expectedText: "> **Background task** · `resuming`\n> Interrupted by a plugin reload or server restart; resuming automatically.\n>\n> - Fix (parens) \\[b\\] \\*e\\* \\_u\\_ \\`c\\` \\$100 \\\\ \\<t \\#1 \\~a\\~ \\| \\!",
         },
         {
           sessionID: "ses_q_active_with_desc",
           reasons: [["ses_d6454e598ffe37QvTqLesuvS02", "active"]],
           messages: [bgBlock('sessionID="ses_d6454e598ffe37QvTqLesuvS02" state="cancelled" description="Inspect config"')],
           expectedFinish: "subagent_background_suppressed",
-          expectedText: "> **Background task** · `running`\n> Still running in the background.\n>\n> - `ses_d6454e598ffe37QvTqLesuvS02`",
+          expectedText: "> **Background task** · `running`\n> Still running in the background.\n>\n> - Inspect config",
         },
         {
           sessionID: "ses_q_cancelled_with_desc",
@@ -6243,7 +6445,7 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
             bgBlock('sessionID="ses_d6454e598ffe37QvTqLesuvS04" state="cancelled" description="Fix (parens) [b]"'),
           ],
           expectedFinish: "subagent_background_suppressed",
-          expectedText: "> **Background tasks** · `cancelled`\n> Cancelled earlier.\n>\n> - `ses_d6454e598ffe37QvTqLesuvS03`\n> - `ses_d6454e598ffe37QvTqLesuvS04`",
+          expectedText: "> **Background tasks** · `cancelled`\n> Cancelled earlier.\n>\n> - Trace auth flow\n> - Fix (parens) \\[b\\]",
         },
         {
           sessionID: "ses_q_cancelled_dedupe",
@@ -6253,14 +6455,14 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
             bgBlock('sessionID="ses_d6454e598ffe37QvTqLesuvS05" state="cancelled" description="Second ignored"'),
           ],
           expectedFinish: "subagent_background_suppressed",
-          expectedText: "> **Background task** · `cancelled`\n> Cancelled earlier.\n>\n> - `ses_d6454e598ffe37QvTqLesuvS05`",
+          expectedText: "> **Background task** · `cancelled`\n> Cancelled earlier.\n>\n> - Only once",
         },
         {
           sessionID: "ses_q_duplicate_with_desc",
           settled: ["ses_d6454e598ffe37QvTqLesuvS06"],
           messages: [bgBlock('sessionID="ses_d6454e598ffe37QvTqLesuvS06" state="completed" description="Already done"')],
           expectedFinish: "subagent_background_suppressed",
-          expectedText: "> **Background task** · `already shown`\n> Update was already shown above.\n>\n> - `ses_d6454e598ffe37QvTqLesuvS06`",
+          expectedText: "> **Background task** · `already shown`\n> Update was already shown above.\n>\n> - Already done",
         },
         {
           sessionID: "ses_q_without_description",
@@ -6532,7 +6734,7 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
       return result;
     };
 
-    const notice = "> **Antigravity** · `reloading`\n> Plugin is reloading; this session will resume automatically.";
+    const notice = "> **Antigravity** · `reloading`\n> Plugin is reloading. This session will resume automatically.";
 
     const emptyResolved = await runCase({});
     expect(emptyResolved.rawFinish).toBe("plugin_disposed");
@@ -6743,6 +6945,90 @@ describe("subagent restored context and suppressed background counts", () => {
     }, { opts: { subagentBroker: fakeBroker } });
   });
 
+  test("injects active subagents on live reload-resume notices, unannounced resumed runs, and awaits hydration before filtering", async () => {
+    const sentPrompts: any[][] = [];
+    const activeByParent = new Map<string, Array<{ sessionID: string; agent: string; description: string }>>();
+    const origins = new Map<string, "reload" | "restart">();
+    const unannounced = new Set<string>();
+    const announcedCalls: Array<{ parentID: string; childIDs: string[] }> = [];
+    const hydratedSuppressed = new Set<string>();
+    let hydrationCalls = 0;
+    const fakeBroker = makeFakeBroker({
+      owned: ["ses_hydrated_1"],
+      suppressed: hydratedSuppressed,
+      extra: {
+        waitForHydration: async () => {
+          hydrationCalls += 1;
+          await Promise.resolve();
+          hydratedSuppressed.add("ses_hydrated_1");
+        },
+        listActiveRuns: (parentSessionID: string) => activeByParent.get(parentSessionID) ?? [],
+        hasUnannouncedResumedRuns: (parentSessionID: string) => unannounced.has(parentSessionID),
+        resumedRunOrigin: (childID: string) => origins.get(childID),
+        markResumedRunsAnnounced: (parentSessionID: string, childIDs: readonly string[]) => {
+          announcedCalls.push({ parentID: parentSessionID, childIDs: [...childIDs] });
+          unannounced.delete(parentSessionID);
+        },
+      },
+    });
+    await withReloadBridge("proj_reload_awareness", async (bridge) => {
+      installFakeAcp(bridge, sentPrompts, { acpSessionId: "acp-reload-awareness-1", sessionState: () => "live" });
+      const model = bridge.createLanguageModel("gemini-4-neon");
+
+      const userText = (text: string) => ({ role: "user" as const, content: [{ type: "text" as const, text }] });
+
+      // 4. Reload resume notice mixed with user text on a live session injects active subagents with reload origin.
+      activeByParent.set("ses_live_reload_notice", [{ sessionID: "ses_child_reload", agent: "general", description: "Resume reload work" }]);
+      origins.set("ses_child_reload", "reload");
+      const rReload = await drainStream((await model.doStream({
+        prompt: [userText("[OpenCode plugin reloaded; continue from where you left off.]\nCheck progress.")],
+        headers: headersFor("ses_live_reload_notice"),
+      })).stream);
+      expect(rReload.rawFinish).toBe("end_turn");
+      expect(sentPrompts.length).toBe(1);
+      expect(promptText(sentPrompts[0])).toContain("[OpenCode active subagents: 1 running]");
+      expect(promptText(sentPrompts[0])).toContain("- ses_child_reload (general, resumed after plugin reload): Resume reload work");
+
+      // 5. Unannounced resumed run injects once on a live user turn, marks announced, and omits on the next live turn.
+      sentPrompts.length = 0;
+      activeByParent.set("ses_live_unannounced", [{ sessionID: "ses_child_unannounced", agent: "explore", description: "Background scan" }]);
+      origins.set("ses_child_unannounced", "reload");
+      unannounced.add("ses_live_unannounced");
+      const rFirst = await drainStream((await model.doStream({
+        prompt: [userText("Next question")],
+        headers: headersFor("ses_live_unannounced"),
+      })).stream);
+      expect(rFirst.rawFinish).toBe("end_turn");
+      expect(promptText(sentPrompts[0])).toContain("[OpenCode active subagents: 1 running]");
+      expect(promptText(sentPrompts[0])).toContain("- ses_child_unannounced (explore, resumed after plugin reload): Background scan");
+      expect(announcedCalls).toContainEqual({ parentID: "ses_live_unannounced", childIDs: ["ses_child_unannounced"] });
+
+      sentPrompts.length = 0;
+      const rSecond = await drainStream((await model.doStream({
+        prompt: [
+          userText("Next question"),
+          { role: "assistant" as const, content: [{ type: "text" as const, text: "Acknowledged." }] },
+          userText("Follow up"),
+        ],
+        headers: headersFor("ses_live_unannounced"),
+      })).stream);
+      expect(rSecond.rawFinish).toBe("end_turn");
+      expect(promptText(sentPrompts[0])).not.toContain("[OpenCode active subagents:");
+
+      // 6. doStream awaits broker.waitForHydration() before filterSettledBackgroundPrompt suppresses reload-cancelled notices.
+      sentPrompts.length = 0;
+      hydrationCalls = 0;
+      hydratedSuppressed.clear();
+      const rHydrate = await drainStream((await model.doStream({
+        prompt: [userText('<background-result kind="subagent" sessionID="ses_hydrated_1" state="cancelled">Subagent cancelled</background-result>')],
+        headers: headersFor("ses_hydration_gate"),
+      })).stream);
+      expect(hydrationCalls).toBe(1);
+      expect(rHydrate.rawFinish).toBe("subagent_background_suppressed");
+      expect(sentPrompts.length).toBe(0);
+    }, { opts: { subagentBroker: fakeBroker } });
+  });
+
   const withRestartGateBridge = async (
     args: {
       readonly projectID: string;
@@ -6818,7 +7104,7 @@ describe("subagent restored context and suppressed background counts", () => {
       expect(finish?.finishReason?.unified).toBe("stop");
       expect(finish?.usage?.totalTokens ?? 0).toBe(0);
       expect(firstText).toContain("> **Background task** · `1 running`");
-      expect(firstText).toContain(`\`${childID}\``);
+      expect(firstText).toContain("> - explore: Trace auth flow");
       expect(state.ensureCalls).toBe(0);
       expect(sentPrompts.length).toBe(0);
       const liveSession = (bridge as any).sessions.get(parentID);
@@ -8074,7 +8360,7 @@ describe("OpenCode v2 permission rejection continuation", () => {
         expect(syntheticCalls[0].sessionID).toBe(sessionID);
         expect(syntheticCalls[0].delivery).toBe("queue");
         expect(syntheticCalls[0].resume).toBe(true);
-        expect(syntheticCalls[0].description).toBe("opencode-agy-client permission policy recovery");
+        expect(syntheticCalls[0].description).toBe("Antigravity permission policy recovery");
         expect(syntheticCalls[0].text).toContain("[OpenCode permission notice]");
         expect(syntheticCalls[0].text).toContain("denied edit");
         expect(syntheticCalls[0].text).toContain("Permission denied: edit");
@@ -8114,7 +8400,7 @@ describe("OpenCode v2 permission rejection continuation", () => {
       expect(r1.rawFinish).toBe("end_turn");
       expect(r1.text).toBe("Permission request was declined; continuing automatically with another approach.");
       expect(syntheticCalls).toHaveLength(1);
-      expect(syntheticCalls[0].description).toBe("opencode-agy-client permission feedback");
+      expect(syntheticCalls[0].description).toBe("Antigravity permission feedback");
       expect(syntheticCalls[0].text).toContain("The user rejected permission for action edit");
       expect(syntheticCalls[0].text).toContain("Use staging");
       expect(syntheticCalls[0].text).toContain("without performing the rejected action");
@@ -8272,11 +8558,11 @@ propTest(
       if (configuredNorm && pbtAuthKnownSet.has(configuredNorm)) {
         expected = { method: configuredNorm, source: "option" };
       } else {
-        if (configuredTrim) warning = `Unknown sign-in method "${configuredTrim}". Using saved Antigravity login.`;
+        if (configuredTrim) warning = `Unknown sign-in method "${configuredTrim}" in Antigravity Settings. Using your saved Antigravity login.`;
         if (envNorm && pbtAuthKnownSet.has(envNorm)) {
           expected = { method: envNorm, source: "environment", ...(warning ? { warning } : {}) };
         } else {
-          if (envVal) warning ??= `Unknown sign-in method "${envVal}". Using saved Antigravity login.`;
+          if (envVal) warning ??= `Unknown sign-in method "${envVal}" in your environment settings. Using your saved Antigravity login.`;
           expected = { source: "cached-login", ...(warning ? { warning } : {}) };
         }
       }
@@ -8299,6 +8585,10 @@ propTest(
       const source: Record<string, string | undefined> = {
         PATH: "C:\\bin",
         SAFE: "keep",
+        SSH_AUTH_SOCK: "/tmp/agent.sock",
+        OPENCODE_PASSWORD: "src-password",
+        OPENCODE_CONFIG_DIR: "C:\\opencode-config",
+        OPENCODE_AGY_QUOTA_BRIDGE_PORT: "4100",
         GEMINI_API_KEY: "src-gemini",
         GOOGLE_API_KEY: "src-google",
         GOOGLE_APPLICATION_CREDENTIALS: "src-creds",
@@ -8309,6 +8599,7 @@ propTest(
         source.google_api_key = "lower-google";
         source.google_application_credentials = "lower-creds";
         source.OpenCode_Agy_Quota_Bridge_Token = "mixed-quota-token";
+        source.opencode_password = "lower-password";
       }
       const envKey = envMethodKey === "lower" ? "antigravity_acp_auth_method" : "ANTIGRAVITY_ACP_AUTH_METHOD";
       if (envMethod !== undefined) source[envKey] = envMethod;
@@ -8328,10 +8619,14 @@ propTest(
         (configuredNorm && pbtAuthKnownSet.has(configuredNorm) ? configuredNorm : undefined) ??
         (envNorm && pbtAuthKnownSet.has(envNorm) ? envNorm : undefined);
 
+      const normKey = (key: string) => (platform === "win32" ? key.toUpperCase() : key);
       const expected: Record<string, string | undefined> = { ...source };
+      for (const key of Object.keys(expected)) {
+        if (normKey(key).startsWith("OPENCODE_")) delete expected[key];
+      }
       const remove = (name: string) => {
         for (const key of Object.keys(expected)) {
-          if ((platform === "win32" ? key.toUpperCase() : key) === name) delete expected[key];
+          if (normKey(key) === name) delete expected[key];
         }
       };
       remove("OPENCODE_AGY_QUOTA_BRIDGE_TOKEN");
@@ -8348,13 +8643,10 @@ propTest(
       const actual = buildAgySpawnEnv(source, platform as NodeJS.Platform, configuredMethod, apiKey);
       expect(actual).toEqual(expected);
       expect(source).toEqual(snapshot);
-      expect(
-        Object.keys(actual).some(
-          (key) => (platform === "win32" ? key.toUpperCase() : key) === "OPENCODE_AGY_QUOTA_BRIDGE_TOKEN",
-        ),
-      ).toBe(false);
+      expect(Object.keys(actual).some((key) => normKey(key).startsWith("OPENCODE_"))).toBe(false);
       expect(actual.PATH).toBe("C:\\bin");
       expect(actual.SAFE).toBe("keep");
+      expect(actual.SSH_AUTH_SOCK).toBe("/tmp/agent.sock");
       if (method === "gemini-api-key" && typeof apiKey === "string" && apiKey.trim()) {
         expect(actual.GEMINI_API_KEY).toBe(apiKey.trim());
         if (platform === "win32") {
@@ -8368,6 +8660,75 @@ propTest(
     },
   ),
 );
+
+test("buildAgySpawnEnv preserves explicit OPENCODE_* overrides and applies auth-method credential rules", () => {
+  for (const platform of ["linux", "win32"] as const) {
+    const normKey = (key: string) => (platform === "win32" ? key.toUpperCase() : key);
+    const source: Record<string, string | undefined> = {
+      PATH: platform === "win32" ? "C:\\bin" : "/usr/bin",
+      SAFE: "keep",
+      OPENCODE_PASSWORD: "src-password",
+      OPENCODE_SESSION_ID: "ses-parent",
+      OPENCODE_AGY_QUOTA_BRIDGE_PORT: "4100",
+    };
+    if (platform === "win32") {
+      source.opencode_password = "lower-password";
+      source.opencode_session_id = "ses-parent-lower";
+      source.OpenCode_Agy_Quota_Bridge_Port = "4200";
+    }
+    const actual = buildAgySpawnEnv(source, platform, undefined, undefined, { OPENCODE_SESSION_ID: "ses-child" });
+    expect(actual.OPENCODE_SESSION_ID).toBe("ses-child");
+    expect(actual.SAFE).toBe("keep");
+    expect(Object.keys(actual).filter((key) => normKey(key).startsWith("OPENCODE_"))).toEqual(["OPENCODE_SESSION_ID"]);
+  }
+
+  for (const platform of ["linux", "win32"] as const) {
+    const overrides: Record<string, string | undefined> =
+      platform === "win32"
+        ? { [QUOTA_BRIDGE_TOKEN_ENV.toLowerCase()]: "override-token", OTHER: "keep" }
+        : { [QUOTA_BRIDGE_TOKEN_ENV]: "override-token" };
+    const actual = buildAgySpawnEnv({ PATH: "/usr/bin" }, platform, undefined, undefined, overrides);
+    expect(
+      Object.keys(actual).some(
+        (key) => (platform === "win32" ? key.toUpperCase() : key) === QUOTA_BRIDGE_TOKEN_ENV,
+      ),
+    ).toBe(false);
+  }
+
+  for (const method of ["gemini-api-key", "agent-platform"]) {
+    const actual = buildAgySpawnEnv(
+      { PATH: "/usr/bin", GOOGLE_APPLICATION_CREDENTIALS: "/creds.json" },
+      "linux",
+      method,
+    );
+    expect(actual.GOOGLE_APPLICATION_CREDENTIALS).toBe("/creds.json");
+  }
+  const oauth = buildAgySpawnEnv(
+    { PATH: "/usr/bin", GOOGLE_APPLICATION_CREDENTIALS: "/creds.json" },
+    "linux",
+    "oauth-personal",
+  );
+  expect(Object.hasOwn(oauth, "GOOGLE_APPLICATION_CREDENTIALS")).toBe(false);
+
+  const winOverride = buildAgySpawnEnv(
+    {
+      PATH: "C:\\bin",
+      ANTIGRAVITY_ACP_AUTH_METHOD: "gemini-api-key",
+      GEMINI_API_KEY: "src-gemini",
+      GOOGLE_API_KEY: "src-google",
+    },
+    "win32",
+    undefined,
+    undefined,
+    { antigravity_acp_auth_method: "oauth-personal" },
+  );
+  expect(winOverride.antigravity_acp_auth_method).toBe("oauth-personal");
+  expect(Object.keys(winOverride).filter((key) => key.toUpperCase() === "ANTIGRAVITY_ACP_AUTH_METHOD")).toEqual([
+    "antigravity_acp_auth_method",
+  ]);
+  expect(Object.keys(winOverride).some((key) => key.toUpperCase() === "GEMINI_API_KEY")).toBe(false);
+  expect(Object.keys(winOverride).some((key) => key.toUpperCase() === "GOOGLE_API_KEY")).toBe(false);
+});
 
 const pbtFallbackMessageGen = gen.constantFrom(
   { message: "unknown flag: --json", expected: true },
@@ -8536,7 +8897,7 @@ propTest(
         expect(out).toBe(text);
       } else {
         expect(out.length).toBeLessThanOrEqual(65_536);
-        const m = /\n\.\.\.\[truncated (\d+) chars by agy-client at 65536 chars\]\.\.\.\n/.exec(out);
+        const m = /\n\.\.\.\[truncated (\d+) chars at 65536-char limit\]\.\.\.\n/.exec(out);
         expect(m).not.toBeNull();
         const omitted = Number(m![1]);
         const head = out.slice(0, m!.index);
@@ -8911,7 +9272,7 @@ describe("parallel permissions and restart resume safety", () => {
       expect(replies).toHaveLength(1);
       expect(replies[0]!.requestID).toBe(pendingRequests[0]!.id);
       expect(replies[0]!.decision).toBe("reject");
-      expect(replies[0]!.message).toBe("Permission request timed out");
+      expect(replies[0]!.message).toBe("Permission request timed out. Send your message again to retry.");
       expect((bridge as any).pendingPermissions.size).toBe(1);
 
       let secondSettled = false;
@@ -9286,7 +9647,7 @@ describe("pre-cap scrubbing margin and head/tail retention", () => {
     expect(formatted).toContain("[REDACTED]");
     expect(formatted).not.toContain("PRIVATE KEY");
     expect(formatted).not.toContain("testkeymaterial");
-    expect(formatted).toMatch(/\n\.\.\.\[truncated \d+ chars by agy-client at 65536 chars\]\.\.\.\n/);
+    expect(formatted).toMatch(/\n\.\.\.\[truncated \d+ chars at 65536-char limit\]\.\.\.\n/);
   });
 
   test("formatCodeModeToolOutput emits compact JSON and skips pretty JSON stringify on payloads already exceeding TOOL_OUTPUT_MAX_CHARS", () => {
@@ -10611,7 +10972,9 @@ describe("core parity regressions", () => {
       },
     }), async (bridge) => {
       const res = await bridge.compactSession("ses_compact_cd_arg", { modelID: "gemini-4-neon" });
-      expect(res).toEqual({ compacted: false, summary: "" });
+      expect(res.compacted).toBe(false);
+      expect(res.summary).toBe("");
+      expect(res.reason).toMatch(/^Antigravity Gemini quota cooldown is active \((?:9m \d+s|10m) left\) \(RESOURCE_EXHAUSTED \(code 429\)\)\. Switch to another model group or switch accounts with \/connect\.$/);
       expect(spawnCount).toBe(0);
       expect(promptCount).toBe(0);
     });
@@ -10643,7 +11006,9 @@ describe("core parity regressions", () => {
       createProc: makeResumeProc("acp_compact_cd_resume", () => { promptCount += 1; }),
     }), async (bridge) => {
       const blockedRes = await bridge.compactSession("ses_compact_cd_resume");
-      expect(blockedRes).toEqual({ compacted: false, summary: "" });
+      expect(blockedRes.compacted).toBe(false);
+      expect(blockedRes.summary).toBe("");
+      expect(blockedRes.reason).toMatch(/^Antigravity Gemini quota cooldown is active \((?:9m \d+s|10m) left\) \(RESOURCE_EXHAUSTED \(code 429\)\)\. Switch to another model group or switch accounts with \/connect\.$/);
       expect(promptCount).toBe(0);
     });
 
@@ -10841,7 +11206,7 @@ describe("core parity regressions", () => {
       expect(secondProcPrompts).toBe(0);
       expect(summary.unifiedFinish).toBe("stop");
       expect(summary.rawFinish).toBe("model_select_failed");
-      expect(summary.text).toContain("Failed to select Antigravity model");
+      expect(summary.text).toContain("Could not select Antigravity model");
       expect(summary.text).toContain("model unavailable on revival");
       const sess = (bridge as Loose).sessions.get("ses_revival_model_fail");
       expect(sess?.activeTurn).toBeUndefined();
@@ -11347,7 +11712,7 @@ describe("session bridge regression fixes (#3 #7 #17 #18 #19)", () => {
         await bridge.waitForCatalogProbe();
         await bridge.checkGlobalBlockState();
         expect(b.lastAuthIdentity).toBe("conn:acct-a:oauth-personal");
-        expect(bridge.getModelBlockReason("gemini-4-neon")).toContain("gemini");
+        expect(bridge.getModelBlockReason("gemini-4-neon")).toContain("Antigravity Gemini rate-limit cooldown is active");
         expect((await storage.get("opencode-agy-client:cooldowns:v1") as { gemini?: unknown } | undefined)?.gemini).toBeDefined();
     });
   });
@@ -12211,5 +12576,284 @@ describe("session bridge regression fixes (#3 #7 #17 #18 #19)", () => {
       expect(JSON.stringify(req.metadata.rawInput ?? null)).not.toContain(secret);
       expect(JSON.stringify(req.metadata.input ?? null)).not.toContain(secret);
     });
+  });
+
+  test("shell tokenizer parity and formatStepsTitle edge cases", () => {
+    const cwd = process.cwd();
+    expect(deriveSafeShellSavePattern('echo "$HOME"', cwd)).toBeUndefined();
+    expect(deriveSafeShellSavePattern('echo "a$(b)"', cwd)).toBeUndefined();
+    expect(deriveSafeShellSavePattern('echo "a$"', cwd)).toBe("echo *");
+    expect(deriveSafeShellSavePattern('echo "a\\$b"', cwd)).toBe("echo *");
+    expect(deriveSafeShellSavePattern("echo 'a$b'", cwd)).toBe("echo *");
+    expect(deriveSafeShellSavePattern("echo foo#bar", cwd)).toBe("echo *");
+    expect(deriveSafeShellSavePattern("echo #bar", cwd)).toBeUndefined();
+    expect(deriveSafeShellSavePattern("echo foo; bar", cwd)).toBeUndefined();
+    expect(deriveSafeShellSavePattern("echo a^b", cwd)).toBeUndefined();
+    expect(deriveSafeShellSavePattern("echo `pwd`", cwd)).toBeUndefined();
+    expect(deriveSafeShellSavePattern('echo "a`b"', cwd)).toBeUndefined();
+
+    expect(formatStepsTitle([])).toBe("Steps");
+    expect(formatStepsTitle([{ title: "Build", status: "in_progress" }, { title: "Test", status: "pending" }])).toBe("1/2 · Build");
+    expect(formatStepsTitle([{ title: "Plan", status: "in_progress" }, { title: "Build", status: "in_progress" }, { title: "Done", status: "done" }])).toBe("1/3 done · 2 active: Plan, Build");
+    expect(formatStepsTitle([{ title: "Done", status: "done" }, { title: "Broken", status: "failed" }, { title: "Later", status: "pending" }])).toBe("1/3 done · Failed: Broken");
+    expect(formatStepsTitle([{ title: "Done", status: "done" }, { title: "Skipped", status: "skipped" }])).toBe("1/2 done (1 skipped)");
+    expect(formatStepsTitle([{ title: "Done", status: "done" }])).toBe("1/1 · All steps done");
+    expect(formatStepsTitle([{ title: "Done", status: "done" }, { title: "Next", status: "pending" }])).toBe("1/2 done · Next: Next");
+    const secret = `ghp_${"A".repeat(20)}`;
+    const long = formatStepsTitle([{ title: `${secret} ${"x".repeat(200)}`, status: "in_progress" }]);
+    expect(long.length).toBe(120);
+    expect(long).toContain("[REDACTED]");
+    expect(long).not.toContain(secret);
+  });
+
+  test("core: classifyUpstreamError maps HTTP 520 and 524 to server_error", () => {
+    for (const status of [520, 524]) {
+      const err = toUpstreamApiCallError(new Error(`upstream gateway failed with HTTP ${status}`));
+      expect(err.statusCode).toBe(status);
+      expect(err.isRetryable).toBe(false);
+      expect(JSON.stringify(err.responseBody)).toContain("server_error");
+    }
+  });
+
+  test("core: handleProcExit flushes buffered drained subagent batches and rejects owned pending permissions", async () => {
+    const syntheticCalls: any[] = [];
+    const replies: any[] = [];
+    let capturedId = "";
+    const contextOverrides = {
+      permission: {
+        assert: async (req: any) => {
+          capturedId = String(req?.metadata?.acpPermissionId ?? "");
+          await new Promise<void>(() => {});
+        },
+        list: async () => [
+          { id: "req-owned", metadata: { acpPermissionId: capturedId } },
+          { id: "req-other", metadata: { acpPermissionId: "other-permission" } },
+        ],
+        reply: async (input: any) => { replies.push(input); },
+      },
+      session: {
+        get: async () => ({}),
+        synthetic: async (input: any) => { syntheticCalls.push(input); },
+      },
+    };
+    await withTempRegressionBridge("agy-core-procexit-", contextOverrides, { ...MOCK_OPTIONS, batchFlushGraceMs: 0 }, async (bridge, root) => {
+      const b = bridge as unknown as Loose;
+      const s = b.getOrCreateSession("ses_core_procexit");
+      s.cwd = root;
+      s.agent = "build";
+      const pendingPerm = b.handlePermissionRequest(s, {
+        sessionId: "acp_procexit",
+        options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+        toolCall: { toolCallId: "call-procexit", kind: "edit", name: "edit", title: "Edit file", rawInput: {} },
+      });
+      expect(b.pendingPermissions.size).toBe(1);
+      expect(capturedId).not.toBe("");
+      s.bufferedBackgroundResults = ["background result"];
+      const proc = makeFakeAcpProc();
+      s.proc = proc;
+      b.activeProcs.add(proc);
+      b.handleProcExit(s, proc, 1, null, "", false);
+      expect(await pendingPerm).toEqual({ outcome: "cancelled" });
+      expect(syntheticCalls.some((call) => call?.sessionID === "ses_core_procexit" && call?.text === "[opencode-agy-client:batch-flush]")).toBe(true);
+      for (let i = 0; i < 20 && replies.length === 0; i += 1) await new Promise((resolve) => setTimeout(resolve, 1));
+      expect(replies).toEqual([{ sessionID: "ses_core_procexit", requestID: "req-owned", decision: "reject", message: "Antigravity stopped unexpectedly. Send your message again to continue." }]);
+    });
+  });
+
+  test("core: handleSessionForked cleans pendingForks after rejection without unhandled rejection", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      const message = reason instanceof Error ? reason.message : String(reason ?? "");
+      if (message.includes("store read failed")) unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      await withTempRegressionBridge("agy-core-fork-reject-", {}, { ...MOCK_OPTIONS }, async (bridge, root) => {
+        const b = bridge as unknown as Loose;
+        const proc = makeFakeAcpProc({ supportsForkSession: () => true });
+        b.sessions.set("ses_parent_reject", {
+          sessionID: "ses_parent_reject", cwd: root, agent: "build", lastActivityAt: Date.now(), lastError: null,
+          acpSessionId: "acp_parent_reject", proc, injectedAgentInstructions: "build",
+        });
+        const originalStoreGet = b.storeGet;
+        b.storeGet = async () => { throw new Error("store read failed"); };
+        try {
+          await expect(bridge.handleSessionForked("ses_child_reject", {
+            parentID: "ses_parent_reject", boundary: { type: "through", messageID: "msg_1" }, cwd: root,
+          })).rejects.toThrow("store read failed");
+        } finally {
+          b.storeGet = originalStoreGet;
+        }
+        expect(b.pendingForks.has("ses_child_reject")).toBe(false);
+        expect(b.pendingForks.size).toBe(0);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        expect(unhandled).toEqual([]);
+      });
+    } finally {
+      process.removeListener("unhandledRejection", onUnhandled);
+    }
+  });
+
+  test("core: resolveBinaryDiagnosticAsync returns cached diagnostic within TTL when resolver is not injected", async () => {
+    const diagnostic = { path: "/cached/bin/agy", error: null as string | null };
+    const diagSpy = spyOn(binaryModule, "resolveAgyBinaryDiagnosticAsync").mockResolvedValue(diagnostic);
+    try {
+      await withTempRegressionBridge("agy-core-binary-diag-cache-", {}, { ...MOCK_OPTIONS, resolveBinaryDiagnostic: undefined }, async (bridge) => {
+        const b = bridge as unknown as Loose;
+        const callsBefore = diagSpy.mock.calls.length;
+        expect(callsBefore).toBe(1);
+        const first = await b.resolveBinaryDiagnosticAsync();
+        const second = await b.resolveBinaryDiagnosticAsync();
+        expect(first).toEqual({ path: "/cached/bin/agy", error: null });
+        expect(second).toBe(first);
+        expect(diagSpy.mock.calls.length).toBe(callsBefore);
+      });
+    } finally {
+      diagSpy.mockRestore();
+    }
+  });
+
+  test("core: /btw skips forking the parent ACP session while sessionOpLock or cancelWaitLock is held", async () => {
+    for (const lockKind of ["none", "sessionOpLock", "cancelWaitLock"] as const) {
+      let forkCalls = 0, newSessionCalls = 0;
+      await withTempRegressionBridge(`agy-core-btw-lock-${lockKind}-`, {
+        session: { get: async ({ sessionID }: any) => ({ id: sessionID, location: { directory: "C:\\ws" } }) },
+      }, {
+        ...MOCK_OPTIONS,
+        createProc: (procOptions: any): any => {
+          const handlers: any = { onUpdate: procOptions.onUpdate };
+          return makeFakeAcpProc({
+            supportsForkSession: () => true,
+            forkSession: async () => { forkCalls += 1; return { sessionId: "acp_btw_forked", models: { currentModelId: "gemini-4-neon" } }; },
+            newSession: async () => { newSessionCalls += 1; return { sessionId: "acp_btw_new", models: { currentModelId: "gemini-4-neon" } }; },
+            prompt: async () => ({ stopReason: "end_turn" }),
+            rebindHandlers: (next: any) => Object.assign(handlers, next),
+          });
+        },
+      }, async (bridge, root) => {
+        const b = bridge as unknown as Loose;
+        const identity = `btw-lock-${lockKind}`;
+        b.resolveAuth = async () => ({ method: "oauth-personal", source: "connection", identity });
+        b.recordAuthIdentity(identity);
+        const sid = `ses_btw_lock_${lockKind}`;
+        const parent = b.getOrCreateSession(sid);
+        parent.cwd = root;
+        parent.acpSessionId = "acp_btw_parent";
+        if (lockKind === "sessionOpLock") parent.sessionOpLock = new Promise<void>(() => {});
+        else if (lockKind === "cancelWaitLock") parent.cancelWaitLock = new Promise<void>(() => {});
+        const summary = await runBtw(bridge, sid);
+        expect(summary.rawFinish).toBe("end_turn");
+        expect(forkCalls).toBe(lockKind === "none" ? 1 : 0);
+        expect(newSessionCalls).toBe(lockKind === "none" ? 0 : 1);
+      });
+    }
+  });
+
+  test("core: compactSession skips while preparingTurn or startLock is active", async () => {
+    for (const guard of ["preparingTurn", "startLock"] as const) {
+      const sid = `ses_compact_guard_${guard}`;
+      const storage = createReloadTestStorage();
+      await storage.set(`opencode-agy-client:session:${sid}`, `acp_${sid}`);
+      let spawnCount = 0, promptCount = 0;
+      await withTempRegressionBridge(`agy-core-compact-guard-${guard}-`, { storage }, {
+        ...MOCK_OPTIONS,
+        createProc: () => {
+          spawnCount += 1;
+          return makeFakeAcpProc({ prompt: async () => { promptCount += 1; return { stopReason: "end_turn" }; } });
+        },
+      }, async (bridge) => {
+        const b = bridge as unknown as Loose;
+        const s = b.getOrCreateSession(sid);
+        if (guard === "preparingTurn") s.preparingTurn = { cancelled: false };
+        else s.startLock = new Promise<void>(() => {});
+        const res = await bridge.compactSession(sid);
+        expect(res).toEqual({ compacted: false, summary: "" });
+        expect(spawnCount).toBe(0);
+        expect(promptCount).toBe(0);
+      });
+    }
+  });
+
+  test("core: failed session cancel clears active turn and retries drained batch flush", async () => {
+    const syntheticCalls: any[] = [];
+    await withTempRegressionBridge("agy-core-cancel-failed-", { session: { get: async () => ({}), synthetic: async (input: any) => { syntheticCalls.push(input); } } }, { ...MOCK_OPTIONS, batchFlushGraceMs: 0 }, async (bridge) => {
+      const b = bridge as unknown as Loose;
+      const sid = "ses_core_cancel_failed";
+      const s = b.getOrCreateSession(sid);
+      s.activeTurn = makeTestActiveTurn();
+      s.bufferedBackgroundResults = ["background result"];
+      const cleared: string[] = [], drained: string[] = [];
+      const origClear = b.clearActiveTurn.bind(b);
+      b.clearActiveTurn = (sess: any, t: any) => { cleared.push(t?.modelID); return origClear(sess, t); };
+      const origNotify = b.notifySubagentRunsDrained.bind(b);
+      b.notifySubagentRunsDrained = (id: string) => { drained.push(id); return origNotify(id); };
+      await bridge.handleInterrupt(sid, "Session execution failed");
+      expect(s.activeTurn).toBeUndefined();
+      expect(cleared).toEqual(["gemini-4-neon"]);
+      expect(drained).toEqual([sid]);
+      expect(s.pendingBatchFlush).toBe(true);
+      expect(syntheticCalls.some((call) => call?.sessionID === sid && call?.text === "[opencode-agy-client:batch-flush]")).toBe(true);
+    });
+  });
+
+  test("core: resolveBinaryDiagnosticSync handles async injected resolvers without unhandled rejections and caches results", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      const message = reason instanceof Error ? reason.message : String(reason ?? "");
+      if (message.includes("async diag reject")) unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      await withTempRegressionBridge("agy-core-binary-diag-async-reject-", {}, { ...MOCK_OPTIONS, resolveBinaryDiagnostic: () => Promise.reject(new Error("async diag reject")) }, async (bridge) => {
+        const b = bridge as unknown as Loose;
+        expect(b.resolveBinaryDiagnosticSync()).toEqual({ path: null, error: null });
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        expect(unhandled).toEqual([]);
+      });
+      const diagnostic = { path: "/async/bin/agy", error: null as string | null };
+      let calls = 0;
+      await withTempRegressionBridge("agy-core-binary-diag-async-resolve-", {}, {
+        ...MOCK_OPTIONS,
+        resolveBinaryDiagnostic: () => { calls += 1; return calls === 1 ? Promise.resolve(diagnostic) : new Promise<never>(() => {}); },
+      }, async (bridge) => {
+        const b = bridge as unknown as Loose;
+        expect(b.resolveBinaryDiagnosticSync()).toEqual({ path: null, error: null });
+        await Promise.resolve();
+        expect(b.resolveBinaryDiagnosticSync()).toEqual(diagnostic);
+      });
+    } finally {
+      process.removeListener("unhandledRejection", onUnhandled);
+    }
+  });
+
+  test("core: classifies mixed 403 auth failure as 401 while plain 403 stays permission_denied", () => {
+    const auth = toUpstreamApiCallError(new Error("403 Forbidden: invalid api key"));
+    expect(auth.statusCode).toBe(401);
+    expect(JSON.stringify(auth.responseBody)).toContain("authentication_error");
+    const forbidden = toUpstreamApiCallError(new Error("403 Forbidden"));
+    expect(forbidden.statusCode).toBe(403);
+    expect(JSON.stringify(forbidden.responseBody)).toContain("permission_denied");
+  });
+
+  test("core: filterSettledBackgroundPrompt keeps untouched messages and parts reference-equal without trimming whitespace", () => {
+    const textMsg = { role: "user", content: "  keep surrounding whitespace  " };
+    const part = { type: "text", text: "  keep part whitespace  " };
+    const imagePart = { type: "image", url: "file:///tmp/x.png" };
+    const arrayMsg = { role: "user", content: [part, imagePart] };
+    const assistantMsg = { role: "assistant", content: [{ type: "text", text: "reply" }, part] };
+    const untouched = [assistantMsg, textMsg, arrayMsg];
+    const noPrior = filterSettledBackgroundPrompt(untouched, undefined, undefined);
+    expect(noPrior.suppressTurn).toBe(false);
+    expect(noPrior.prompt).toBe(untouched);
+    const withPrior = filterSettledBackgroundPrompt(untouched, undefined, new Map([["ses_other:completed", 1]]));
+    expect(withPrior.suppressTurn).toBe(false);
+    expect(withPrior.prompt).toHaveLength(3);
+    expect(withPrior.prompt[0]).toBe(assistantMsg);
+    expect(withPrior.prompt[1]).toBe(textMsg);
+    expect(withPrior.prompt[1].content).toBe("  keep surrounding whitespace  ");
+    expect(withPrior.prompt[2]).toBe(arrayMsg);
+    expect(withPrior.prompt[2].content[0]).toBe(part);
+    expect(withPrior.prompt[2].content[1]).toBe(imagePart);
+    expect(part.text).toBe("  keep part whitespace  ");
   });
 });

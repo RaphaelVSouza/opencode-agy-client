@@ -10,6 +10,7 @@ import {
   createRuneHarness,
   findByKey,
   flushMicrotasks,
+  isPollDelayHandle,
   loadRuneHelpers,
   quotaEntry,
   rpcOutput,
@@ -122,7 +123,7 @@ describe("Rune helper units", () => {
       tui: { quotaIndicator: true, sidebar: false, commands: true },
       gui: { quotaPill: "off", commands: true },
       updates: { autoCheck: false },
-      codeMode: { enabled: false, mcpAllow: [" a ", "a", "b"], mcpDeny: ["c"] },
+      codeMode: { enabled: false, mcpAllow: [" a ", "a", "b"], mcpDeny: ["c"], mcpAllowlistOnly: false },
       skills: false,
       worktrees: true,
       quotaBridge: { enabled: false, port: 8123 },
@@ -147,7 +148,7 @@ describe("Rune helper units", () => {
       ),
     ).toEqual([
       { name: "fs", enabled: true, available: true, eligible: true, description: "local · connected" },
-      { name: "ghost", enabled: false, available: false, eligible: false, description: "Not in OpenCode MCP settings" },
+      { name: "ghost", enabled: false, available: false, eligible: false, description: "Not in OpenCode MCP settings (click to remove)" },
     ]);
     expect(helpers.toggleMcpServerAccess(["a", "b"], ["c"], "b", false, "codeMode")).toEqual({ allow: ["a"], deny: ["c", "b"] });
     expect(helpers.toggleMcpServerAccess(["a"], ["c"], "b", true, "codeMode")).toEqual({ allow: ["a", "b"], deny: ["c"] });
@@ -166,8 +167,8 @@ describe("Rune helper units", () => {
     const token = "k".repeat(32);
     expect(helpers.validateQuotaBridgeTokenInput(token)).toEqual({ ok: true, token });
     expect(helpers.validateQuotaBridgeTokenInput("short")).toEqual({ ok: false, message: "Quota bridge token must be at least 32 characters." });
-    expect(helpers.validateQuotaBridgeTokenInput(" " + token).message).toBe("Remove spaces at the start or end of the token.");
-    expect(helpers.validateQuotaBridgeTokenInput(null)).toEqual({ ok: false, message: "Quota bridge token must be at least 32 characters." });
+    expect(helpers.validateQuotaBridgeTokenInput(" " + token).message).toBe("Remove spaces or whitespace at the start or end of the token.");
+    expect(helpers.validateQuotaBridgeTokenInput(null)).toEqual({ ok: false, message: "Quota bridge token must be text, or leave empty to clear." });
     expect(helpers.describeQuotaBridgeToken({ configured: false, source: "none", readOnly: false })).toBe(
       "Using a temporary session token. Enter 32+ characters to set a fixed token.",
     );
@@ -470,7 +471,7 @@ describe("Rune helper units", () => {
       id: "quota",
       label: "Refresh quota",
       icon: "refresh",
-      detail: "updated",
+      detail: "Updated",
       tone: "success",
       keepOpen: true,
       kind: "action",
@@ -483,7 +484,7 @@ describe("Rune helper units", () => {
       id: "quota",
       label: "Refresh quota",
       icon: "refresh",
-      detail: "refreshing…",
+      detail: "Refreshing…",
       keepOpen: true,
       kind: "action",
       run: actions.showQuota,
@@ -517,7 +518,7 @@ describe("Rune helper units", () => {
       id: "quota",
       label: "Refresh quota",
       icon: "refresh",
-      detail: "refreshing…",
+      detail: "Refreshing…",
       keepOpen: true,
       kind: "action",
       run: actions.showQuota,
@@ -528,7 +529,7 @@ describe("Rune helper units", () => {
       id: "quota",
       label: "Refresh quota",
       icon: "refresh",
-      detail: "updated",
+      detail: "Updated",
       tone: "success",
       keepOpen: true,
       kind: "action",
@@ -660,6 +661,14 @@ async function boot(harness: RuneHarness) {
 
 async function bootWithSettings(settings: Record<string, any> = {}) {
   return bootQuotaHarness({ settings, routeSession: false });
+}
+
+function pollDelays(harness: RuneHarness) {
+  return harness.taskHandles.filter((handle) => isPollDelayHandle(handle));
+}
+
+function activePollDelays(harness: RuneHarness) {
+  return pollDelays(harness).filter((handle) => !handle.cancelled && !handle.fired);
 }
 
 function routeSession(harness: RuneHarness, id = "s2", overrides: Record<string, any> = {}) {
@@ -847,7 +856,7 @@ describe("Rune host runtime", () => {
     expect(allowAll.props).toMatchObject({ text: "Allow all servers" });
     allowAll.props.onPress();
     await flushMicrotasks();
-    expect(lastInput(bannerHarness, "updateSettings")).toEqual({ codeMode: { mcpAllow: [] } });
+    expect(lastInput(bannerHarness, "updateSettings")).toEqual({ codeMode: { mcpAllow: [], mcpAllowlistOnly: false } });
 
     const staleHarness = await bootWithSettings(custom);
     staleHarness.rpcHandlers.set("updateSettings", async () => rpcOutput(settingsPayload()));
@@ -856,19 +865,68 @@ describe("Rune host runtime", () => {
     expect(findByKey(staleTree, "agy-mcp-codeMode-blocked-ghost-remove")).toBeDefined();
     findByKey(staleTree, "agy-mcp-codeMode-ghost-remove").props.onPress();
     await flushMicrotasks();
-    expect(lastInput(staleHarness, "updateSettings")).toEqual({ codeMode: { mcpAllow: ["fs"], mcpDeny: ["blocked-ghost"] } });
+    expect(lastInput(staleHarness, "updateSettings")).toEqual({ codeMode: { mcpAllow: ["fs"], mcpDeny: ["blocked-ghost"], mcpAllowlistOnly: true } });
 
     const toggleHarness = await bootWithSettings(custom);
     toggleHarness.rpcHandlers.set("updateSettings", async () => rpcOutput(settingsPayload()));
     findByKey(toggleHarness.settingsPages[0].render(toggleHarness.view), "agy-mcp-codeMode-fs-switch").props.onChange({ checked: false });
     await flushMicrotasks();
-    expect(lastInput(toggleHarness, "updateSettings")).toEqual({ codeMode: { mcpAllow: ["ghost"], mcpDeny: ["blocked-ghost", "fs"] } });
+    expect(lastInput(toggleHarness, "updateSettings")).toEqual({ codeMode: { mcpAllow: ["ghost"], mcpDeny: ["blocked-ghost", "fs"], mcpAllowlistOnly: true } });
 
     // Without an explicit allowlist there is no banner row.
     const normalHarness = await bootWithSettings({ availableMcpServers: [fsServer] });
     const normalNodes = collectNodes(normalHarness.settingsPages[0].render(normalHarness.view));
     expect(normalNodes.some((node) => node.props?.id === "agy-codemode-allowlist")).toBe(false);
     expect(normalNodes.some((node) => node.props?.key === "agy-codemode-allow-all")).toBe(false);
+  });
+
+  test("removing the last allowed Code Mode server keeps the others off until Allow all servers", async () => {
+    let availableMcpServers = [mcpServer("fs"), mcpServer("gh")];
+    let codeMode: Record<string, any> = { enabled: true, mcpAllow: ["fs"], mcpDeny: [] };
+    const harness = await bootWithSettings({ availableMcpServers, effective: { codeMode } });
+    harness.rpcHandlers.set("updateSettings", async (input: any) => {
+      codeMode = { ...codeMode, ...input.codeMode };
+      return rpcOutput(settingsPayload({ availableMcpServers, effective: { codeMode } }));
+    });
+    const page = harness.settingsPages[0];
+    findByKey(page.render(harness.view), "agy-mcp-codeMode-fs-switch").props.onChange({ checked: false });
+    await flushMicrotasks();
+    expect(lastInput(harness, "updateSettings")).toEqual({ codeMode: { mcpAllow: [], mcpDeny: ["fs"], mcpAllowlistOnly: true } });
+
+    const emptied = page.render(harness.view);
+    expect(findByKey(emptied, "agy-mcp-codeMode-gh-switch").props.checked).toBe(false);
+    expect(collectNodes(emptied).some((node) => String(node.props?.key ?? "").includes("opencode-plugin-tools"))).toBe(false);
+    expect(collectNodes(emptied).some((node) => node.props?.id === "agy-codemode-allowlist")).toBe(true);
+
+    availableMcpServers = [...availableMcpServers, mcpServer("added-later")];
+    findByKey(emptied, "agy-mcp-codeMode-gh-switch").props.onChange({ checked: true });
+    await flushMicrotasks();
+    expect(lastInput(harness, "updateSettings")).toEqual({ codeMode: { mcpAllow: ["gh"], mcpDeny: ["fs"], mcpAllowlistOnly: true } });
+    const regrown = page.render(harness.view);
+    expect(findByKey(regrown, "agy-mcp-codeMode-gh-switch").props.checked).toBe(true);
+    expect(findByKey(regrown, "agy-mcp-codeMode-added-later-switch").props.checked).toBe(false);
+
+    findByKey(regrown, "agy-codemode-allow-all").props.onPress();
+    await flushMicrotasks();
+    const reopened = page.render(harness.view);
+    expect(findByKey(reopened, "agy-mcp-codeMode-added-later-switch").props.checked).toBe(true);
+    expect(collectNodes(reopened).some((node) => node.props?.id === "agy-codemode-allowlist")).toBe(false);
+  });
+
+  test("Code Mode allowlist banner persists after removing a stale-only entry with no known servers", async () => {
+    let codeMode: Record<string, any> = { enabled: true, mcpAllow: ["ghost"], mcpDeny: [] };
+    const harness = await bootWithSettings({ availableMcpServers: [], effective: { codeMode } });
+    harness.rpcHandlers.set("updateSettings", async (input: any) => {
+      codeMode = { ...codeMode, ...input.codeMode };
+      return rpcOutput(settingsPayload({ availableMcpServers: [], effective: { codeMode } }));
+    });
+    const page = harness.settingsPages[0];
+    findByKey(page.render(harness.view), "agy-mcp-codeMode-ghost-remove").props.onPress();
+    await flushMicrotasks();
+    expect(lastInput(harness, "updateSettings")).toEqual({ codeMode: { mcpAllow: [], mcpDeny: [], mcpAllowlistOnly: true } });
+    const ids = collectNodes(page.render(harness.view)).map((node) => node.props?.id);
+    expect(ids).toContain("agy-codemode-allowlist");
+    expect(ids).toContain("agy-codemode-mcp-empty");
   });
 
   test("settings select rows show dynamic descriptions for the effective value", async () => {
@@ -959,7 +1017,7 @@ describe("Rune host runtime", () => {
     portField.props.editor.SetText("70000");
     findByKey(page.render(harness.view), "agy-quota-bridge-port-save").props.onPress();
     await flushMicrotasks();
-    expect(harness.toasts.at(-1)).toEqual({ level: "error", args: ["Antigravity", "Enter a whole number from 1 to 65535, or leave empty for automatic."] });
+    expect(harness.toasts.at(-1)).toEqual({ level: "error", args: ["Antigravity Settings", "Enter a whole number from 1 to 65535, or leave empty (or 0) for automatic."] });
     expect(harness.rpcCalls.filter((call) => call.method === "updateSettings")).toHaveLength(0);
 
     portField.props.editor.SetText("8080");
@@ -978,7 +1036,7 @@ describe("Rune host runtime", () => {
     tokenField.props.editor.SetText("short");
     findByKey(page.render(harness.view), "agy-quota-bridge-token-save").props.onPress();
     await flushMicrotasks();
-    expect(harness.toasts.at(-1)).toEqual({ level: "error", args: ["Antigravity", "Quota bridge token must be at least 32 characters."] });
+    expect(harness.toasts.at(-1)).toEqual({ level: "error", args: ["Antigravity Settings", "Quota bridge token must be at least 32 characters."] });
 
     const token = "t".repeat(40);
     tokenField.props.editor.SetText(token);
@@ -1040,9 +1098,9 @@ describe("Rune host runtime", () => {
       collectNodes(tree)
         .filter((node) => node.type === "text")
         .map((node) => node.props.text);
-    const portMessage = "Enter a whole number from 1 to 65535, or leave empty for automatic.";
+    const portMessage = "Enter a whole number from 1 to 65535, or leave empty (or 0) for automatic.";
     const tokenShortMessage = "Quota bridge token must be at least 32 characters.";
-    const tokenWhitespaceMessage = "Remove spaces at the start or end of the token.";
+    const tokenWhitespaceMessage = "Remove spaces or whitespace at the start or end of the token.";
 
     expect(texts(page.render(harness.view))).not.toContain(portMessage);
     findByKey(page.render(harness.view), "agy-quota-bridge-port-field").props.editor.SetText("70000");
@@ -1081,12 +1139,12 @@ describe("Rune host runtime", () => {
     tokenField.props.editor.SetText(token);
     findByKey(page.render(harness.view), "agy-quota-bridge-token-save").props.onPress();
     await flushMicrotasks();
-    expect(harness.toasts.at(-1)).toEqual({ level: "error", args: ["Antigravity", "Settings storage is unavailable."] });
+    expect(harness.toasts.at(-1)).toEqual({ level: "error", args: ["Antigravity Settings", "Settings storage is unavailable."] });
     expect(tokenField.props.editor.Text()).toBe(token);
 
     findByKey(page.render(harness.view), "agy-quota-bridge-token-clear").props.onPress();
     await flushMicrotasks();
-    expect(harness.toasts.at(-1)).toEqual({ level: "error", args: ["Antigravity", "Settings storage is unavailable."] });
+    expect(harness.toasts.at(-1)).toEqual({ level: "error", args: ["Antigravity Settings", "Settings storage is unavailable."] });
     expect(tokenField.props.editor.Text()).toBe(token);
   });
 
@@ -1101,7 +1159,7 @@ describe("Rune host runtime", () => {
 
     emitState(harness, "cooldown");
     expect(harness.toasts).toHaveLength(toastCount + 1);
-    expect(harness.toasts.at(-1)).toEqual({ level: "info", args: ["Antigravity paused", "Antigravity quota is paused during cooldown."] });
+    expect(harness.toasts.at(-1)).toEqual({ level: "info", args: ["Antigravity paused", "Antigravity requests and quota checks are paused during cooldown."] });
     const blockedCalls = quotaCalls();
 
     emitState(harness, "cooldown", { untilMs: NOW + 30000 });
@@ -1111,11 +1169,11 @@ describe("Rune host runtime", () => {
     harness.emit("rpc.agy-client.state_changed", { kind: "none" });
     await flushMicrotasks();
     expect(harness.toasts).toHaveLength(toastCount + 2);
-    expect(harness.toasts.at(-1)).toEqual({ level: "success", args: ["Antigravity resumed", "Antigravity quota checks are active again."] });
+    expect(harness.toasts.at(-1)).toEqual({ level: "success", args: ["Antigravity resumed", "Antigravity requests and quota checks are active again."] });
     expect(quotaCalls()).toBe(blockedCalls + 1);
 
     emitState(harness, "tos_disabled");
-    expect(harness.toasts.at(-1)).toEqual({ level: "error", args: ["Antigravity paused", "Google disabled Antigravity on this account for a Terms of Service violation."] });
+    expect(harness.toasts.at(-1)).toEqual({ level: "error", args: ["Antigravity paused", "Google disabled Antigravity on this account for a Terms of Service violation. Switch accounts with /connect or check /agy-status."] });
     expect(quotaCalls()).toBe(blockedCalls + 1);
   });
 
@@ -1209,7 +1267,7 @@ describe("Rune host runtime", () => {
     expect(harness.popoverCloses).toEqual([]);
 
     const rowTexts = (menu: any) => collectNodes(findByKey(menu, "agy-pill-action-quota")).filter((n) => n.type === "text").map((n) => n.props.text);
-    expect(rowTexts(pill.renderMenu(harness.view, { sessionId: "s2" }))).toContain("refreshing…");
+    expect(rowTexts(pill.renderMenu(harness.view, { sessionId: "s2" }))).toContain("Refreshing…");
 
     resolveQuota?.({ entries: [quotaEntry(undefined, undefined, 60)], text: "" });
     await flushMicrotasks();
@@ -1217,7 +1275,7 @@ describe("Rune host runtime", () => {
     expect(harness.popoverCloses).toEqual([]);
     expect(pill.show({ sessionId: "s2" }).label).toBe("AGY 60%");
     expect("rows" in pill.show({ sessionId: "s2" })).toBe(false);
-    expect(rowTexts(pill.renderMenu(harness.view, { sessionId: "s2" }))).toContain("updated");
+    expect(rowTexts(pill.renderMenu(harness.view, { sessionId: "s2" }))).toContain("Updated");
 
     const feedbackHandle = (harness.taskHandles as any[]).slice(handlesBefore).find((handle) => typeof handle.run === "function" && handle.seconds === 2.5);
     expect(feedbackHandle).toBeDefined();
@@ -1252,13 +1310,14 @@ describe("Rune host runtime", () => {
     expect(pill.show({ sessionId: "s2" }).label).toBe("AGY 55%");
     const quotaNode = findByKey(pill.renderMenu(harness.view, { sessionId: "s2" }), "agy-pill-action-quota");
     const quotaTexts = collectNodes(quotaNode).filter((n) => n.type === "text");
-    expect(quotaTexts.some((n) => n.props.text === "updated" && n.props.color === "status-success")).toBe(true);
+    expect(quotaTexts.some((n) => n.props.text === "Updated" && n.props.color === "status-success")).toBe(true);
   });
 
   test("manual Refresh quota click during an active cooldown shows an info toast without issuing a quota RPC", async () => {
     const harness = await bootQuotaHarness();
 
     emitState(harness, "cooldown");
+    await flushMicrotasks();
     const quotaCallsBefore = harness.rpcCalls.filter((call) => call.method === "quota").length;
     const toastCountBefore = harness.toasts.length;
     const handlesBefore = harness.taskHandles.length;
@@ -1282,7 +1341,7 @@ describe("Rune host runtime", () => {
     findByKey(pill.renderMenu(harness.view, { sessionId: "s2" }), "agy-pill-action-quota").props.onPress();
     await flushMicrotasks();
     const activeTexts = collectNodes(findByKey(pill.renderMenu(harness.view, { sessionId: "s2" }), "agy-pill-action-quota")).filter((n) => n.type === "text");
-    expect(activeTexts.some((n) => n.props.text === "updated" && n.props.color === "status-success")).toBe(true);
+    expect(activeTexts.some((n) => n.props.text === "Updated" && n.props.color === "status-success")).toBe(true);
 
     const feedbackHandle = (harness.taskHandles as any[]).slice(handlesBefore).find((handle) => typeof handle.run === "function" && handle.seconds === 2.5);
     expect(feedbackHandle).toBeDefined();
@@ -1363,7 +1422,7 @@ describe("Rune host runtime", () => {
     percentRemaining = 40;
     harness.emit("rpc.agy-client.session_reset", { sessionID: "s2" });
     await flushMicrotasks();
-    expect(harness.toasts.at(-1)).toEqual({ level: "info", args: ["Antigravity", "Antigravity session reset."] });
+    expect(harness.toasts.at(-1)).toEqual({ level: "info", args: ["Antigravity", "Antigravity session refreshed. OpenCode keeps your chat history."] });
     expect(harness.rpcCalls.filter((call) => call.method === "quota").length).toBe(quotaCalls + 1);
     expect(pill.show({ sessionId: "s2" }).label).toBe("AGY 40%");
 
@@ -1380,7 +1439,7 @@ describe("Rune host runtime", () => {
 
     const statusTree = harness.dialogs[0].render(harness.view, { data: { markdown: "# Status" } });
     findByKey(statusTree, "agy-status-dialog-copy").props.onPress();
-    expect(harness.toasts.at(-1)).toEqual({ level: "error", args: ["Copied Antigravity status", "Clipboard unavailable."] });
+    expect(harness.toasts.at(-1)).toEqual({ level: "error", args: ["Copy failed", "Clipboard unavailable."] });
     expect(harness.toasts.some((toast) => toast.level === "info")).toBe(false);
     expect(harness.copied).toEqual([]);
   });
@@ -1398,7 +1457,7 @@ describe("Rune host runtime", () => {
       { method: "POST", path: "/api/plugin/check", body: { target: "opencode-agy-client" }, options: { timeout: 30 } },
     ]);
     expect(harness.toastShows).toHaveLength(1);
-    expect(harness.toastShows[0].spec).toMatchObject({ title: "Antigravity Update Available", description: "Update available for Antigravity plugin (current: 9.9.9).", variant: "default", duration: 10 });
+    expect(harness.toastShows[0].spec).toMatchObject({ title: "Antigravity Update Available", description: "Antigravity plugin update available (9.9.9).", variant: "default", duration: 10 });
     expect(harness.toastShows[0].spec.actions[0]).toMatchObject({ label: "Install update", variant: "primary" });
   });
 
@@ -1552,9 +1611,10 @@ describe("Rune host runtime", () => {
     await boot(harness);
 
     const count = (method: string) => harness.rpcCalls.filter((call) => call.method === method).length;
+    const activeHandles = () => harness.taskHandles.filter((handle) => !handle.cancelled && !handle.fired).length;
     const settingsBefore = count("getSettings");
     const quotaBefore = count("quota");
-    const handlesBefore = harness.taskHandles.length;
+    const handlesBefore = activeHandles();
 
     emitState(harness, "tos_disabled");
     harness.setConnected(false);
@@ -1563,7 +1623,7 @@ describe("Rune host runtime", () => {
 
     expect(count("getSettings")).toBe(settingsBefore + 1);
     expect(count("quota")).toBe(quotaBefore);
-    expect(harness.taskHandles).toHaveLength(handlesBefore);
+    expect(activeHandles()).toBe(handlesBefore);
     const toastsAfterTos = harness.toasts.length;
 
     emitState(harness, "cooldown");
@@ -1571,7 +1631,7 @@ describe("Rune host runtime", () => {
     await flushMicrotasks();
 
     expect(count("quota")).toBe(quotaBefore);
-    expect(harness.taskHandles).toHaveLength(handlesBefore);
+    expect(activeHandles()).toBe(handlesBefore);
     expect(harness.toasts).toHaveLength(toastsAfterTos);
 
     const inflight = createHarness();
@@ -1592,6 +1652,7 @@ describe("Rune host runtime", () => {
       untilMs: NOW + 45000,
       message: "Antigravity cooldown active.",
     });
+    await flushMicrotasks();
     const inflightHandles = inflight.taskHandles.length;
     deferred.reject?.({ type: "rpc.plugin", message: "RPC is unavailable: agy-client" });
     await flushMicrotasks();
@@ -1607,7 +1668,7 @@ describe("Rune host runtime", () => {
 
     expect(harness.toastShows).toHaveLength(1);
     const notice = harness.toastShows[0].spec;
-    expect(notice).toMatchObject({ title: "Antigravity Update Available", description: "Update available for Antigravity plugin (current: 9.9.9).", variant: "default", duration: 10 });
+    expect(notice).toMatchObject({ title: "Antigravity Update Available", description: "Antigravity plugin update available (9.9.9).", variant: "default", duration: 10 });
     expect(notice.actions).toHaveLength(1);
     expect(notice.actions[0]).toMatchObject({ label: "Install update", variant: "primary" });
 
@@ -1637,7 +1698,7 @@ describe("Rune host runtime", () => {
     expect(harness.toastShows).toHaveLength(1);
     expect(harness.toastShows[0].spec).toMatchObject({ title: "Updating Antigravity plugin", variant: "loading", persistent: true });
     expect(harness.toastShows[0].dismissed).toBe(true);
-    expect(harness.toasts.at(-1)).toEqual({ level: "error", args: ["Antigravity Updates", "Update failed. Check your plugin list and try again."] });
+    expect(harness.toasts.at(-1)).toEqual({ level: "error", args: ["Antigravity Updates", "Plugin update failed. Check your connection and plugin list, then try again."] });
   });
 
   test("plugin update checks pass the routed session directory", async () => {
@@ -1668,7 +1729,7 @@ describe("Rune host runtime", () => {
     expect(harness.requestCalls.map((call) => call.path)).toEqual(["/api/plugin", "/api/plugin/check"]);
     expect(harness.storeValue("update-prefs").lastCheckedAt).toBe(NOW);
     expect(harness.toastShows).toHaveLength(1);
-    expect(harness.toastShows[0].spec).toMatchObject({ title: "Antigravity Update Available", description: "Update available for Antigravity plugin (current: 9.9.9).", variant: "default", duration: 10 });
+    expect(harness.toastShows[0].spec).toMatchObject({ title: "Antigravity Update Available", description: "Antigravity plugin update available (9.9.9).", variant: "default", duration: 10 });
   });
 
   test("background auto-check failures stay silent while manual checks show an error toast", async () => {
@@ -1961,7 +2022,7 @@ describe("Rune host runtime", () => {
 
     const loadingQuotaAction = findByKey(pill.renderMenu(harness.view, { sessionId: "s2" }), "agy-pill-action-quota");
     const loadingQuotaTexts = collectNodes(loadingQuotaAction).filter((node) => node.type === "text");
-    expect(loadingQuotaTexts.map((node) => node.props.text)).toEqual(["Refresh quota", "refreshing…"]);
+    expect(loadingQuotaTexts.map((node) => node.props.text)).toEqual(["Refresh quota", "Refreshing…"]);
     expect(loadingQuotaTexts[1].props).toMatchObject({ size: 11, tabular: true, color: "text-weak" });
 
     resolveQuota?.(rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 82 }], text: "raw quota text" }));
@@ -1970,7 +2031,7 @@ describe("Rune host runtime", () => {
     expect(harness.dialogOpens.length).toBe(dialogOpensBefore);
     const settledQuotaAction = findByKey(pill.renderMenu(harness.view, { sessionId: "s2" }), "agy-pill-action-quota");
     const settledQuotaTexts = collectNodes(settledQuotaAction).filter((node) => node.type === "text");
-    expect(settledQuotaTexts.map((node) => node.props.text)).toEqual(["Refresh quota", "updated"]);
+    expect(settledQuotaTexts.map((node) => node.props.text)).toEqual(["Refresh quota", "Updated"]);
     expect(settledQuotaTexts[1].props).toMatchObject({ size: 11, tabular: true, color: "status-success" });
 
     findByKey(pill.renderMenu(harness.view, { sessionId: "s2" }), "agy-pill-action-refresh").props.onPress();
@@ -2378,8 +2439,8 @@ describe("Rune host runtime", () => {
 
   test("ctx.Disposing cancels task handles and disconnects all subscriptions", async () => {
     const harness = await bootWithSettings();
-    expect(harness.taskHandles).toHaveLength(2);
-    expect(harness.taskWaits).toEqual([300]);
+    expect(harness.taskHandles).toHaveLength(3);
+    expect(activePollDelays(harness).map((handle) => handle.seconds)).toEqual([300]);
 
     harness.dispose();
 
@@ -2409,6 +2470,15 @@ describe("Rune host runtime", () => {
 
   });
 
+  test("ctx.Disposing wakes a sleeping quota poll so the poll task exits", async () => {
+    const harness = await bootWithSettings();
+    expect(activePollDelays(harness).map((handle) => handle.seconds)).toEqual([300]);
+    expect(harness.taskSpawnsSettled()).toBe(0);
+    harness.dispose();
+    expect(pollDelays(harness).every((handle) => handle.cancelled)).toBe(true);
+    await flushMicrotasks();
+    expect(harness.taskSpawnsSettled()).toBe(1);
+  });
 
   test("commands read settingsChanged.Version() and quota pill reads settingsChanged and quotaChanged versions", async () => {
     const harness = await bootWithSettings();
@@ -2649,7 +2719,7 @@ describe("Rune host runtime", () => {
     expect(harness.notifications).toEqual([]);
 
     emitState(harness, "cooldown");
-    expect(harness.notifications).toEqual([{ id: "agy-client.block.server-a.cooldown", title: "Antigravity paused", body: "Antigravity quota is paused during cooldown.", sessionId: "s2", server: "server-a" }]);
+    expect(harness.notifications).toEqual([{ id: "agy-client.block.server-a.cooldown", title: "Antigravity paused", body: "Antigravity requests and quota checks are paused during cooldown.", sessionId: "s2", server: "server-a" }]);
     expect("variant" in harness.notifications[0]).toBe(false);
     expect("sound" in harness.notifications[0]).toBe(false);
 
@@ -2658,10 +2728,10 @@ describe("Rune host runtime", () => {
 
     harness.emit("rpc.agy-client.state_changed", { kind: "none" });
     await flushMicrotasks();
-    expect(harness.notifications.at(-1)).toEqual({ id: "agy-client.block.server-a.none", title: "Antigravity resumed", body: "Antigravity quota checks are active again.", sessionId: "s2", server: "server-a" });
+    expect(harness.notifications.at(-1)).toEqual({ id: "agy-client.block.server-a.none", title: "Antigravity resumed", body: "Antigravity requests and quota checks are active again.", sessionId: "s2", server: "server-a" });
 
     emitState(harness, "tos_disabled");
-    expect(harness.notifications.at(-1)).toEqual({ id: "agy-client.block.server-a.tos_disabled", title: "Antigravity paused", body: "Google disabled Antigravity on this account for a Terms of Service violation.", sessionId: "s2", server: "server-a", variant: "error" });
+    expect(harness.notifications.at(-1)).toEqual({ id: "agy-client.block.server-a.tos_disabled", title: "Antigravity paused", body: "Google disabled Antigravity on this account for a Terms of Service violation. Switch accounts with /connect or check /agy-status.", sessionId: "s2", server: "server-a", variant: "error" });
     expect("sound" in harness.notifications.at(-1)).toBe(false);
 
     harness.emit("rpc.agy-client.state_changed", { kind: "none" });
@@ -2670,7 +2740,7 @@ describe("Rune host runtime", () => {
     expect(autoCheck).toBeDefined();
     autoCheck.run();
     await flushMicrotasks();
-    expect(harness.notifications.at(-1)).toEqual({ id: "agy-client.update.9.9.9", title: "Antigravity Update Available", body: "Update available for Antigravity plugin (current: 9.9.9).", sessionId: "s2", server: "server-a" });
+    expect(harness.notifications.at(-1)).toEqual({ id: "agy-client.update.9.9.9", title: "Antigravity Update Available", body: "Antigravity plugin update available (9.9.9).", sessionId: "s2", server: "server-a" });
     expect("sound" in harness.notifications.at(-1)).toBe(false);
   });
 
@@ -2686,7 +2756,7 @@ describe("Rune host runtime", () => {
     autoCheck.run();
     await flushMicrotasks();
 
-    expect(harness.notifications).toEqual([{ id: "agy-client.update.9.9.9", title: "Antigravity Update Available", body: "Update available for Antigravity plugin (current: 9.9.9).", sessionId: "s2" }]);
+    expect(harness.notifications).toEqual([{ id: "agy-client.update.9.9.9", title: "Antigravity Update Available", body: "Antigravity plugin update available (9.9.9).", sessionId: "s2" }]);
     expect("server" in harness.notifications[0]).toBe(false);
     expect(harness.storeMemory("agy-quota-state-v1").quotaServerKey).toBe("server-a");
   });
@@ -3008,7 +3078,7 @@ describe("Rune host runtime", () => {
     expect(afterPort.forward).toBe(before.forward);
     expect(afterPort.bridge).not.toBe(before.bridge);
     expect(findByKey(treeAfterPort, "agy-quota-bridge-port-field").props.invalid).toBe(true);
-    expect(texts(treeAfterPort)).toContain("Enter a whole number from 1 to 65535, or leave empty for automatic.");
+    expect(texts(treeAfterPort)).toContain("Enter a whole number from 1 to 65535, or leave empty (or 0) for automatic.");
     expect(collectNodes(treeAfterPort).filter((node) => node.type === "settingsList").map((node) => node.props.title)).toEqual(SECTION_TITLES);
 
     const tokenField = findByKey(page.render(harness.view), "agy-quota-bridge-token-field");
@@ -3040,12 +3110,12 @@ describe("Rune host runtime", () => {
     await flushMicrotasks();
     expect(pending).toHaveLength(1);
     expect(quotaRpcCalls()).toBe(1);
-    expect(rowTexts()).toContain("refreshing…");
+    expect(rowTexts()).toContain("Refreshing…");
 
     pending[0]!.resolve(rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 60 }], text: "" }));
     await flushMicrotasks();
     expect(pill.show({ sessionId: "s2" }).label).toBe("AGY 60%");
-    expect(rowTexts()).toContain("updated");
+    expect(rowTexts()).toContain("Updated");
     expect(harness.popoverCloses).toEqual([]);
 
     clickQuota();
@@ -3332,28 +3402,36 @@ describe("Rune host runtime", () => {
       quota: () => { quotaCalls += 1; return { entries: [quotaEntry()], text: "" }; },
     });
     expect(quotaCalls).toBe(1);
-    expect(harness.taskWaits).toEqual([300]);
+    expect(activePollDelays(harness).map((handle) => handle.seconds)).toEqual([300]);
+    const firstTimer = activePollDelays(harness)[0]!;
 
-    // Active cooldown expiring in 65s: next wait is ~66s, no refresh while blocked.
+    // Active cooldown expiring in 65s: the prior timer is cancelled and replaced by ~66s, no refresh while blocked.
     harness.emit("rpc.agy-client.state_changed", { kind: "cooldown", untilMs: NOW + 65_000, message: "Antigravity cooldown active." }, "server-a");
+    await flushMicrotasks();
+    expect(firstTimer.cancelled).toBe(true);
+    expect(activePollDelays(harness).map((handle) => handle.seconds)).toEqual([66]);
+    expect(pollDelays(harness).filter((handle) => !handle.cancelled && !handle.fired)).toHaveLength(1);
     await harness.advancePoll();
     await flushMicrotasks();
     expect(quotaCalls).toBe(1);
-    expect(harness.taskWaits).toEqual([300, 66]);
+    expect(activePollDelays(harness).map((handle) => handle.seconds)).toEqual([66]);
 
     // After expiry the poll fires refreshQuota(false) and returns to the 300s interval.
     harness.setNow(NOW + 66_000);
     await harness.advancePoll();
     await flushMicrotasks();
     expect(quotaCalls).toBe(2);
-    expect(harness.taskWaits).toEqual([300, 66, 300]);
+    expect(activePollDelays(harness).map((handle) => handle.seconds)).toEqual([300]);
 
     // Long block (6h) keeps the 300s interval and suppresses refresh.
     harness.emit("rpc.agy-client.state_changed", { kind: "cooldown", untilMs: NOW + 66_000 + 6 * 60 * 60 * 1000, message: "Antigravity cooldown active." }, "server-a");
+    await flushMicrotasks();
+    expect(activePollDelays(harness).map((handle) => handle.seconds)).toEqual([300]);
     await harness.advancePoll();
     await flushMicrotasks();
     expect(quotaCalls).toBe(2);
-    expect(harness.taskWaits).toEqual([300, 66, 300, 300]);
+    expect(activePollDelays(harness).map((handle) => handle.seconds)).toEqual([300]);
+    expect(activePollDelays(harness)).toHaveLength(1);
 
     harness.dispose();
   });
@@ -4218,12 +4296,20 @@ describe("Rune runtime regressions", () => {
     expect(harness.dialogOpens.filter((dialog) => dialog.id === "quota")).toHaveLength(0);
   });
 
-  test("B38 cooldown arriving mid-wait re-arms the polling task.wait to the cooldown expiry", async () => {
+  test("B38 cooldown arriving mid-wait re-arms the polling timer to the cooldown expiry without accumulating waits", async () => {
     const harness = await bootQuotaHarness({ hostServices: true, serverKey: "server-a", routeSession: "s1" });
-    expect(harness.taskWaits).toEqual([300]);
+    expect(activePollDelays(harness).map((handle) => handle.seconds)).toEqual([300]);
+    const initialTimer = activePollDelays(harness)[0]!;
     harness.emit("rpc.agy-client.state_changed", { kind: "cooldown", untilMs: NOW + 65_000, message: COOLDOWN_MESSAGE }, "server-a");
     await flushMicrotasks();
-    expect(harness.taskWaits).toEqual([300, 66]);
+    expect(initialTimer.cancelled).toBe(true);
+    expect(activePollDelays(harness).map((handle) => handle.seconds)).toEqual([66]);
+    expect(pollDelays(harness)).toHaveLength(2);
+    harness.emit("rpc.agy-client.state_changed", { kind: "cooldown", untilMs: NOW + 70_000, message: COOLDOWN_MESSAGE }, "server-a");
+    await flushMicrotasks();
+    expect(activePollDelays(harness).map((handle) => handle.seconds)).toEqual([71]);
+    expect(pollDelays(harness).filter((handle) => !handle.cancelled && !handle.fired)).toHaveLength(1);
+    expect(pollDelays(harness)).toHaveLength(3);
     harness.dispose();
   });
 
@@ -4249,5 +4335,82 @@ describe("Rune runtime regressions", () => {
     expect(autoUpdate.cancelled).toBe(true);
     expect(harness.taskHandles.find((handle) => handle.kind === "spawn")?.cancelled).toBe(true);
     expect(harness.listenerCounts().total).toBe(0);
+  });
+
+  test("manual refresh suppresses duplicate session_reset toast within 2 seconds", async () => {
+    const harness = await bootQuotaHarness({ routeSession: "s2" });
+    await harness.commands.find((command) => command.id === "refresh").run();
+    await flushMicrotasks();
+    const afterManual = harness.toasts.length;
+    expect(harness.toasts.at(-1)).toMatchObject({ level: "success", args: ["Antigravity session refreshed", expect.any(String)] });
+    harness.emit("rpc.agy-client.session_reset", { sessionID: "s2" });
+    await flushMicrotasks();
+    expect(harness.toasts).toHaveLength(afterManual);
+  });
+
+  test("non-Error clipboard failure uses fallback message with Copy failed title", () => {
+    const toasts: Array<{ level: string; args: unknown[] }> = [];
+    const dialogs: Array<{ id: string; render: (view: any, props: any) => any }> = [];
+    const noopConn = () => ({ Connect: () => ({ Disconnect() {} }) });
+    const makeSig = () => ({ Version: () => 0, Fire: () => {} });
+    const services: Record<string, any> = {
+      Sessions: { Routed: () => undefined, Get: () => undefined, RoutedChanged: noopConn(), Changed: noopConn() },
+      Server: { IsLive: () => true, Connected: noopConn(), OnEvent: () => noopConn(), RpcAsync: async () => rpcOutput(settingsPayload()) },
+      Store: {
+        Value: (_k: string, initial: any) => { let v = initial; return { Get: () => v, Set: (n: any) => { v = n; } }; },
+        Memory: (_k: string, initial: any) => { let v = initial; return { Get: () => v, Set: (n: any) => { v = n; } }; },
+      },
+      System: { Now: () => NOW, UtcOffset: () => 0, CopyText: () => { throw "denied"; } },
+      Popover: { Close: () => {} },
+    };
+    const ctx = {
+      GetService: (name: string) => services[name],
+      services: {
+        Toast: {
+          Info: (...args: unknown[]) => { toasts.push({ level: "info", args }); },
+          Error: (...args: unknown[]) => { toasts.push({ level: "error", args }); },
+          Success: (...args: unknown[]) => { toasts.push({ level: "success", args }); },
+          Show: () => ({ Dismiss() {} }),
+        },
+        Dialog: { Open: () => {}, Close: () => {}, ConfirmAsync: async () => false },
+      },
+      CreateSignal: makeSig,
+      CreateEditor: (init: string) => { let t = init; return { Text: () => t, SetText: (n: string) => { t = n; }, Version: () => 0, Focused: () => false }; },
+      AddSettingsPage: () => {},
+      AddComposerPill: () => {},
+      AddCommand: () => {},
+      AddDialog: (spec: any) => { dialogs.push(spec); },
+      Disposing: noopConn(),
+    };
+    const node = (type: string, props: Record<string, unknown>, children: unknown[] = []) => ({ type, props, children });
+    const fakeUi = {
+      col: (props: Record<string, unknown>, children: unknown[] = []) => node("col", props, children),
+      row: (props: Record<string, unknown>, children: unknown[] = []) => node("row", props, children),
+      dialogHeader: (props: Record<string, unknown>) => node("dialogHeader", props),
+      markdown: (props: Record<string, unknown>) => node("markdown", props),
+      button: (props: Record<string, unknown>) => node("button", props),
+    };
+    const taskApi = { delay: () => ({ cancel() {} }), spawn: () => ({ cancel() {} }), wait: () => new Promise(() => {}) };
+    const mod: { exports: { setup?: (c: unknown) => void } } = { exports: {} };
+    const fakeRequire = (spec: string) => {
+      if (spec === "@opencode/plugin") return { defineWindow: (setup: (c: unknown) => void) => ({ setup }) };
+      if (spec === "@opencode/ui") return fakeUi;
+      if (spec === "./helpers.js") return helpers;
+      throw new Error(`unexpected require(${spec})`);
+    };
+    new Function("require", "module", "exports", "task", readFileSync(path.join(runeDir, "init.js"), "utf8"))(fakeRequire, mod, mod.exports, taskApi);
+    mod.exports.setup!(ctx);
+    const statusTree = dialogs[0]!.render({}, { data: { markdown: "# Status" } });
+    findByKey(statusTree, "agy-status-dialog-copy").props.onPress();
+    expect(toasts.at(-1)).toEqual({ level: "error", args: ["Copy failed", "Could not copy text to the clipboard."] });
+  });
+
+  test("buildComposerPillView shows Update failed on non-block error and keeps Updated clock during cooldown", () => {
+    const actions = { showStatus: () => {}, showVerboseStatus: () => {}, showQuota: () => {}, refreshSession: () => {} };
+    const base = { providerID: PROVIDER_ID, modelID: "gemini-2.5-pro", entries: [quotaEntry()], loading: false, nowMs: NOW, utcOffset: () => 0, quotaUpdatedAt: NOW, actions };
+    const failed = helpers.buildComposerPillView({ ...base, hasError: true, alert: "RPC timeout" });
+    expect(failed.rows.find((row: { id: string }) => row.id === "quota")).toMatchObject({ detail: "Update failed", tone: "danger" });
+    const paused = helpers.buildComposerPillView({ ...base, hasError: true, block: { kind: "cooldown", untilMs: NOW + 60_000, message: "Cooldown active." }, alert: "Cooldown active." });
+    expect(paused.rows.find((row: { id: string }) => row.id === "quota")).toMatchObject({ detail: "Updated 22:13", color: "text-weaker" });
   });
 });

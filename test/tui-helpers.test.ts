@@ -30,8 +30,8 @@ import {
   formatMcpListSummary,
   formatMcpServerDetail,
   formatQuotaBadge,
-  formatQuotaBridgePortStatus,
-  formatQuotaBridgeTokenStatus,
+  formatQuotaBridgePortFieldStatus,
+  formatQuotaBridgeTokenFieldStatus,
   formatQuotaDialogMessage,
   formatQuotaIndicatorLabel,
   extractHttpPluginErrorMessage,
@@ -49,7 +49,6 @@ import {
   parseQuotaUpdatedEventData,
   parseQuotaResponse,
   parseStatusResponse,
-  quotaLevel,
   parseSessionResetEvent,
   parseSettingsChangedEvent,
   parseSettingsSnapshot,
@@ -301,25 +300,26 @@ describe("structured RPC events and block state helpers", () => {
     expect(truncateText("123456789", 5)).toBe("1234…");
   });
 
-  test("quotaLevel applies pace-aware 3-tier thresholds against 5h and Weekly windows and falls back to static thresholds", () => {
+  test("describeQuotaPace level applies pace-aware 3-tier thresholds against 5h and Weekly windows and falls back to static thresholds", () => {
     const H = 60 * 60 * 1000;
     const D = 24 * H;
     const now = Date.UTC(2026, 0, 1);
-    expect(quotaLevel(12, makeQuotaEntry("Gemini 5h", 12, now + 15 * 60 * 1000), now)).toBe("ok");
-    expect(quotaLevel(50, makeQuotaEntry("Weekly", 50, now + 5 * D), now)).toBe("warn");
-    expect(quotaLevel(40, makeQuotaEntry("Weekly", 40, now + 6 * D), now)).toBe("low");
-    expect(quotaLevel(88, makeQuotaEntry("Weekly", 88, now + 6.9 * D), now)).toBe("ok");
-    expect(quotaLevel(0, makeQuotaEntry("Gemini 5h", 0, now + H), now)).toBe("low");
-    expect(quotaLevel(80, makeQuotaEntry("Gemini 5h", 80, now - 1000), now)).toBe("ok");
-    expect(quotaLevel(80, makeQuotaEntry("Gemini 5h", 80, now), now)).toBe("ok");
-    expect(quotaLevel(15, makeQuotaEntry("Weekly", 15), now)).toBe("low");
-    expect(quotaLevel(16, makeQuotaEntry("Weekly", 16), now)).toBe("warn");
-    expect(quotaLevel(35, makeQuotaEntry("Weekly", 35), now)).toBe("warn");
-    expect(quotaLevel(36, makeQuotaEntry("Weekly", 36), now)).toBe("ok");
-    expect(quotaLevel(10, makeQuotaEntry("Gemini 2.5 Pro", 10, now + 2 * H), now)).toBe("low");
-    expect(quotaLevel(25, makeQuotaEntry("Gemini 2.5 Pro", 25, now + 2 * H), now)).toBe("warn");
-    expect(quotaLevel(50, makeQuotaEntry("Gemini 2.5 Pro", 50, now + 2 * H), now)).toBe("ok");
-    expect(quotaLevel(50, undefined, now)).toBe("ok");
+    const level = (pct: number, entry?: QuotaEntryLike) => describeQuotaPace(pct, entry, now).level;
+    expect(level(12, makeQuotaEntry("Gemini 5h", 12, now + 15 * 60 * 1000))).toBe("ok");
+    expect(level(50, makeQuotaEntry("Weekly", 50, now + 5 * D))).toBe("warn");
+    expect(level(40, makeQuotaEntry("Weekly", 40, now + 6 * D))).toBe("low");
+    expect(level(88, makeQuotaEntry("Weekly", 88, now + 6.9 * D))).toBe("ok");
+    expect(level(0, makeQuotaEntry("Gemini 5h", 0, now + H))).toBe("low");
+    expect(level(80, makeQuotaEntry("Gemini 5h", 80, now - 1000))).toBe("ok");
+    expect(level(80, makeQuotaEntry("Gemini 5h", 80, now))).toBe("ok");
+    expect(level(15, makeQuotaEntry("Weekly", 15))).toBe("low");
+    expect(level(16, makeQuotaEntry("Weekly", 16))).toBe("warn");
+    expect(level(35, makeQuotaEntry("Weekly", 35))).toBe("warn");
+    expect(level(36, makeQuotaEntry("Weekly", 36))).toBe("ok");
+    expect(level(10, makeQuotaEntry("Gemini 2.5 Pro", 10, now + 2 * H))).toBe("low");
+    expect(level(25, makeQuotaEntry("Gemini 2.5 Pro", 25, now + 2 * H))).toBe("warn");
+    expect(level(50, makeQuotaEntry("Gemini 2.5 Pro", 50, now + 2 * H))).toBe("ok");
+    expect(level(50, undefined)).toBe("ok");
   });
 
   test("describeQuotaPace reports pace-aware and static assessments with summaries and tooltips", () => {
@@ -327,7 +327,7 @@ describe("structured RPC events and block state helpers", () => {
     const D = 24 * H;
     const now = Date.UTC(2026, 0, 1);
     expect(describeQuotaPace(90, makeQuotaEntry("Gemini 5h", 90, now + 2.5 * H), now)).toEqual({
-      level: "ok", mode: "pace", expectedPct: 50, delta: 40, summary: "normal pace (enough until reset)",
+      level: "ok", mode: "pace", expectedPct: 50, delta: 40, summary: "normal pace (enough until reset)", paceText: "enough until reset",
       tooltip: "Gemini 5h: 90% left, resets in 2h 30m (normal pace, enough until reset).",
     });
     const runway = describeQuotaPace(45, makeQuotaEntry("Gemini 5h", 45, now + 2.5 * H), now);
@@ -336,16 +336,19 @@ describe("structured RPC events and block state helpers", () => {
     expect(runway.expectedPct).toBe(50);
     expect(runway.delta).toBe(-5);
     expect(runway.summary).toBe("normal pace (~2h 3m left)");
+    expect(runway.paceText).toBe("~2h 3m left");
     expect(runway.tooltip).toBe("Gemini 5h: 45% left, resets in 2h 30m (normal pace, ~2h 3m left).");
     const behind = describeQuotaPace(50, makeQuotaEntry("Weekly", 50, now + 5 * D), now);
     expect(behind.level).toBe("warn");
     expect(behind.mode).toBe("pace");
     expect(behind.summary).toBe("fast pace (~2d 0h left)");
+    expect(behind.paceText).toBe("fast pace (~2d 0h left)");
     expect(behind.tooltip).toBe("Weekly: 50% left, resets in 5d 0h (fast pace, ~2d 0h left).");
     const critical = describeQuotaPace(40, makeQuotaEntry("Weekly", 40, now + 6 * D), now);
     expect(critical.level).toBe("low");
     expect(critical.mode).toBe("pace");
     expect(critical.summary).toBe("very fast pace (~16h 0m left)");
+    expect(critical.paceText).toBe("very fast pace (~16h 0m left)");
     expect(critical.tooltip).toBe("Weekly: 40% left, resets in 6d 0h (very fast pace, ~16h 0m left).");
     const early = describeQuotaPace(80, makeQuotaEntry("Gemini 5h", 80, now + 5 * H), now);
     expect(early.level).toBe("warn");
@@ -353,28 +356,29 @@ describe("structured RPC events and block state helpers", () => {
     expect(early.expectedPct).toBe(100);
     expect(early.delta).toBe(-20);
     expect(early.summary).toBe("fast pace (20% used early)");
+    expect(early.paceText).toBe("fast pace (20% used early)");
     expect(early.tooltip).toBe("Gemini 5h: 80% left, resets in 5h 0m (fast pace, 20% used early).");
     expect(describeQuotaPace(100, makeQuotaEntry("Gemini 5h", 100, now + 2.5 * H), now)).toEqual({
       level: "ok", mode: "pace", expectedPct: 50, delta: 50, summary: "", tooltip: "Gemini 5h: 100% left.",
     });
     expect(describeQuotaPace(0, makeQuotaEntry("Gemini 5h", 0, now + 2.5 * H), now)).toEqual({
-      level: "low", mode: "pace", expectedPct: 50, delta: -50, summary: "empty", tooltip: "Gemini 5h: 0% left, resets in 2h 30m.",
+      level: "low", mode: "pace", expectedPct: 50, delta: -50, summary: "empty", paceText: "empty", tooltip: "Gemini 5h: 0% left, resets in 2h 30m.",
     });
     expect(describeQuotaPace(80, makeQuotaEntry("Gemini 5h", 80, now - 1000), now)).toEqual({
-      level: "ok", mode: "pace", expectedPct: 0, delta: 80, summary: "resetting", tooltip: "Gemini 5h: 80% left, resetting now.",
+      level: "ok", mode: "pace", expectedPct: 0, delta: 80, summary: "resetting", paceText: "resetting", tooltip: "Gemini 5h: 80% left, resetting now.",
     });
     expect(describeQuotaPace(25, makeQuotaEntry("Gemini 2.5 Pro", 25, now + 2 * H), now)).toEqual({
-      level: "warn", mode: "static", summary: "low", tooltip: "Gemini 2.5 Pro: 25% left (low).",
+      level: "warn", mode: "static", summary: "low", paceText: "low", tooltip: "Gemini 2.5 Pro: 25% left (low).",
     });
     expect(describeQuotaPace(15, makeQuotaEntry("Gemini 2.5 Pro", 15), now)).toEqual({
-      level: "low", mode: "static", summary: "very low", tooltip: "Gemini 2.5 Pro: 15% left (very low).",
+      level: "low", mode: "static", summary: "very low", paceText: "very low", tooltip: "Gemini 2.5 Pro: 15% left (very low).",
     });
-    expect(describeQuotaPace(50, undefined, now)).toEqual({ level: "ok", mode: "static", summary: "good", tooltip: "Quota: 50% left (good)." });
+    expect(describeQuotaPace(50, undefined, now)).toEqual({ level: "ok", mode: "static", summary: "good", paceText: "good", tooltip: "Quota: 50% left (good)." });
     expect(describeQuotaPace(100, makeQuotaEntry("Gemini 2.5 Pro", 100), now)).toEqual({
       level: "ok", mode: "static", summary: "", tooltip: "Gemini 2.5 Pro: 100% left.",
     });
     expect(describeQuotaPace(0, makeQuotaEntry("Gemini 2.5 Pro", 0), now)).toEqual({
-      level: "low", mode: "static", summary: "empty", tooltip: "Gemini 2.5 Pro: 0% left.",
+      level: "low", mode: "static", summary: "empty", paceText: "empty", tooltip: "Gemini 2.5 Pro: 0% left.",
     });
   });
 
@@ -438,7 +442,7 @@ describe("structured RPC events and block state helpers", () => {
     const cleared = nextBlockAlertState({ block: tos, alert: tos.message }, { kind: "state_changed", block: { kind: "none" } }, now);
     expect(cleared).toEqual(expect.objectContaining({
       block: { kind: "none" }, alert: "", wasBlocked: true, isBlocked: false, resumed: true,
-      notice: { transition: "unblocked", title: "Antigravity resumed", message: "Antigravity quota checks are active again." },
+      notice: { transition: "unblocked", title: "Antigravity resumed", message: "Antigravity requests and quota checks are active again." },
     }));
   });
 
@@ -446,9 +450,9 @@ describe("structured RPC events and block state helpers", () => {
     const now = 1_700_000_000_000;
     const cooldown: AgyBlockState = { kind: "cooldown", untilMs: now + 60_000, message: "cooldown active" };
     const tos: AgyBlockState = { kind: "tos_disabled", message: "disabled for ToS" };
-    const blockedCooldown = { transition: "blocked", title: "Antigravity paused", message: "Antigravity quota is paused during cooldown." };
-    const blockedTos = { transition: "blocked", title: "Antigravity paused", message: "Google disabled Antigravity on this account for a Terms of Service violation." };
-    const unblocked = { transition: "unblocked", title: "Antigravity resumed", message: "Antigravity quota checks are active again." };
+    const blockedCooldown = { transition: "blocked", title: "Antigravity paused", message: "Antigravity requests and quota checks are paused during cooldown." };
+    const blockedTos = { transition: "blocked", title: "Antigravity paused", message: "Google disabled Antigravity on this account for a Terms of Service violation. Switch accounts with /connect or check /agy-status." };
+    const unblocked = { transition: "unblocked", title: "Antigravity resumed", message: "Antigravity requests and quota checks are active again." };
     expect(formatBlockTransitionNotice(undefined, { kind: "none" }, now)).toBeUndefined();
     expect(formatBlockTransitionNotice(undefined, cooldown, now)).toEqual(blockedCooldown);
     expect(formatBlockTransitionNotice(undefined, tos, now)).toEqual(blockedTos);
@@ -602,7 +606,7 @@ function makeSettingsSnapshot(overrides?: Partial<AgySettingsSnapshot>): AgySett
       tui: { quotaIndicator: "auto", sidebar: true, commands: true },
       gui: { quotaPill: "auto", commands: true },
       updates: { autoCheck: true },
-      codeMode: { enabled: true, mcpAllow: ["docs"], mcpDeny: [] },
+      codeMode: { enabled: true, mcpAllow: ["docs"], mcpDeny: [], mcpAllowlistOnly: false },
       skills: true,
       worktrees: true,
       quotaBridge: { enabled: true, port: 0 },
@@ -728,6 +732,22 @@ describe("TUI settings helpers", () => {
     expect(formatAuthMethodLabel("oauth-personal")).toBe("Google login (personal, Work, or Enterprise)");
   });
 
+  test("Code Mode MCP summary and picker honor allowlist mode with an empty list", () => {
+    const base = makeSettingsSnapshot();
+    const row = (codeMode: Partial<AgySettingsSnapshot["effective"]["codeMode"]>, patch: Partial<AgySettingsSnapshot> = {}) =>
+      buildSettingsMenuRows({ ...base, ...patch, effective: { ...base.effective, codeMode: { enabled: true, mcpAllow: [], mcpDeny: [], mcpAllowlistOnly: false, ...codeMode } } })
+        .find((item) => item.kind === "row" && item.id === "codeMode.mcpServers") as { value: string; overridden?: boolean };
+    expect(row({}).value).toStartWith("All connected");
+    expect(row({ mcpAllowlistOnly: true }).value).toStartWith("None");
+    expect(row({}, { availableMcpServers: [] }).value).toStartWith("All connected");
+    expect(row({ mcpAllowlistOnly: true, mcpDeny: ["docs"] }, { availableMcpServers: [] }).value).toStartWith("None");
+    expect(row({}, { overrides: {} }).overridden).toBe(false);
+    expect(row({}, { overrides: { codeMode: { mcpAllowlistOnly: false } } }).overridden).toBe(true);
+    const docs = buildMcpServerPickerItems(base.availableMcpServers, [], [], "codeMode", true).find((item) => item.name === "docs");
+    expect(docs?.enabled).toBe(false);
+    expect(docs?.detail).toContain("not included in your custom server list");
+  });
+
   test("MCP server picker includes discovered servers, eligibility notes, and stale configured entries", () => {
     const snap = makeSettingsSnapshot();
     const codeModeItems = buildMcpServerPickerItems(snap.availableMcpServers, ["docs", "legacy-mcp"], [], "codeMode");
@@ -783,47 +803,47 @@ describe("TUI settings helpers", () => {
   });
 
   test("formats masked quotaBridgeToken states, enforces readOnly env lock, and validates token input", () => {
-    const envLocked = formatQuotaBridgeTokenStatus({
+    const envLocked = formatQuotaBridgeTokenFieldStatus({
       configured: true,
       source: "env",
       readOnly: true,
       masked: "••••••••9999",
-    });
+    }, "tui");
     expect(envLocked.canEdit).toBe(false);
     expect(envLocked.canClear).toBe(false);
     expect(envLocked.valueText).toBe("••••••••9999 (read-only)");
     expect(envLocked.description).toContain("OPENCODE_AGY_QUOTA_BRIDGE_TOKEN");
 
-    const stored = formatQuotaBridgeTokenStatus({
+    const stored = formatQuotaBridgeTokenFieldStatus({
       configured: true,
       source: "storage",
       readOnly: false,
       masked: "••••••••abcd",
-    });
+    }, "tui");
     expect(stored.canEdit).toBe(true);
     expect(stored.canClear).toBe(true);
     expect(stored.valueText).toBe("••••••••abcd (saved)");
 
-    const none = formatQuotaBridgeTokenStatus({
+    const none = formatQuotaBridgeTokenFieldStatus({
       configured: false,
       source: "none",
       readOnly: false,
-    });
+    }, "tui");
     expect(none.canEdit).toBe(true);
     expect(none.canClear).toBe(false);
     expect(none.valueText).toBe("Temporary");
 
-    const autoPort = formatQuotaBridgePortStatus({ port: 0, source: "default", readOnly: false });
+    const autoPort = formatQuotaBridgePortFieldStatus({ port: 0, source: "default", readOnly: false }, "tui");
     expect(autoPort.canEdit).toBe(true);
     expect(autoPort.valueText).toBe("Automatic");
     expect(autoPort.description).toContain("automatic localhost port");
 
-    const storedPort = formatQuotaBridgePortStatus({ port: 47921, source: "storage", readOnly: false });
+    const storedPort = formatQuotaBridgePortFieldStatus({ port: 47921, source: "storage", readOnly: false }, "tui");
     expect(storedPort.canEdit).toBe(true);
     expect(storedPort.valueText).toBe("47921 (saved)");
     expect(storedPort.description).toContain("Using a saved port");
 
-    const envPort = formatQuotaBridgePortStatus({ port: 47922, source: "env", readOnly: true });
+    const envPort = formatQuotaBridgePortFieldStatus({ port: 47922, source: "env", readOnly: true }, "tui");
     expect(envPort.canEdit).toBe(false);
     expect(envPort.valueText).toBe("47922 (read-only)");
     expect(envPort.description).toContain("OPENCODE_AGY_QUOTA_BRIDGE_PORT");
@@ -838,7 +858,7 @@ describe("TUI settings helpers", () => {
     for (const nonDecimalPort of ["0x10", "1e3", "+80"]) {
       expect(validateQuotaBridgePortInput(nonDecimalPort)).toEqual({
         ok: false,
-        message: "Enter a whole number from 1 to 65535, or leave empty for automatic.",
+        message: "Enter a whole number from 1 to 65535, or leave empty (or 0) for automatic.",
       });
     }
 
@@ -853,11 +873,11 @@ describe("TUI settings helpers", () => {
     });
     expect(validateQuotaBridgeTokenInput(`  ${validSecret}  `)).toEqual({
       ok: false,
-      message: "Remove spaces at the start or end of the token.",
+      message: "Remove spaces or whitespace at the start or end of the token.",
     });
     expect(validateQuotaBridgeTokenInput(" ".repeat(QUOTA_BRIDGE_TOKEN_MIN_LENGTH))).toEqual({
       ok: false,
-      message: "Remove spaces at the start or end of the token.",
+      message: "Remove spaces or whitespace at the start or end of the token.",
     });
 
     expect(
@@ -878,8 +898,8 @@ describe("TUI settings helpers", () => {
   });
 
   test("formatSettingsError falls back safely for invalid_input and storage_failed without a message", () => {
-    expect(formatSettingsError({ data: { code: "invalid_input" } })).toBe("Invalid setting value.");
-    expect(formatSettingsError({ data: { code: "storage_failed" } })).toBe("Failed to save Antigravity settings.");
+    expect(formatSettingsError({ data: { code: "invalid_input" } })).toBe("Invalid setting value. Check the field format and try again.");
+    expect(formatSettingsError({ data: { code: "storage_failed" } })).toBe("Could not save Antigravity settings. Check that the OpenCode server is running and try again.");
   });
 
   test("parseSettingsSnapshot defaults mcpForward.enabled to the built-in default when the section is absent", () => {
@@ -1085,6 +1105,12 @@ describe("TUI settings helpers", () => {
     expect(hasAnySettingsOverride(snapWithTokenOverride.overrides)).toBe(true);
     const overrideRows = buildSettingsMenuRows(snapWithTokenOverride);
     expect(overrideRows.some((item) => item.kind === "row" && item.id === "quotaBridge.token.clear")).toBe(true);
+    const tokenRow = overrideRows.find((item) => item.kind === "row" && item.id === "quotaBridge.token");
+    expect(tokenRow).toMatchObject({
+      value: "••••••••5678 (saved)",
+      overridden: true,
+      description: "Using a saved token. Press Enter to replace it (32+ characters) or clear it below.",
+    });
     // A stored port override renders editable and counts as an override
     const snapWithPortOverride = makeSettingsSnapshot({
       overrides: { quotaBridge: { port: 47921 } },
@@ -1280,7 +1306,7 @@ propTest(
     expect(dialog).not.toContain("NaN");
     expect(dialog).not.toContain("Infinity");
     if (validCount === 0) {
-      expect(dialog).toBe(fallbackText.trim() || "No Antigravity quota data available.");
+      expect(dialog).toBe(fallbackText.trim() || "No Antigravity quota data available. Run /agy-status to verify your sign-in.");
     } else {
       const lines = dialog.split("\n");
       expect(lines).toHaveLength(validCount);
@@ -1443,7 +1469,8 @@ describe("buildComposerTopBanner", () => {
     expect(banner?.text).toContain("Line one");
     expect(banner?.text).not.toContain("\n");
     expect(banner!.text.length).toBeLessThanOrEqual(160);
-    expect(banner!.text.endsWith("…")).toBe(true);
+    expect(banner!.text).toContain("…");
+    expect(banner!.text.endsWith(" Click for status.")).toBe(true);
   });
 });
 
@@ -1660,7 +1687,7 @@ describe("TUI options and sidebar formatting", () => {
     expect(formatRpcError({ data: { message: "quota paused" } })).toBe("quota paused");
     expect(formatRpcError({ message: "direct error" })).toBe("direct error");
     expect(formatRpcError("raw text")).toBe("raw text");
-    expect(formatRpcError(null)).toBe("Antigravity request failed.");
+    expect(formatRpcError(null)).toBe("Antigravity request failed. Check that the OpenCode server is running and try again.");
   });
 });
 
@@ -1775,7 +1802,7 @@ propTest(
       entries: gen.array(pbtValidQuotaEntryGen, { minLength: 0, maxLength: 4 }),
     }),
     ({ summary, markdown, block, text, entries }) => {
-      const expectedSummary = typeof summary === "string" && summary.trim() ? summary.trim() : "No Antigravity status summary returned.";
+      const expectedSummary = typeof summary === "string" && summary.trim() ? summary.trim() : "Antigravity did not return a status summary. Run /agy-status again or check the OpenCode server.";
       const statusInput: Record<string, unknown> = { summary, ...(markdown !== undefined ? { markdown } : {}), ...(block !== undefined ? { block } : {}) };
       const expectedStatus: Record<string, unknown> = { summary: expectedSummary };
       if (typeof markdown === "string" && markdown.trim()) expectedStatus.markdown = markdown;
@@ -1912,7 +1939,7 @@ propTest(
     } else if (/^\d+$/.test(trimmed) && Number.isInteger(Number(trimmed)) && Number(trimmed) >= 1 && Number(trimmed) <= 65_535) {
       expect(result).toEqual({ ok: true, port: Number(trimmed) });
     } else {
-      expect(result).toEqual({ ok: false, message: "Enter a whole number from 1 to 65535, or leave empty for automatic." });
+      expect(result).toEqual({ ok: false, message: "Enter a whole number from 1 to 65535, or leave empty (or 0) for automatic." });
     }
   }).example(["0"]).example(["007"]).example(["65536"]).example([" 42 "]),
 );
@@ -1933,7 +1960,7 @@ propTest(
   property(pbtTokenInputGen, (raw) => {
     const result = validateQuotaBridgeTokenInput(raw);
     if (raw !== raw.trim()) {
-      expect(result).toEqual({ ok: false, message: "Remove spaces at the start or end of the token." });
+      expect(result).toEqual({ ok: false, message: "Remove spaces or whitespace at the start or end of the token." });
     } else if (raw.length >= QUOTA_BRIDGE_TOKEN_MIN_LENGTH) {
       expect(result).toEqual({ ok: true, token: raw });
     } else {
@@ -2013,7 +2040,7 @@ describe("shared pure UI state helpers", () => {
 
   test("RUNE_SETTINGS_CONTROL_ROWS omits TUI-only fields while TUI controls stay intact", () => {
     expect(RUNE_SETTINGS_CONTROL_ROWS.length).toBeGreaterThan(0);
-    const tuiOnlyKeys = ["keywords", "searchDesc", "rowId", "overridden", "formatTuiValue", "tuiLabel"];
+    const tuiOnlyKeys = ["searchDesc", "rowId", "overridden", "formatTuiValue", "tuiLabel"];
     for (const row of RUNE_SETTINGS_CONTROL_ROWS) {
       for (const key of tuiOnlyKeys) expect(key in row).toBe(false);
       const tuiSpec = AGY_SETTINGS_CONTROL_ROWS.find((c) => c.id === row.id);
@@ -2024,7 +2051,7 @@ describe("shared pure UI state helpers", () => {
   });
 
   test("validateQuotaBridgeTokenInput handles unknown non-string values and extractHttpPluginErrorMessage unwraps payloads", () => {
-    const msg = `Quota bridge token must be at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters.`;
+    const msg = "Quota bridge token must be text, or leave empty to clear.";
     for (const bad of [undefined, null, 123, {}, []]) expect(validateQuotaBridgeTokenInput(bad)).toEqual({ ok: false, message: msg });
     expect(extractHttpPluginErrorMessage({ json: { message: "json msg", data: { message: "nested" } }, text: "text msg", error: "err" })).toBe("json msg");
     expect(extractHttpPluginErrorMessage({ json: { data: { message: "nested" } }, text: "text msg" })).toBe("nested");
@@ -2108,8 +2135,8 @@ describe("shared pure UI state helpers", () => {
   const b40SidebarCases: Array<[string, string, AgyBlockState | undefined, ReturnType<typeof formatSidebarAlert>]> = [
     ["empty rawAlert with tos_disabled block", "", { kind: "tos_disabled" }, { level: "low", text: TOS_DISABLED_MESSAGE }],
     ["whitespace rawAlert with tos_disabled block", "  \n ", { kind: "tos_disabled" }, { level: "low", text: TOS_DISABLED_MESSAGE }],
-    ["empty rawAlert with active cooldown block", "", { kind: "cooldown", untilMs: b40Now + 60_000 }, { level: "warn", text: "Antigravity cooldown active." }],
-    ["whitespace rawAlert with active cooldown block", " \t ", { kind: "cooldown", untilMs: b40Now + 60_000 }, { level: "warn", text: "Antigravity cooldown active." }],
+    ["empty rawAlert with active cooldown block", "", { kind: "cooldown", untilMs: b40Now + 60_000 }, { level: "warn", text: "Antigravity cooldown is active. Open /agy-status for remaining time." }],
+    ["whitespace rawAlert with active cooldown block", " \t ", { kind: "cooldown", untilMs: b40Now + 60_000 }, { level: "warn", text: "Antigravity cooldown is active. Open /agy-status for remaining time." }],
     ["empty rawAlert without block", "", undefined, undefined],
   ];
   test.each(b40SidebarCases)("B40 formatSidebarAlert: %s", (_name, rawAlert, block, expected) => {

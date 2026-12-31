@@ -1,12 +1,13 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import { gen, property } from "@anomaly/tear/pbt";
 import { propTest } from "@anomaly/tear/pbt/bun";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { CodeModeHost, isTransientMcpError, summarizeProcessStderr, type CodeModeLiveToolEvent } from "../src/code-mode-host.js";
+import { CodeModeHost, isTransientMcpError, splitToolWords, summarizeProcessStderr, type CodeModeLiveToolEvent } from "../src/code-mode-host.js";
 import {
   CODE_MODE_BACKGROUND_TIMEOUT_MS,
   CODE_MODE_MAX_OUTPUT_BYTES,
@@ -973,7 +974,7 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       const activeJobId = active.result.jobId as string;
       const crossActive = await runWait(s2, { jobId: activeJobId });
       expect(crossActive.ok).toBe(false);
-      expect(String(crossActive.error)).toContain(`Code Mode background job not found: ${activeJobId}`);
+      expect(String(crossActive.error)).toContain(`Code Mode background job not found: ${activeJobId} (unknown, expired, already claimed, or from another session)`);
       expect((s.host as any).activeJobs.has(activeJobId)).toBe(true);
       const cleaned = await runCancel(s1, activeJobId);
       expect(cleaned.ok).toBe(true);
@@ -984,7 +985,7 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect((s.host as any).completedJobs.get(completedJobId)?.sessionID).toBe("s1");
       const crossCompleted = await runWait(s2, { jobId: completedJobId });
       expect(crossCompleted.ok).toBe(false);
-      expect(String(crossCompleted.error)).toContain(`Code Mode background job not found: ${completedJobId}`);
+      expect(String(crossCompleted.error)).toContain(`Code Mode background job not found: ${completedJobId} (unknown, expired, already claimed, or from another session)`);
       const own = await runWait(s1, { jobId: completedJobId });
       expect(own.ok).toBe(true);
       expect(own.result).toEqual({ status: "completed", jobId: completedJobId, output: { result: { crossCompleted: true } }, alreadyNotified: true });
@@ -1414,7 +1415,7 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
           .handleProxiedCall(cap, { server: "regenum", tool: "empty_enum_lookup", args: { query: "q", mode: value } }, Date.now() + 5_000)
           .catch((e: unknown) => e);
         expect(err).toBeInstanceOf(TypeError);
-        expect(String((err as Error).message)).toContain("Invalid argument mode: expected never (empty enum)");
+        expect(String((err as Error).message)).toContain("Invalid argument mode: no values are allowed (empty enum)");
         expect(String((err as Error).message)).toContain("Expected input:");
       }
       expect(executed.length).toBe(0);
@@ -2007,7 +2008,9 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect(Array.isArray(await search({ query: "opencode.models" }))).toBe(true);
       expect(await search({ query: "opencode.models" })).toEqual([expect.objectContaining({ server: "opencode", tool: "models" })]);
       expect(await search({ query: "tools.opencode.models" })).toEqual([expect.objectContaining({ server: "opencode", tool: "models" })]);
+      expect(await search({ query: "tools.opencode.models", offset: 1 })).toEqual([]);
       expect(await search({ query: "tools.fetch" })).toEqual([expect.objectContaining({ server: "builtin", tool: "fetch" })]);
+      expect(await search({ query: "tools.fetch", offset: 1 })).toEqual([]);
       expect(await search({ query: "builtin.fetch" })).toEqual([expect.objectContaining({ server: "builtin", tool: "fetch" })]);
       expect((await search({ query: "fetch", namespace: "builtin" })).map((item) => item.tool)).toEqual(["fetch", "webfetch"]);
       expect(await search({ query: "tools.read" })).toEqual([expect.objectContaining({ server: "builtin", tool: "read" })]);
@@ -2243,6 +2246,8 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
     ["http 503 text", new Error("HTTP 503 Service Unavailable"), true],
     ["http 501 text", new Error("HTTP 501 Not Implemented"), false],
     ["aborted", new Error("MCP request fake.tools/list was aborted"), false],
+    ["wrapped spawn ENOENT", new Error("fake process error: spawn missing-server ENOENT"), false],
+    ["wrapped spawn EACCES", new Error("fake process error: spawn blocked-server EACCES"), false],
   ];
   test.each(transientErrorCases)("isTransientMcpError handles %s", (_label, error, expected) => {
     expect(isTransientMcpError(error)).toBe(expected);
@@ -2443,7 +2448,7 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       const errRes = format(oversized);
       expect(errRes.isError).toBe(true);
       expect(JSON.parse(String(errRes.content[0].text))).toEqual({
-        error: `Code Mode result exceeds the ${CODE_MODE_MAX_OUTPUT_BYTES}-byte output limit`,
+        error: `Code Mode result exceeds the ${CODE_MODE_MAX_OUTPUT_BYTES}-byte output limit (filter or summarize in JS)`,
       });
 
       const secretRes = (host as any).formatToolResult({ msg: "token sk-abcdefghijklmnop" }, false, ["sk-abcdefghijklmnop"]);
@@ -2788,10 +2793,10 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect(virtual1.map((t: any) => t.name)).toContain("models");
       expect(virtual1.map((t: any) => t.name)).not.toContain("websearch");
       const instruction1 = hostAny.getMemoizedInstructionBlock();
-      const instructionCache1 = hostAny.instructionBlockCache;
-      expect(instructionCache1).toBeDefined();
+      const derivedCache1 = hostAny.derivedCatalogCache;
+      expect(derivedCache1).toBeDefined();
       expect(hostAny.getMemoizedInstructionBlock()).toBe(instruction1);
-      expect(hostAny.instructionBlockCache).toBe(instructionCache1);
+      expect(hostAny.derivedCatalogCache).toBe(derivedCache1);
       expect(def1.description).toContain("Proxied OpenCode MCP namespaces: reg");
       expect(def1.description).toContain("non-read-only OpenCode MCP tools require permission");
       expect(def1.description).not.toContain("Proxied read-only MCP namespaces");
@@ -3119,7 +3124,7 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       const timerErr = await hostAny.runInWorker(cap, "setTimeout(() => {}, 1); return 1;", new AbortController().signal).catch((e: unknown) => e);
       expect(timerErr).toBeInstanceOf(Error);
       const timerPayload = hostAny.buildExecutionErrorPayload(timerErr);
-      expect(timerPayload.suggestions).toContain("No timers (setTimeout/setInterval) exist in Code Mode; use tool wait_for/timeout options or return immediately.");
+      expect(timerPayload.suggestions).toContain("No timers (setTimeout/setInterval/setImmediate/clearTimeout/clearInterval) exist in Code Mode; use tool timeoutMs options or return immediately.");
       expect(timerPayload.failedCall).toBeUndefined();
   }));
 
@@ -3182,13 +3187,16 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect(host.getProxiedMcpNames()).toEqual(["browser", "rune"]);
       await expect(
         hostAny.handleProxiedSearch({ namespace: "darkline" }, Date.now() + 5_000),
-      ).rejects.toThrow("Unknown or disallowed MCP server: darkline");
+      ).rejects.toThrow('MCP server "darkline" is not allowed by Code Mode policy');
 
       host.updateOptions({ enabled: true, mcpAllow: ["other"] });
       expect(host.getProxiedMcpNames()).toEqual([]);
       await expect(
         hostAny.handleProxiedSearch({ namespace: "darkline" }, Date.now() + 5_000),
-      ).rejects.toThrow("Unknown or disallowed MCP server: darkline");
+      ).rejects.toThrow('MCP server "darkline" is not allowed by Code Mode policy');
+      await expect(
+        hostAny.handleProxiedSearch({ namespace: "nonexistent_srv" }, Date.now() + 5_000),
+      ).rejects.toThrow('Unknown MCP server "nonexistent_srv" (call search() to list available servers)');
     }, { cwd, ctx: { tool: { list: async () => registeredTools } } });
   });
 
@@ -3305,7 +3313,7 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
 
       // Reserved dotted namespaces are blocked from search and direct tool invocation.
       for (const blocked of ["opencode.session", "code.internal", "builtin.internal"]) {
-        await expect(hostAny.handleProxiedSearch({ namespace: blocked }, Date.now() + 5_000)).rejects.toThrow(`Unknown or disallowed MCP server: ${blocked}`);
+        await expect(hostAny.handleProxiedSearch({ namespace: blocked }, Date.now() + 5_000)).rejects.toThrow(`MCP server "${blocked}" is not allowed by Code Mode policy`);
       }
       const allSearch = await hostAny.handleProxiedSearch({}, Date.now() + 5_000);
       expect(allSearch.some((item: any) => String(item.server).startsWith("opencode.") || String(item.server).startsWith("code.") || String(item.server).startsWith("builtin."))).toBe(false);
@@ -3356,6 +3364,27 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       tool: { list: async () => registeredTools },
       permission: { assert: async (input: any) => { permissionCalls.push(input); } },
     }, isReadOnlySession: () => readOnlySession });
+  });
+
+  test("toolSubPrefix filters stdio and cached catalog search results", async () => {
+    const cwd = process.cwd();
+    const entries: Array<readonly [string, any]> = [["browser", { type: "local", enabled: true, command: [process.execPath, "-e", "0"] }]];
+    await withHost(async (host) => {
+      // SAFETY: test stubs private stdio client connection and inspects cached search results.
+      const hostAny = host as any;
+      const deadline = Date.now() + 5_000;
+      const tools = [
+        { name: "tabs.open", description: "Open a tab", inputSchema: { type: "object", properties: {} } },
+        { name: "files.list", description: "List files", inputSchema: { type: "object", properties: {} } },
+      ];
+      hostAny.getOrConnectProxiedClient = async () => ({ tools, ensureToolsFresh: async () => {} });
+      const live = await hostAny.handleProxiedSearch({ server: "browser.tabs" }, deadline) as Array<Record<string, any>>;
+      expect(live.map((item) => ({ server: item.server, tool: item.tool }))).toEqual([{ server: "browser", tool: "tabs.open" }]);
+      hostAny.getOrConnectProxiedClient = async () => { throw new Error("offline"); };
+      const cached = await hostAny.handleProxiedSearch({ server: "browser.files" }, deadline) as Array<Record<string, any>>;
+      expect(cached.map((item) => ({ server: item.server, tool: item.tool }))).toEqual([{ server: "browser", tool: "files.list" }]);
+      expect(cached[0]!.stale).toBe(true);
+    }, { cwd, options: { enabled: true, mcpAllow: ["browser"] }, servers: () => entries, ctx: { tool: { list: async () => [] } } });
   });
 });
 
@@ -3478,9 +3507,9 @@ describe("Code Mode host perf caches", () => {
         },
       },
       provider: { list: async () => { providerCalls += 1; return { data: [{ id: "p1", name: "Provider One" }] }; } },
-      reference: { list: async () => { referenceCalls += 1; return { data: [{ name: "docs", path: "docs", description: "Docs" }] }; } },
+      reference: { list: async () => { referenceCalls += 1; return { data: [{ name: "docs", path: "docs", description: "Docs" }, { name: "hidden-docs", path: "hidden", description: "Hidden Docs", hidden: true }] }; } },
       skill: { list: async () => { skillCalls += 1; return { data: [{ id: "s1", name: "Skill One", description: "Skill" }] }; } },
-      agent: { list: async () => { agentCalls += 1; return { data: [{ id: "build", name: "Build", mode: "primary" }] }; } },
+      agent: { list: async () => { agentCalls += 1; return { data: [{ id: "build", name: "Build", mode: "primary" }, { id: "hidden-build", name: "Hidden Build", mode: "subagent", hidden: true }] }; } },
     };
     return withHost(async (host) => {
       const hostAny = host as any;
@@ -3501,16 +3530,26 @@ describe("Code Mode host perf caches", () => {
       await hostAny.executeOpenCodeSkills(cwd, {});
       await hostAny.executeOpenCodeSkills(cwd, {});
       expect(skillCalls).toBe(1);
-      await hostAny.executeOpenCodeReferences(cwd, {});
-      await hostAny.executeOpenCodeReferences(cwd, {});
+      const defaultRefs = await hostAny.executeOpenCodeReferences(cwd, {});
+      const explicitRefs = await hostAny.executeOpenCodeReferences(cwd, { includeHidden: false });
+      expect(defaultRefs).toEqual({ references: [{ name: "docs", path: "docs", description: "Docs" }] });
+      expect(explicitRefs).toEqual(defaultRefs);
+      const allRefs = await hostAny.executeOpenCodeReferences(cwd, { includeHidden: true });
+      expect(allRefs).toEqual({ references: [
+        { name: "docs", path: "docs", description: "Docs" },
+        { name: "hidden-docs", path: "hidden", description: "Hidden Docs" },
+      ] });
       expect(referenceCalls).toBe(1);
-      await hostAny.executeOpenCodeReferences(cwd, { includeHidden: true });
-      expect(referenceCalls).toBe(2);
-      await hostAny.executeOpenCodeAgents(cwd, {});
-      await hostAny.executeOpenCodeAgents(cwd, {});
+      const defaultAgents = await hostAny.executeOpenCodeAgents(cwd, {});
+      const explicitAgents = await hostAny.executeOpenCodeAgents(cwd, { includeHidden: false });
+      expect(defaultAgents).toEqual({ agents: [{ id: "build", name: "Build", mode: "primary" }] });
+      expect(explicitAgents).toEqual(defaultAgents);
+      const allAgents = await hostAny.executeOpenCodeAgents(cwd, { includeHidden: true });
+      expect(allAgents).toEqual({ agents: [
+        { id: "build", name: "Build", mode: "primary" },
+        { id: "hidden-build", name: "Hidden Build", mode: "subagent" },
+      ] });
       expect(agentCalls).toBe(1);
-      await hostAny.executeOpenCodeAgents(cwd, { includeHidden: true });
-      expect(agentCalls).toBe(2);
       hostAny.invalidateProxiedToolList();
       await hostAny.executeOpenCodeSkills(cwd, {});
       expect(skillCalls).toBe(1);
@@ -3522,7 +3561,7 @@ describe("Code Mode host perf caches", () => {
       await hostAny.executeOpenCodeModels(cwd, {});
       expect(modelCalls).toBe(4);
       await hostAny.executeOpenCodeAgents(cwd, {});
-      expect(agentCalls).toBe(3);
+      expect(agentCalls).toBe(2);
     }, { cwd, ctx });
   });
 
@@ -4598,7 +4637,7 @@ describe("Code Mode v2 worker DX, fetch, search, and telemetry", () => {
         expect(description).toContain("offset?");
         expect(description).toContain('format?: "markdown" | "text" | "raw" | "json"');
         expect(description).toContain('sortBy?: "path" | "mtime" | "none"');
-        expect(description).toContain("No timers (setTimeout), eval, or Node globals; use tool wait_for/timeout options.");
+        expect(description).toContain("No timers (setTimeout), eval, or Node globals; use tool timeoutMs options.");
       }, { cwd: root });
     });
   });
@@ -4739,8 +4778,8 @@ describe("Code Mode MCP lifecycle, transforms, and LocalConfig options", () => {
 
       expect(() => resolveValidatedProxiedMcpCwd("assets")).toThrow(/must be an absolute path/i);
       expect(() => resolveValidatedProxiedMcpCwd(`${validDir}\0bad`)).toThrow(/null bytes/i);
-      expect(() => resolveValidatedProxiedMcpCwd(sensitiveDir)).toThrow(/Refusing sensitive MCP server cwd/i);
-      expect(() => resolveValidatedProxiedMcpCwd(gitDir)).toThrow(/Refusing sensitive MCP server cwd/i);
+      expect(() => resolveValidatedProxiedMcpCwd(sensitiveDir)).toThrow(/Refusing sensitive MCP server working directory/i);
+      expect(() => resolveValidatedProxiedMcpCwd(gitDir)).toThrow(/Refusing sensitive MCP server working directory/i);
       expect(() => resolveValidatedProxiedMcpCwd(path.join(root, "missing"))).toThrow(/does not exist/i);
       expect(() => resolveValidatedProxiedMcpCwd(filePath)).toThrow(/not a directory/i);
     });
@@ -4871,7 +4910,7 @@ if (msg.method === "tools/call") {
 
         const badCwd = await executeRpc(server!, `return await search({ server: "bad-cwd" });`);
         expect(badCwd.result.isError).toBe(true);
-        expect(JSON.parse(badCwd.result.content[0].text).error).toContain("Refusing sensitive MCP server cwd");
+        expect(JSON.parse(badCwd.result.content[0].text).error).toContain("Refusing sensitive MCP server working directory");
         expect(host.getDiagnostics().connectedMcps).not.toContain("bad-cwd");
       }, { cwd: root, options: { enabled: true, mcpAllow: ["slow-cat", "slow-exec", "bad-cwd"] }, servers: () => [
         ["slow-cat", { type: "local", command: [process.execPath, slowServerScript, "slow-catalog"], timeout: { startup: 10_000, catalog: 1_000 } }],
@@ -5028,10 +5067,10 @@ describe("Code Mode v2 OpenCode MCP bridging and read-only tools.opencode.*", ()
         expect(ghostServer).toBeDefined();
         const ghostSearch = await executeRpc(ghostServer!, `return await search({ server: "ghost" });`);
         expect(ghostSearch.result.isError).toBe(true);
-        expect(JSON.parse(ghostSearch.result.content[0].text).error).toContain('Remote MCP server "ghost" is not connected or has no registered tools in OpenCode');
+        expect(JSON.parse(ghostSearch.result.content[0].text).error).toContain('Remote MCP server "ghost" is not connected or exposes no tools in OpenCode');
         const ghostCall = await executeRpc(ghostServer!, `return await tools.ghost.get_thing({});`);
         expect(ghostCall.result.isError).toBe(true);
-        expect(JSON.parse(ghostCall.result.content[0].text).error).toContain('Remote MCP server "ghost" is not connected or has no registered tools in OpenCode');
+        expect(JSON.parse(ghostCall.result.content[0].text).error).toContain('Remote MCP server "ghost" is not connected or exposes no tools in OpenCode');
         expect(unconnectedHost.getDiagnostics().connectedMcps).toEqual([]);
       }, { cwd: root, options: { enabled: true, mcpAllow: ["ghost"] }, servers: () => [["ghost", { type: "remote", url: "https://ghost.example.com/mcp" }]] });
     });
@@ -5333,7 +5372,7 @@ describe("Code Mode v2 OpenCode MCP bridging and read-only tools.opencode.*", ()
         });
         expect(out.refsHidden.references.map((item: any) => item.name)).toEqual(["docs", "hidden-ref"]);
         expect(out.refsHidden.references[1].source).toEqual({ type: "git", repository: "https://example.com/repo.git", branch: "main" });
-        expect(referenceCalls).toEqual([{ location: { directory: dir } }, { location: { directory: dir } }]);
+        expect(referenceCalls).toEqual([{ location: { directory: dir } }]);
 
         expect(out.skills).toEqual({
           skills: [
@@ -5370,7 +5409,7 @@ describe("Code Mode v2 OpenCode MCP bridging and read-only tools.opencode.*", ()
         expect(JSON.stringify(out.agentsHidden)).not.toContain("Bearer");
         expect(JSON.stringify(out.agentsHidden)).not.toContain("permissions");
         expect(JSON.stringify(out.agentsHidden)).not.toContain("request");
-        expect(agentCalls).toEqual([{ location: { directory: dir } }, { location: { directory: dir } }]);
+        expect(agentCalls).toEqual([{ location: { directory: dir } }]);
 
         const cap = (host as any).server.capabilities.get("sess-opencode");
         const callOpenCode = (tool: string, args: unknown) =>
@@ -5710,7 +5749,7 @@ propTest(
       expect(out).toContain("val");
     } else {
       expect(out.length).toBe(65_536);
-      expect(out).toMatch(/\n\.\.\.\[truncated \d+ chars by agy-client at 65536 chars\]\.\.\.\n/);
+      expect(out).toMatch(/\n\.\.\.\[truncated \d+ chars at 65536-char limit\]\.\.\.\n/);
       expect(out.startsWith("value ")).toBe(true);
       expect(out.endsWith("x".repeat(32))).toBe(true);
     }
@@ -5946,7 +5985,7 @@ describe("LoopbackMcpHttpServer in-flight request cancellation", () => {
 
       const getRes = await fetch(s1!.url, { method: "GET", headers: { Authorization: s1Auth } });
       expect(getRes.status).toBe(405);
-      expect(await getRes.json()).toEqual({});
+      expect(await getRes.json()).toEqual({ error: "Method not allowed" });
 
       const delRes = await fetch(s1!.url, { method: "DELETE", headers: { Authorization: s1Auth } });
       expect(delRes.status).toBe(200);
@@ -6342,8 +6381,8 @@ if (msg.method === "tools/list") {
       ],
     }, true);
     expect(rawRunning).toContain("Completed calls:\n- read (completed, 4ms)");
-    expect(rawRunning).toContain("Aborted calls:\n- fetch (aborted)");
-    expect(rawRunning).not.toContain("(running)");
+    expect(rawRunning).toContain("Running calls:\n- fetch (running)");
+    expect(rawRunning).not.toContain("Aborted calls:");
   }));
 });
 
@@ -6474,7 +6513,7 @@ describe("CodeModeHost Round 2 perf and reliability invariants", () => {
       expect(boundaryRpCalls).toBe(2);
       expect(boundaryStatCalls).toBe(2);
 
-      await expect(call(path.join(cwd, "package.json"))).rejects.toThrow("outside its boundary directory");
+      await expect(call(path.join(cwd, "package.json"))).rejects.toThrow("outside its approved directory");
       expect(permInputs.filter((p) => p.action === "read")).toHaveLength(3);
     } finally {
       rpHolder[rpKey] = origRp;
@@ -6506,6 +6545,24 @@ describe("CodeModeHost Round 2 perf and reliability invariants", () => {
       expect(found.some((i) => i.server === "connected" && i.tool === "conn_tool")).toBe(true);
       for (let i = 0; i < 8; i += 1) expect(found.some((item) => item.server === `s${i}`)).toBe(true);
     }, { cwd, options: { enabled: true, mcpAllow: names }, servers: () => entries, ctx: { tool: { list: async () => [] } } });
+  });
+
+  test("search() marks cached fallback results stale when a filtered stdio server is unreachable", async () => {
+    const cwd = process.cwd();
+    const serverEntries: Array<readonly [string, any]> = [["offline", { type: "local", enabled: true, command: [process.execPath, "-e", "0"] }]];
+    await withHost(async (host) => {
+      // SAFETY: test stubs private stdio connect and seeds the catalog cache.
+      const hostAny = host as any;
+      hostAny.cacheProxiedCatalog(hostAny.resolveMcpTargets().find((t: any) => t.name === "offline"), [
+        { name: "cached_tool", description: "cached tool", inputSchema: { type: "object", properties: { q: { type: "string" } } } },
+      ]);
+      hostAny.getOrConnectProxiedClient = async () => { throw new Error("offline"); };
+      const deadline = Date.now() + 5_000;
+      const compact = await hostAny.handleProxiedSearch({ server: "offline" }, deadline) as Array<Record<string, any>>;
+      expect(compact).toEqual([expect.objectContaining({ server: "offline", tool: "cached_tool", stale: true })]);
+      const full = await hostAny.handleProxiedSearch({ server: "offline", includeSchema: true }, deadline) as Array<Record<string, any>>;
+      expect(full).toEqual([expect.objectContaining({ server: "offline", tool: "cached_tool", stale: true, inputSchema: expect.any(Object) })]);
+    }, { cwd, options: { enabled: true, mcpAllow: ["offline"] }, servers: () => serverEntries, ctx: { tool: { list: async () => [] } } });
   });
 
   test("registered namespaces with safe non-alphanumeric characters match raw tool namespace and sub-namespaces", async () => {
@@ -6740,6 +6797,17 @@ describe("namespace-less OpenCode plugin tools", () => {
     expect(resolveCodeModeMcpTargets([], { enabled: true, mcpAllow: ["darkline"] }, registeredNamespaces)).toEqual([
       { type: "registered", name: "darkline" },
     ]);
+  });
+
+  test("resolveCodeModeMcpTargets blocks every target when mcpAllowlistOnly is set with an empty mcpAllow", () => {
+    const entries = [["docs", { type: "local", command: ["node", "srv.js"] }], ["added-later", { type: "remote", url: "https://later.example.com/mcp" }]] as any;
+    const namespaces = [CODE_MODE_PLUGIN_TOOL_TARGET, "darkline"];
+    const names = (options: Record<string, unknown>) => resolveCodeModeMcpTargets(entries, { enabled: true, ...options }, namespaces).map((target) => target.name).sort();
+    expect(names({ mcpAllow: [], mcpAllowlistOnly: true })).toEqual([]);
+    expect(names({ mcpAllow: ["docs"], mcpAllowlistOnly: true })).toEqual(["docs"]);
+    expect(names({ mcpAllow: ["docs"], mcpAllowlistOnly: false })).toEqual(["docs"]);
+    expect(names({ mcpAllow: [], mcpAllowlistOnly: false })).toEqual(names({}));
+    expect(names({})).toEqual(["added-later", "darkline", "docs", CODE_MODE_PLUGIN_TOOL_TARGET].sort());
   });
 
   test("Bug 8: getOrConnectProxiedClient rejoins or closes raced clients without leaking orphans", () => withScenarioHost(async (s) => {
@@ -7493,5 +7561,89 @@ describe("Bugs B34-B35 regressions", () => {
       expect((error as Error).message).toContain("unavailable");
       expect(queryCalls).toBe(0);
     }, { ctx });
+  });
+
+  test("read-only search skips stdio annotation probe when tool filter excludes unannotated non-read-only tools", () => {
+    const handlers = [
+      makeOpenCodeTool("ping_read", { namespace: "fake", annotations: { readOnlyHint: true } }),
+      makeOpenCodeTool("mutate_records", { namespace: "fake" }),
+    ];
+    return withHost(async (host) => {
+      // SAFETY: test stubs private stdio annotation probe and inspects search results.
+      const hostAny = host as any;
+      let probeCalls = 0;
+      hostAny.ensureStdioToolAnnotations = async () => { probeCalls += 1; return false; };
+      const deadline = Date.now() + 10_000;
+      const filtered = await hostAny.handleProxiedSearch({ server: "fake", tool: "ping_read" }, deadline, undefined, undefined, true);
+      expect(probeCalls).toBe(0);
+      expect(filtered.map((item: any) => item.tool)).toEqual(["ping_read"]);
+      const prefixed = await hostAny.handleProxiedSearch({ server: "fake.other", tool: "mutate" }, deadline, undefined, undefined, true);
+      expect(probeCalls).toBe(0);
+      expect(prefixed).toEqual([]);
+    }, {
+      options: { enabled: true, mcpAllow: ["fake"] },
+      servers: () => [["fake", { type: "local", enabled: true, command: [process.execPath, "-e", FAKE_MCP_INLINE] }]],
+      ctx: { tool: { list: async () => handlers } },
+    });
+  });
+
+  test("non-ASCII tool descriptions split into linear unique word tokens and search ranking preserves weight order", () => {
+    const words = ["café", "naïve", "résumé", "über", "élan", "façade"];
+    const punctuation = [",", ";", "!", "?", ".", ":"];
+    const tokens = splitToolWords(words.map((word, index) => `${word}${punctuation[index]}`).join(" "));
+    expect(tokens).toEqual(words);
+    expect(new Set(tokens).size).toBe(tokens.length);
+    const manyWords = Array.from({ length: 400 }, (_, index) => `wörd${index}`);
+    const manyTokens = splitToolWords(manyWords.join(", "));
+    expect(manyTokens.length).toBe(manyWords.length);
+    expect(new Set(manyTokens).size).toBe(manyWords.length);
+
+    const handlers: any[] = [
+      makeRegisteredTool("alpha_tool", { description: "Helper for 日本語、テスト。 説明" }),
+      makeRegisteredTool("beta_tool", { description: "alpha helper 日本語、テスト。 説明" }),
+      makeRegisteredTool("gamma_tool", { description: "Other helper", input: { type: "object", properties: { alpha_param: { type: "string" } } } }),
+    ];
+    return withBridgedHost(async (host) => {
+      // SAFETY: test inspects private search ranking.
+      const hostAny = host as any;
+      const search = async (input: Record<string, unknown>) => hostAny.handleProxiedSearch(input, Date.now() + 10_000) as Promise<Array<Record<string, any>>>;
+      const ranked = await search({ query: "alpha", server: "reg" });
+      expect(ranked.map((item) => item.tool).slice(0, 3)).toEqual(["alpha_tool", "beta_tool", "gamma_tool"]);
+      const unicode = await search({ query: "日本語", server: "reg" });
+      expect(unicode.map((item) => item.tool)).toEqual(expect.arrayContaining(["alpha_tool", "beta_tool"]));
+    }, () => handlers);
+  });
+
+  test("onChildError and onChildExit scrub run secrets from worker errors and stderr summaries", async () => {
+    const secret = "tok_custom_run_secret_987654";
+    await withHost(async (host, cwd) => {
+      const server = await host.buildMcpServer("sess-secret-scrub", cwd);
+      expect(server).toBeDefined();
+      // SAFETY: test overrides private worker hooks to simulate child error and stderr exit deterministically.
+      const hostAny = host as any;
+      const cap = hostAny.server.capabilities.get("sess-secret-scrub");
+      const origSpawn = hostAny.spawnWorkerProcess.bind(host);
+      hostAny.takeWarmWorker = () => undefined;
+      hostAny.scheduleWarmWorker = () => {};
+
+      hostAny.spawnWorkerProcess = (nodeBinary: string, workspaceRoot: string) => {
+        const child = origSpawn(nodeBinary, workspaceRoot);
+        queueMicrotask(() => child.emit("error", new Error(`worker failed with ${secret}`)));
+        return child;
+      };
+      const childErr = await hostAny.runInWorker(cap, "return 1;", new AbortController().signal).catch((e: unknown) => e);
+      expect(childErr).toBeInstanceOf(Error);
+      expect((childErr as Error).message).toContain("Code Mode worker error:");
+      expect((childErr as Error).message).not.toContain(secret);
+      expect((childErr as Error).message).toContain("[REDACTED]");
+
+      hostAny.spawnWorkerProcess = (nodeBinary: string) =>
+        spawn(nodeBinary, ["-e", `console.error("fatal ${secret}"); setTimeout(() => process.exit(2), 20);`], { windowsHide: true, shell: false, stdio: ["pipe", "pipe", "pipe"] });
+      const exitErr = await hostAny.runInWorker(cap, "return 1;", new AbortController().signal).catch((e: unknown) => e);
+      expect(exitErr).toBeInstanceOf(Error);
+      expect((exitErr as Error).message).toContain("Code Mode worker exited without a result (code=2");
+      expect((exitErr as Error).message).not.toContain(secret);
+      expect((exitErr as Error).message).toContain("[REDACTED]");
+    }, { options: { enabled: true, mcpAllow: ["sec"] }, servers: () => [["sec", { type: "local", enabled: true, command: [process.execPath, "-e", "0"], environment: { API_TOKEN: secret } }]] });
   });
 });

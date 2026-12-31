@@ -4,6 +4,10 @@ export const AGY_RPC_ID = "agy-client" as const;
 /** Minimum length accepted for a user-supplied Quota Bridge token. */
 export const QUOTA_BRIDGE_TOKEN_MIN_LENGTH = 32;
 
+/** Environment variable overrides for the Quota Bridge port and token. */
+export const QUOTA_BRIDGE_PORT_ENV = "OPENCODE_AGY_QUOTA_BRIDGE_PORT";
+export const QUOTA_BRIDGE_TOKEN_ENV = "OPENCODE_AGY_QUOTA_BRIDGE_TOKEN";
+
 export const AUTH_METHODS = ["", "oauth-personal", "gemini-api-key", "agent-platform"] as const;
 export const SETTINGS_ERROR_CODES = ["token_env_locked", "invalid_token", "port_env_locked", "invalid_port", "invalid_auth_method", "invalid_input", "storage_failed"] as const;
 export const MCP_TYPES = ["local", "remote", "unknown"] as const;
