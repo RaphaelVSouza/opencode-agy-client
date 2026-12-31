@@ -160,16 +160,8 @@ export function makeGate(kind: string): Gate {
 }
 
 export async function callMcpRpc(url: string, token: string, method: string, params?: unknown) {
-  const res = await fetch(url, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-    },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
-  });
-  const text = await res.text();
-  return { status: res.status, body: text ? JSON.parse(text) : undefined };
+  const { status, body } = await postJsonRpc(url, { method, params, token: token || undefined });
+  return { status, body };
 }
 
 export function isMcpSessionActive(
@@ -283,36 +275,27 @@ export async function runMcpBuildServerAction<SID extends string>(options: {
   readonly onSuccess: (server: { readonly url: string }, token: string, tokenHash: Buffer) => void;
 }): Promise<McpBuildServerReply<SID>> {
   const internal = options.getInternal();
+  const makeReply = (disposedAtEnd: boolean) => ({
+    op: "buildServer" as const,
+    sid: options.sid,
+    ok: false,
+    disposedAtStart: options.disposedAtStart,
+    disposedAtEnd,
+    reused: false,
+    expectedReuse: options.expectedReuse,
+    oldTokenStatus: null as number | "err" | null,
+    rotated: false,
+  });
   let server;
   try {
     server = await options.build();
   } catch (error) {
     options.onThrow(error);
-    return {
-      op: "buildServer",
-      sid: options.sid,
-      ok: false,
-      disposedAtStart: options.disposedAtStart,
-      disposedAtEnd: options.getDisposed() || Boolean(internal.disposed),
-      reused: false,
-      expectedReuse: options.expectedReuse,
-      oldTokenStatus: null,
-      rotated: false,
-    };
+    return makeReply(options.getDisposed() || Boolean(internal.disposed));
   }
   const disposedAtEnd = options.getDisposed() || Boolean(options.getInternal().disposed);
   if (!server) {
-    return {
-      op: "buildServer",
-      sid: options.sid,
-      ok: false,
-      disposedAtStart: options.disposedAtStart,
-      disposedAtEnd,
-      reused: false,
-      expectedReuse: options.expectedReuse,
-      oldTokenStatus: null,
-      rotated: false,
-    };
+    return makeReply(disposedAtEnd);
   }
   const token = server.headers?.[0]?.value?.replace(/^Bearer /, "") ?? "";
   const reused = Boolean(options.previous && options.previous.token === token);
@@ -323,13 +306,9 @@ export async function runMcpBuildServerAction<SID extends string>(options: {
   const cap = options.getInternal().capabilities.get(options.sid);
   options.onSuccess(server, token, cap?.tokenHash ?? Buffer.alloc(0));
   return {
-    op: "buildServer",
-    sid: options.sid,
+    ...makeReply(disposedAtEnd),
     ok: true,
-    disposedAtStart: options.disposedAtStart,
-    disposedAtEnd,
     reused,
-    expectedReuse: options.expectedReuse,
     oldTokenStatus,
     rotated: Boolean(options.previous && options.previous.token !== token),
   };

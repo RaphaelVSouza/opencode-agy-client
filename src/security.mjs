@@ -12,6 +12,8 @@ const SAFE_ENV_KEYS_LOWER = new Set([...SAFE_ENV_KEYS].map((k) => k.toLowerCase(
 const SENSITIVE_QUERY_WORDS = new Set(["token", "secret", "password", "passwd", "pwd", "key", "signature", "sig", "credential", "credentials", "auth", "authorization", "apikey", "jwt", "bearer"]);
 const SENSITIVE_QUERY_NAME_CACHE_LIMIT = 2048;
 const sensitiveQueryNameCache = new Map();
+const tokenizeKeyName = (name) =>
+  name.replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2").toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
 const isSensitiveQueryName = (name) => {
   const cached = sensitiveQueryNameCache.get(name);
   if (cached !== undefined) {
@@ -19,11 +21,91 @@ const isSensitiveQueryName = (name) => {
     sensitiveQueryNameCache.set(name, cached);
     return cached;
   }
-  const result = name.replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase().split(/[^a-z0-9]+/).some((w) => SENSITIVE_QUERY_WORDS.has(w));
+  const result = tokenizeKeyName(name).some((w) => SENSITIVE_QUERY_WORDS.has(w));
   if (sensitiveQueryNameCache.size >= SENSITIVE_QUERY_NAME_CACHE_LIMIT) sensitiveQueryNameCache.delete(sensitiveQueryNameCache.keys().next().value);
   sensitiveQueryNameCache.set(name, result);
   return result;
 };
+const SENSITIVE_OBJECT_KEY_SINGLE = new Set([
+  "password", "passwd", "pwd", "pass", "passphrase", "secret", "secrets", "token", "bearer", "jwt", "totp", "otp",
+  "authorization", "cookie", "cookies", "credential", "credentials", "apikey", "accesstoken", "refreshtoken", "idtoken",
+  "authtoken", "clientsecret", "privatekey", "secretkey", "accesskey", "signingkey", "encryptionkey", "masterkey",
+]);
+const SENSITIVE_OBJECT_KEY_PREFIX_GUARD = new Set([
+  "has", "is", "use", "allow", "enable", "enabled", "require", "required", "with", "without",
+  "max", "min", "num", "count", "total", "show", "hide", "check", "verify", "validate",
+]);
+const SENSITIVE_OBJECT_KEY_SUFFIX_GUARD = new Set([
+  "count", "counts", "limit", "max", "min", "length", "size", "name", "names", "id", "ids", "type", "types",
+  "policy", "hint", "path", "file", "dir", "enabled", "required", "present", "exists", "valid", "format", "mode",
+  "method", "provider", "scheme", "algo", "algorithm", "ttl", "expiry", "expires", "timeout", "age", "url", "uri",
+  "endpoint", "host", "domain", "scope", "scopes", "role", "roles", "status", "state", "error", "message", "label",
+  "title", "description", "field", "fields", "prefix", "suffix", "pattern", "regex", "version",
+]);
+const SENSITIVE_OBJECT_KEY_TAILS = new Set([
+  "password", "passwd", "pwd", "pass", "passphrase", "secret", "secrets", "cookie", "cookies", "authorization",
+  "credential", "credentials", "bearer", "jwt", "totp", "otp", "apikey",
+]);
+const NON_SECRET_TOKEN_QUALIFIERS = new Set([
+  "page", "continuation", "cursor", "sync", "resume", "next", "prev", "previous", "cancel", "cancellation", "abort",
+  "input", "output", "prompt", "completion", "cached", "context", "reasoning", "thought", "max", "min", "total",
+  "used", "remaining",
+]);
+const SENSITIVE_CODE_QUALIFIERS = new Set([
+  "auth", "oauth", "authorization", "verification", "recovery", "backup", "mfa", "totp", "otp", "security", "access",
+]);
+const SENSITIVE_KEY_QUALIFIERS = new Set([
+  "api", "secret", "private", "access", "auth", "oauth", "signing", "sign", "encrypt", "encryption", "decrypt",
+  "decryption", "master", "token", "credential", "ssh", "gpg", "pgp", "tls", "ssl", "hmac", "jwt", "aes", "rsa",
+  "ecdsa", "ed25519", "kms", "vault", "webhook", "stripe", "openai", "anthropic", "gemini", "google", "aws", "azure",
+  "gcp", "github", "gitlab", "npm", "hf", "service", "license", "consumer",
+]);
+const SENSITIVE_OBJECT_KEY_HINT_RE = /password|passwd|pwd|pass|token|secret|cookie|authorization|credential|bearer|jwt|totp|otp|auth|key/i;
+const SENSITIVE_OBJECT_KEY_CACHE_LIMIT = 2048;
+const sensitiveObjectKeyCache = new Map();
+
+/**
+ * Returns true when an object key name likely holds a secret value.
+ * @param {string} name
+ * @returns {boolean}
+ */
+export function isSensitiveObjectKey(name) {
+  const cached = sensitiveObjectKeyCache.get(name);
+  if (cached !== undefined) {
+    sensitiveObjectKeyCache.delete(name);
+    sensitiveObjectKeyCache.set(name, cached);
+    return cached;
+  }
+  const tokens = tokenizeKeyName(name);
+  let result = false;
+  if (tokens.length === 1) {
+    result = SENSITIVE_OBJECT_KEY_SINGLE.has(tokens[0]);
+  } else if (tokens.length >= 2) {
+    if (!SENSITIVE_OBJECT_KEY_PREFIX_GUARD.has(tokens[0]) && !SENSITIVE_OBJECT_KEY_SUFFIX_GUARD.has(tokens[tokens.length - 1])) {
+      const last = tokens[tokens.length - 1];
+      const effective = last === "value" || last === "header" ? tokens.slice(0, -1) : tokens;
+      const tail = effective[effective.length - 1];
+      const prev = effective.length >= 2 ? effective[effective.length - 2] : "";
+      if (SENSITIVE_OBJECT_KEY_TAILS.has(tail)) result = true;
+      else if (tail === "token") result = !NON_SECRET_TOKEN_QUALIFIERS.has(prev);
+      else if (tail === "auth") result = true;
+      else if (tail === "code") result = SENSITIVE_CODE_QUALIFIERS.has(prev);
+      else if (tail === "key") result = SENSITIVE_KEY_QUALIFIERS.has(prev);
+    }
+  }
+  if (sensitiveObjectKeyCache.size >= SENSITIVE_OBJECT_KEY_CACHE_LIMIT) sensitiveObjectKeyCache.delete(sensitiveObjectKeyCache.keys().next().value);
+  sensitiveObjectKeyCache.set(name, result);
+  return result;
+}
+
+/**
+ * Fast precheck for whether a serialized payload may contain a sensitive object key.
+ * @param {string} text
+ * @returns {boolean}
+ */
+export function mightContainSensitiveObjectKey(text) {
+  return Boolean(text && SENSITIVE_OBJECT_KEY_HINT_RE.test(text));
+}
 const decodeQueryName = (name) => {
   if (!name.includes("%")) return name;
   try { return decodeURIComponent(name); } catch { return name; }
@@ -66,9 +148,13 @@ function sortedSecretsFor(secrets) {
 
 export const PEM_TRIGGER_RE = /-----BEGIN/i;
 export const SECRET_ENV_KEY_RE = /(?:key|token|secret|pass|pwd|auth|credential|cookie|private|bearer|session)/i;
+const AUTH_HEADER_NAMES = "authorization|proxy-authorization|x-api-key|cookie|set-cookie";
+const SECRET_KEY_NAMES = "password|passwd|pwd|pass|token|secret|api[-_]key|apikey|access[-_]key|private[-_]key|client[-_]secret|accessToken|clientSecret|privateKey|refreshToken|authToken|secretKey|accessKey|[A-Z0-9_-]+[-_](?:KEY|TOKEN|SECRET|PASSWORD|PASS)";
 const BEARER_TRIGGER_RE = /\bBearer\s/i;
-const AUTH_HEADER_TRIGGER_RE = /\b(?:authorization|proxy-authorization|x-api-key|cookie|set-cookie)\s*:/i;
-const KEY_VALUE_TRIGGER_RE = /\b(?:password|passwd|pwd|token|secret|api[-_]key|apikey|access[-_]key|private[-_]key|client[-_]secret|accessToken|clientSecret|privateKey|refreshToken|authToken|secretKey|accessKey|[A-Z0-9_-]+[-_](?:KEY|TOKEN|SECRET|PASSWORD))["']?\s*[:=]/i;
+const AUTH_HEADER_TRIGGER_RE = new RegExp(String.raw`\b(?:${AUTH_HEADER_NAMES})\s*:`, "i");
+const KEY_VALUE_TRIGGER_RE = new RegExp(String.raw`\b(?:${SECRET_KEY_NAMES})["']?\s*[:=]`, "i");
+const AUTH_HEADER_VALUE_RE = new RegExp(String.raw`\b(${AUTH_HEADER_NAMES})\s*:\s*([^\r\n]+)`, "gi");
+const KEY_VALUE_RE = new RegExp(String.raw`\b(${SECRET_KEY_NAMES})["']?\s*[:=]\s*("(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'|\x60(?:[^\x60\\\r\n]|\\.)*\x60|["'\x60][^\s]*|[^\s"'\x60{}()[\],;][^\s"'\x60]*)`, "gi");
 const SECRET_PREFIX_RULES = [
   [["eyJ"], /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g],
   [["ya29."], /\bya29\.[A-Za-z0-9._-]{10,}\b/g],
@@ -89,18 +175,30 @@ const NON_PUNCT_TRIGGER_RE = new RegExp(`-----[Bb][Ee][Gg][Ii][Nn]|\\b[Bb][Ee][A
 const URL_USERINFO_PRECHECK_RE = /\/\/[^\s/?#@]+@/;
 const QUERY_PARAM_ASSIGN_RE = /[?&](?:[A-Za-z0-9_.+~-]|%[0-9A-Fa-f]{2}|[\x5B\x5D])+=/;
 const AUTH_HEADER_HINT_RE = /authorization|cookie|x-api-key/i;
-const KEY_VALUE_HINT_RE = /password|passwd|pwd|token|secret|[-_]key|apikey|accessToken|clientSecret|privateKey|refreshToken|authToken|secretKey|accessKey/i;
+const KEY_VALUE_HINT_RE = /password|passwd|pwd|pass|token|secret|[-_]key|apikey|accessToken|clientSecret|privateKey|refreshToken|authToken|secretKey|accessKey/i;
+
+/**
+ * Returns precomputed scrub trigger flags when `text` might contain a secret, or undefined for clean text.
+ * Pass the result to `scrubSecrets(text, secrets, triggers)` to skip rescanning the same string.
+ * @param {string} text
+ * @returns {{ hasColon: boolean; hasColonOrEq: boolean; hasQuerySep: boolean; hasNonPunctTrigger: boolean } | undefined}
+ */
+export function analyzeSecretTriggers(text) {
+  if (!text) return undefined;
+  const hasQuerySep = text.includes("?") || text.includes("&"), hasNonPunctTrigger = NON_PUNCT_TRIGGER_RE.test(text);
+  const matched = hasNonPunctTrigger ||
+    (text.includes("://") && text.includes("@") && URL_USERINFO_PRECHECK_RE.test(text)) ||
+    (hasQuerySep && QUERY_PARAM_ASSIGN_RE.test(text)) ||
+    AUTH_HEADER_TRIGGER_RE.test(text) ||
+    KEY_VALUE_TRIGGER_RE.test(text);
+  if (!matched) return undefined;
+  const hasColon = text.includes(":");
+  return { hasColon, hasColonOrEq: hasColon || text.includes("="), hasQuerySep, hasNonPunctTrigger };
+}
 
 /** Returns true if `text` matches any built-in secret trigger checked by `scrubSecrets`. */
 export function mightContainSecret(text) {
-  if (!text) return false;
-  return (
-    NON_PUNCT_TRIGGER_RE.test(text) ||
-    (text.includes("://") && text.includes("@") && URL_USERINFO_PRECHECK_RE.test(text)) ||
-    ((text.includes("?") || text.includes("&")) && QUERY_PARAM_ASSIGN_RE.test(text)) ||
-    AUTH_HEADER_TRIGGER_RE.test(text) ||
-    KEY_VALUE_TRIGGER_RE.test(text)
-  );
+  return analyzeSecretTriggers(text) !== undefined;
 }
 
 /** Returns the largest byte offset `<= maxBytes` that does not split a UTF-8 sequence in `buffer`. */
@@ -124,6 +222,11 @@ export function utf8SafeSuffixStart(buffer, maxBytes) {
   let start = Math.max(0, buffer.byteLength - Math.max(0, maxBytes));
   while (start < buffer.byteLength && (buffer[start] & 0xc0) === 0x80) start += 1;
   return start;
+}
+
+/** Returns true when `text` fits within `limit` UTF-8 bytes. */
+export function fitsUtf8Bytes(text, limit) {
+  return text.length <= limit && (text.length * 3 <= limit || Buffer.byteLength(text, "utf8") <= limit);
 }
 
 const isSurrogatePairAt = (str, i) => str.charCodeAt(i - 1) >= 0xd800 && str.charCodeAt(i - 1) <= 0xdbff && str.charCodeAt(i) >= 0xdc00 && str.charCodeAt(i) <= 0xdfff;
@@ -154,17 +257,28 @@ export function truncateMiddleUtf8(body, maxBytes, marker) { return truncateArou
 /** Returns `text` unchanged if it fits within `maxBytes` UTF-8 bytes, or truncates the middle around `marker` (or truncates `text` when `maxBytes <= markerBytes`). */
 export function truncateUtf8(text, maxBytes, marker = "\n...[truncated middle]...\n") {
   const limit = Math.max(0, maxBytes);
-  if (text.length * 3 <= limit || Buffer.byteLength(text, "utf8") <= limit) return text;
+  if (fitsUtf8Bytes(text, limit)) return text;
   return truncateAroundMarker(text, limit, marker, text, true);
 }
 
+/** Returns `text` unchanged if it fits within `maxBytes` UTF-8 bytes, or trims the tail and appends `suffix` when it leaves room. */
+export function truncateUtf8WithSuffix(text, maxBytes, suffix) {
+  if (maxBytes <= 0) return "";
+  if (fitsUtf8Bytes(text, maxBytes)) return text;
+  const suffixBytes = Buffer.byteLength(suffix, "utf8");
+  return maxBytes <= suffixBytes ? trimUtf8(text, maxBytes) : `${trimUtf8(text, maxBytes - suffixBytes)}${suffix}`;
+}
+
+const QUERY_SEP_RE = /[?&]/g;
+const QUERY_NAME_RE = /(?:%[0-9A-Fa-f]{2}|[\w.\-\[\]+~])+/y;
+
 function redactSensitiveQueryParams(text) {
   let out = null, last = 0, i = 0, sep;
-  const length = text.length, sepRe = /[?&]/g, nameRe = /(?:%[0-9A-Fa-f]{2}|[\w.\-\[\]+~])+/y;
-  while ((sepRe.lastIndex = i, sep = sepRe.exec(text))) {
+  const length = text.length;
+  while ((QUERY_SEP_RE.lastIndex = i, sep = QUERY_SEP_RE.exec(text))) {
     i = sep.index;
-    nameRe.lastIndex = i + 1;
-    const nameMatch = nameRe.exec(text);
+    QUERY_NAME_RE.lastIndex = i + 1;
+    const nameMatch = QUERY_NAME_RE.exec(text);
     const j = i + 1 + (nameMatch ? nameMatch[0].length : 0);
     if (j === i + 1 || text.charCodeAt(j) !== 61) {
       i = j;
@@ -218,24 +332,22 @@ export function scrubDeepValue(value, secrets) {
   return scrubDeepWithSorted(value, sortedSecretsFor(secrets));
 }
 
-export function scrubSecrets(text, secrets) {
+export function scrubSecrets(text, secrets, triggers) {
   if (!text) return text;
-  return scrubSecretsWithSorted(text, sortedSecretsFor(secrets));
+  return scrubSecretsWithSorted(text, sortedSecretsFor(secrets), triggers);
 }
 
-function scrubSecretsWithSorted(text, sorted) {
+function scrubSecretsWithSorted(text, sorted, precomputedTriggers) {
   if (!text) return text;
-  let scrubbed = text;
+  let scrubbed = text, secretsReplaced = false;
   if (sorted) {
     for (const v of sorted) {
-      if (scrubbed.includes(v)) scrubbed = scrubbed.split(v).join("[REDACTED]");
+      if (scrubbed.includes(v)) { scrubbed = scrubbed.split(v).join("[REDACTED]"); secretsReplaced = true; }
     }
   }
-  const hasColon = scrubbed.includes(":");
-  const hasColonOrEq = hasColon || scrubbed.includes("=");
-  const hasQuerySep = scrubbed.includes("?") || scrubbed.includes("&");
-  const hasNonPunctTrigger = NON_PUNCT_TRIGGER_RE.test(scrubbed);
-  if (!hasColonOrEq && !hasQuerySep && !hasNonPunctTrigger) return scrubbed;
+  const triggers = precomputedTriggers && !secretsReplaced ? precomputedTriggers : analyzeSecretTriggers(scrubbed);
+  if (!triggers) return scrubbed;
+  const { hasColon, hasColonOrEq, hasQuerySep, hasNonPunctTrigger } = triggers;
   if (hasNonPunctTrigger && PEM_TRIGGER_RE.test(scrubbed)) {
     scrubbed = scrubbed.replace(/(?:\b[A-Za-z0-9_]*key["']?\s*[:=]\s*)?["']?\s*-----BEGIN[A-Z ]*-----[\s\S]{0,16384}?-----END [A-Z ]+-----["']?/gi, "[REDACTED]");
   }
@@ -251,7 +363,7 @@ function scrubSecretsWithSorted(text, sorted) {
     scrubbed = scrubbed.replace(/\bBearer\s+[A-Za-z0-9\-._~+/]+=*/gi, "Bearer [REDACTED]");
   }
   if (hasColon && (scrubbed.length <= 256 || AUTH_HEADER_HINT_RE.test(scrubbed))) {
-    scrubbed = scrubbed.replace(/\b(authorization|proxy-authorization|x-api-key|cookie|set-cookie)\s*:\s*([^\r\n]+)/gi, (_m, h) => `${h}: [REDACTED]`);
+    scrubbed = scrubbed.replace(AUTH_HEADER_VALUE_RE, (_m, h) => `${h}: [REDACTED]`);
   }
   if (hasNonPunctTrigger) {
     for (const [tokens, re] of SECRET_PREFIX_RULES) {
@@ -260,7 +372,7 @@ function scrubSecretsWithSorted(text, sorted) {
   }
   if (hasColonOrEq && (scrubbed.length <= 256 || KEY_VALUE_HINT_RE.test(scrubbed))) {
     scrubbed = scrubbed.replace(
-      /\b(password|passwd|pwd|token|secret|api[-_]key|apikey|access[-_]key|private[-_]key|client[-_]secret|accessToken|clientSecret|privateKey|refreshToken|authToken|secretKey|accessKey|[A-Z0-9_-]+[-_](?:KEY|TOKEN|SECRET|PASSWORD))["']?\s*[:=]\s*("(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'|`(?:[^`\\\r\n]|\\.)*`|["'`][^\s]*|[^\s"'`{}()[\],;][^\s"'`]*)/gi,
+      KEY_VALUE_RE,
       (_m, name) => `${name}=[REDACTED]`,
     );
   }
@@ -309,25 +421,22 @@ const SENSITIVE_BASENAMES = new Set([
 ]);
 const SENSITIVE_EXTENSIONS = new Set([".jks", ".kdbx", ".key", ".keystore", ".mobileconfig", ".ovpn", ".p12", ".p8", ".pem", ".pfx", ".ppk", ".tfvars"]);
 
+export const ANSI_ESCAPE_RE = /\u001b\][^\u0007]*(?:\u0007|\u001b\\)|\u001b\[[0-?]*[ -/]*[@-~]|\u001b[@-_]/g;
+export const CONTROL_CHAR_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g;
+export const SENSITIVE_GLOB_NAMES = Object.freeze([...new Set([...SENSITIVE_DIRECTORIES, ...[...SENSITIVE_BASENAMES].map((name) => name.replace(/\.json$/, "")), ".git", "secret", "token"])]);
+
 export function isPathInsideRoot(root, candidate) {
   const relative = path.relative(root, candidate);
   return relative === "" || (!relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative));
 }
 
-const UPPER_OR_NON_ASCII_RE = /[\u0041-\u005a\u0080-\uffff]/;
-
-function nextPathSegment(text, length, from) {
-  const isSlash = (c) => c === 47 || c === 92;
-  let start = from;
-  while (start < length && isSlash(text.charCodeAt(start))) start += 1;
-  let end = start;
-  while (end < length && !isSlash(text.charCodeAt(end))) end += 1;
-  return [start, end];
-}
+const isPathSlash = (c) => c === 47 || c === 92;
+const nextPathSegmentStart = (text, length, from) => { while (from < length && isPathSlash(text.charCodeAt(from))) from += 1; return from; };
+const nextPathSegmentEnd = (text, length, start) => { let end = start; while (end < length && !isPathSlash(text.charCodeAt(end))) end += 1; return end; };
 
 function hasPathTraversalSegment(text, start, length) {
   for (let pos = start; pos < length; ) {
-    const [s, e] = nextPathSegment(text, length, pos);
+    const s = nextPathSegmentStart(text, length, pos), e = nextPathSegmentEnd(text, length, s);
     if (e === s) break;
     if (e - s === 2 && text.charCodeAt(s) === 46 && text.charCodeAt(s + 1) === 46) return true;
     pos = e;
@@ -359,6 +468,27 @@ function forEachColonPart(lowerSegment, visit) {
   }
 }
 
+const SENSITIVE_ID_RE = /^(?:id_rsa|id_dsa|id_ecdsa|id_ed25519)(?:\.|$)/i;
+const SENSITIVE_SEGMENT_FIRST = (() => {
+  const table = new Uint8Array(128);
+  for (const ch of ".acgiknost") table[ch.charCodeAt(0)] = 1;
+  return table;
+})();
+
+function isSensitiveDirectoryPart(s, blockGitDir) {
+  return SENSITIVE_DIRECTORIES.has(s) || Boolean(blockGitDir && s === ".git") ||
+    ((s === ".env" || s.startsWith(".env.")) && !ENV_TEMPLATE_BASENAMES.has(s)) ||
+    (s.startsWith("id_") && SENSITIVE_ID_RE.test(s));
+}
+
+function isGeminiSkillsExemption(raw, length, segmentEnd, traversal) {
+  if (traversal) return false;
+  const firstStart = nextPathSegmentStart(raw, length, segmentEnd), firstEnd = nextPathSegmentEnd(raw, length, firstStart);
+  const secondStart = nextPathSegmentStart(raw, length, firstEnd), secondEnd = nextPathSegmentEnd(raw, length, secondStart);
+  return firstEnd > firstStart && secondEnd > secondStart &&
+    segmentLowerEquals(raw, firstStart, firstEnd, "config") && segmentLowerEquals(raw, secondStart, secondEnd, "skills");
+}
+
 export function isSensitiveRelativePath(relativePath, options = {}) {
   const raw = typeof relativePath === "string" ? relativePath : String(relativePath ?? "");
   const length = raw.length;
@@ -367,36 +497,54 @@ export function isSensitiveRelativePath(relativePath, options = {}) {
     const drive = /^[\\/]?[A-Za-z]:[\\/]/.exec(raw);
     if (drive) scanStart = drive[0].length;
   }
+  const blockColon = options.blockColonSegments === true;
   let pos = scanStart;
   let sawSegment = false;
   let traversal;
   let lastLowerSegment = "";
+  const isSensitiveSegmentPart = (part, segmentEnd, blockGitDir) => {
+    if (part === ".gemini") {
+      if (traversal === undefined) traversal = hasPathTraversalSegment(raw, scanStart, length);
+      if (isGeminiSkillsExemption(raw, length, segmentEnd, traversal)) return false;
+    }
+    return isSensitiveDirectoryPart(part, blockGitDir);
+  };
   while (true) {
-    const [segmentStart, segmentEnd] = nextPathSegment(raw, length, pos);
+    const segmentStart = nextPathSegmentStart(raw, length, pos), segmentEnd = nextPathSegmentEnd(raw, length, segmentStart);
     pos = segmentEnd;
     if (pos <= segmentStart) break;
-    const segment = raw.slice(segmentStart, segmentEnd);
-    const lowerSegment = UPPER_OR_NON_ASCII_RE.test(segment) ? segment.toLowerCase() : segment;
-    lastLowerSegment = lowerSegment;
     sawSegment = true;
-    if (options.blockColonSegments === true && lowerSegment.includes(":")) return true;
-    if (forEachColonPart(lowerSegment, (s) => {
-      let skip = false;
-      if (s === ".gemini") {
-        if (traversal === undefined) traversal = hasPathTraversalSegment(raw, scanStart, length);
-        if (!traversal) {
-          const [firstStart, firstEnd] = nextPathSegment(raw, length, segmentEnd);
-          const [secondStart, secondEnd] = nextPathSegment(raw, length, firstEnd);
-          skip = firstEnd > firstStart && secondEnd > secondStart &&
-            segmentLowerEquals(raw, firstStart, firstEnd, "config") && segmentLowerEquals(raw, secondStart, secondEnd, "skills");
-        }
+    let hasColon = false, needsLower = false;
+    for (let i = segmentStart; i < segmentEnd; i += 1) {
+      const c = raw.charCodeAt(i);
+      if (c === 58) hasColon = true;
+      else if ((c >= 65 && c <= 90) || c >= 128) needsLower = true;
+    }
+    if (!hasColon && !needsLower) {
+      const rawSegment = raw.slice(segmentStart, segmentEnd);
+      lastLowerSegment = rawSegment;
+      let trimmedEnd = segmentEnd;
+      while (trimmedEnd > segmentStart && (raw.charCodeAt(trimmedEnd - 1) === 46 || raw.charCodeAt(trimmedEnd - 1) === 32)) trimmedEnd -= 1;
+      if (trimmedEnd > segmentStart && SENSITIVE_SEGMENT_FIRST[raw.charCodeAt(segmentStart)]) {
+        const part = trimmedEnd === segmentEnd ? rawSegment : raw.slice(segmentStart, trimmedEnd);
+        if (isSensitiveSegmentPart(part, segmentEnd, options.blockGitDir)) return true;
       }
-      return !skip && (
-        SENSITIVE_DIRECTORIES.has(s) || (options.blockGitDir && s === ".git") ||
-        ((s === ".env" || s.startsWith(".env.")) && !ENV_TEMPLATE_BASENAMES.has(s)) ||
-        (s.startsWith("id_") && /^(?:id_rsa|id_dsa|id_ecdsa|id_ed25519)(?:\.|$)/i.test(s))
-      );
-    })) return true;
+      continue;
+    }
+    const segment = raw.slice(segmentStart, segmentEnd);
+    const lowerSegment = needsLower ? segment.toLowerCase() : segment;
+    lastLowerSegment = lowerSegment;
+    if (blockColon && hasColon) return true;
+    if (hasColon) {
+      if (forEachColonPart(lowerSegment, (s) => isSensitiveSegmentPart(s, segmentEnd, options.blockGitDir))) return true;
+    } else {
+      let trimmedEnd = lowerSegment.length;
+      while (trimmedEnd > 0 && (lowerSegment.charCodeAt(trimmedEnd - 1) === 46 || lowerSegment.charCodeAt(trimmedEnd - 1) === 32)) trimmedEnd -= 1;
+      if (trimmedEnd > 0) {
+        const part = trimmedEnd === lowerSegment.length ? lowerSegment : lowerSegment.slice(0, trimmedEnd);
+        if (isSensitiveSegmentPart(part, segmentEnd, options.blockGitDir)) return true;
+      }
+    }
   }
   if (sawSegment && forEachColonPart(lastLowerSegment, (base) => {
     const dot = base.lastIndexOf(".");
@@ -408,6 +556,10 @@ export function isSensitiveRelativePath(relativePath, options = {}) {
   })) return true;
   return false;
 }
+
+const GLOB_SEGMENT_REGEXP_CACHE_LIMIT = 512;
+const globSegmentRegExpCache = new Map();
+const lowerGlobTargetsCache = new WeakMap();
 
 function globSegmentRegExp(segment, checkRelativePath) {
   const star = checkRelativePath ? "[^/]*" : ".*", single = checkRelativePath ? "[^/]" : ".";
@@ -434,6 +586,24 @@ function globSegmentRegExp(segment, checkRelativePath) {
   }
 }
 
+function cachedGlobSegmentRegExp(segment, checkRelativePath) {
+  const key = `${checkRelativePath ? 1 : 0}\0${segment}`;
+  const cached = globSegmentRegExpCache.get(key);
+  if (cached) return cached;
+  const compiled = globSegmentRegExp(segment, checkRelativePath);
+  if (globSegmentRegExpCache.size >= GLOB_SEGMENT_REGEXP_CACHE_LIMIT) globSegmentRegExpCache.delete(globSegmentRegExpCache.keys().next().value);
+  globSegmentRegExpCache.set(key, compiled);
+  return compiled;
+}
+
+function lowerGlobTargets(targets) {
+  const cached = lowerGlobTargetsCache.get(targets);
+  if (cached && cached.raw.length === targets.length && cached.raw.every((target, i) => target === targets[i])) return cached;
+  const raw = [...targets], lower = raw.map((target) => target.toLowerCase());
+  const entry = { raw, lower, set: new Set(lower) };
+  lowerGlobTargetsCache.set(targets, entry); return entry;
+}
+
 /**
  * Returns true when a glob token has a segment matching any sensitive target.
  * @param {string} raw
@@ -441,13 +611,13 @@ function globSegmentRegExp(segment, checkRelativePath) {
  */
 export function matchesSensitiveGlobToken(raw, { targets, skipDoubleStar = false, checkRelativePath = false }) {
   if (!/[*?[\]]/.test(raw)) return false;
-  const lowerTargets = targets.map((target) => target.toLowerCase());
+  const lowerTargets = lowerGlobTargets(targets);
   for (const segment of raw.replaceAll("\\", "/").split("/")) {
     if (!segment || (skipDoubleStar && segment === "**")) continue;
     if (/[*?[\]]/.test(segment)) {
-      const re = globSegmentRegExp(segment, checkRelativePath);
+      const re = cachedGlobSegmentRegExp(segment, checkRelativePath);
       if (targets.some((target) => re.test(target))) return true;
-    } else if (lowerTargets.includes(segment.toLowerCase()) || (checkRelativePath && isSensitiveRelativePath(segment, { blockGitDir: true }))) return true;
+    } else if (lowerTargets.set.has(segment.toLowerCase()) || (checkRelativePath && isSensitiveRelativePath(segment, { blockGitDir: true }))) return true;
   }
   return false;
 }

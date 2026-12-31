@@ -82,6 +82,19 @@ interface ListBarrier {
   wait(): Promise<void>;
 }
 
+interface RoundRemove {
+  readonly id: string;
+  readonly step: number;
+  readonly target: string;
+  readonly force: boolean;
+  readonly permission: PermissionMode;
+  readonly fault: boolean;
+}
+
+interface TestState {
+  readonly roundRemoves: readonly RoundRemove[];
+}
+
 interface App {
   readonly host: WorktreeBridgeHost;
   readonly root: string;
@@ -264,7 +277,7 @@ const worktreeHost = host<App, Action, Reply, Snap>({
         },
       },
       permission: {
-        assert: async (request: { action?: string; resources?: readonly string[]; save?: readonly string[] }) => {
+        assert: async (request: { action?: string; resources?: readonly string[]; save?: readonly string[]; metadata?: { tool?: string; directory?: string } }) => {
           app.permissionCalls += 1;
           const resource = request.resources?.[0] ?? "";
           const key = normalizePathKey(resource);
@@ -272,17 +285,25 @@ const worktreeHost = host<App, Action, Reply, Snap>({
             app.badPermissionCalls += 1;
           }
           if (request.action === "edit") {
-            const allowedDirs = new Set([
-              normalizePathKey(recordedAllowDir),
-              normalizePathKey(recordedFaultDir),
-              normalizePathKey(recordedDenyDir),
-            ]);
-            if (!allowedDirs.has(key)) {
+            if (request.metadata?.tool === "worktree_create") {
+              if (key !== normalizePathKey(workspaceDir)) {
+                app.badPermissionCalls += 1;
+              }
+            } else if (request.metadata?.tool === "worktree_remove") {
+              const allowedDirs = new Set([
+                normalizePathKey(recordedAllowDir),
+                normalizePathKey(recordedFaultDir),
+                normalizePathKey(recordedDenyDir),
+              ]);
+              if (!allowedDirs.has(key)) {
+                app.badPermissionCalls += 1;
+              }
+              if (key === normalizePathKey(recordedDenyDir)) {
+                app.deniedRemoveCalls += 1;
+                throw new Error("permission denied by test");
+              }
+            } else {
               app.badPermissionCalls += 1;
-            }
-            if (key === normalizePathKey(recordedDenyDir)) {
-              app.deniedRemoveCalls += 1;
-              throw new Error("permission denied by test");
             }
           } else if (request.action === "external_directory") {
             if (key !== normalizePathKey(moveValidDir)) {
@@ -494,6 +515,30 @@ function isConcurrentRemoveCandidate(app: App, action: Action): boolean {
   );
 }
 
+function removeTargetKey(action: Extract<Action, { op: "remove" }>): string {
+  if (action.target === "unrecorded") return "unrecorded";
+  if (action.target === "cwd") return "cwd";
+  if (action.permission === "deny") return "recorded-deny";
+  return action.fault ? "recorded-fault" : "recorded-allow";
+}
+
+function hasConcurrentForceRemoveInRound(
+  state: TestState,
+  sentID: string,
+  sentStep: number,
+  action: Extract<Action, { op: "remove" }>,
+): boolean {
+  const target = removeTargetKey(action);
+  return state.roundRemoves.some(
+    (entry) =>
+      entry.id !== sentID &&
+      entry.step === sentStep &&
+      entry.target === target &&
+      entry.permission === "allow" &&
+      entry.force,
+  );
+}
+
 function gateKindForAction(app: App, action: Action): string | null {
   if (action.op === "create") return "create";
   if (action.op === "list") return "list";
@@ -637,7 +682,7 @@ async function runAction(app: App, action: Action): Promise<Reply> {
   };
 }
 
-export default test<Action, Record<string, never>, { worktree: typeof worktreeHost }>({
+export default test<Action, TestState, { worktree: typeof worktreeHost }>({
   id: "worktree-bridge",
   maxSteps: 12,
   concurrency: 2,
@@ -648,7 +693,7 @@ export default test<Action, Record<string, never>, { worktree: typeof worktreeHo
     "denied-remove": 5,
   },
   hosts: { worktree: worktreeHost },
-  state: () => ({}),
+  state: () => ({ roundRemoves: [] }),
   choices(w): Choice<Action>[] {
     const snap = w.snapshots.worktree;
     const opts: Choice<Action>[] = [
@@ -705,7 +750,22 @@ export default test<Action, Record<string, never>, { worktree: typeof worktreeHo
     return opts;
   },
   act(w, action) {
-    w.hosts.worktree.send(action);
+    const sent = w.hosts.worktree.send(action);
+    if (action.op !== "remove") return;
+    const current = w.state.roundRemoves.filter((entry) => entry.step === sent.step);
+    w.state = {
+      roundRemoves: [
+        ...current,
+        {
+          id: sent.id,
+          step: sent.step,
+          target: removeTargetKey(action),
+          force: action.force,
+          permission: action.permission,
+          fault: action.fault,
+        },
+      ],
+    };
   },
   reply(_w, sent, rawReply) {
     const action = sent.action;
@@ -784,6 +844,7 @@ export default test<Action, Record<string, never>, { worktree: typeof worktreeHo
           `unexpected created directory: ${toolReply.text}`,
         );
         assert(toolReply.createDelta >= 1, "worktree-create-recorded", `create recorded createDelta=${toolReply.createDelta}`);
+        assert(toolReply.permissionDelta >= 1, "worktree-create-requested-permission", `create recorded permissionDelta=${toolReply.permissionDelta}`);
       }
       if (action.op === "sessionMove") {
         if (action.target === "valid") {
@@ -848,14 +909,20 @@ export default test<Action, Record<string, never>, { worktree: typeof worktreeHo
           assert(toolReply.text.includes("was not approved"), "worktree-remove-denied-message", toolReply.text);
           assert(toolReply.permissionDelta >= 1, "worktree-remove-denied-requested-permission", `denied remove recorded permissionDelta=${toolReply.permissionDelta}`);
         } else if (action.fault && !action.force) {
-          assert(toolReply.resultKind === "toolError", "worktree-remove-force-required-rejected", toolReply.text);
-          assert(
-            toolReply.text.includes("forceRequired: true") && toolReply.text.includes("force: true"),
-            "worktree-remove-force-required-message",
-            toolReply.text,
-          );
-          assert(toolReply.removeDelta >= 1, "worktree-remove-force-required-attempted-remove", `force-required remove recorded removeDelta=${toolReply.removeDelta}`);
-          assert(toolReply.permissionDelta >= 1, "worktree-remove-force-required-requested-permission", `force-required remove recorded permissionDelta=${toolReply.permissionDelta}`);
+          const supersededByConcurrentForceRemove =
+            toolReply.resultKind === "toolError" &&
+            toolReply.text.includes("no longer a recorded OpenCode worktree") &&
+            hasConcurrentForceRemoveInRound(w.state, sent.id, sent.step, action);
+          if (!supersededByConcurrentForceRemove) {
+            assert(toolReply.resultKind === "toolError", "worktree-remove-force-required-rejected", toolReply.text);
+            assert(
+              toolReply.text.includes("forceRequired: true") && toolReply.text.includes("force: true"),
+              "worktree-remove-force-required-message",
+              toolReply.text,
+            );
+            assert(toolReply.removeDelta >= 1, "worktree-remove-force-required-attempted-remove", `force-required remove recorded removeDelta=${toolReply.removeDelta}`);
+            assert(toolReply.permissionDelta >= 1, "worktree-remove-force-required-requested-permission", `force-required remove recorded permissionDelta=${toolReply.permissionDelta}`);
+          }
         } else {
           assert(toolReply.resultKind === "ok", "worktree-remove-allowed-success", `remove failed: ${toolReply.resultKind} ${toolReply.text}`);
           const payload = parseJsonText(toolReply.text);

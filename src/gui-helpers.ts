@@ -3,10 +3,11 @@
  */
 
 import { type AgyAvailableMcpServer, type AgyGuiQuotaPillSetting, type AgyQuotaBridgePortInfo, type AgyQuotaBridgeTokenInfo } from "./rpc.js";
+import { AGY_RPC_ID } from "./rpc-events.js";
 import {
+  assessQuotaRow,
   buildMcpServerRowModels,
   classifyQuotaModel,
-  formatBadgeReset,
   formatCompactCooldown,
   formatQuotaBadge,
   formatQuotaBridgePortFieldStatus,
@@ -14,7 +15,6 @@ import {
   formatSidebarAlert,
   normalizeGuiQuotaPillSetting,
   normalizeQuotaEntries,
-  quotaLevel,
   resolveActiveBlockForBadge,
   selectLowestQuotaEntry,
   type AgyBlockState,
@@ -25,7 +25,7 @@ import {
 
 type ComposerPillTone = "success" | "warning" | "danger" | "accent";
 export type IconName = string;
-export const GUI_PROVIDER_ID = "agy-client";
+export const GUI_PROVIDER_ID = AGY_RPC_ID;
 
 export interface GuiComposerPillInput {
   readonly providerID?: string;
@@ -81,7 +81,7 @@ export function computeComposerPillCapsule(input: GuiComposerPillCapsuleInput, n
   if (quotaBadge) {
     label = formatGuiPillLabel(quotaBadge);
     if (quotaBadge.isAlert) { icon = quotaBadge.level === "low" ? "circle-exclamation" : "warning"; tone = quotaBadge.level === "low" ? "danger" : "warning"; }
-  } else if (sidebarAlert || input.hasError) { label = "AGY"; icon = "warning"; tone = "warning"; }
+  } else if (sidebarAlert || input.hasError) { label = "AGY !"; icon = "warning"; tone = input.block?.kind === "tos_disabled" ? "danger" : "warning"; }
   return { label, icon, ...(tone !== undefined ? { tone } : {}), title: "Antigravity", ...(quotaBadge !== undefined ? { quotaBadge } : {}), ...(sidebarAlert !== undefined ? { sidebarAlert } : {}), ...(activeBlock !== undefined ? { activeBlock } : {}) };
 }
 
@@ -122,8 +122,9 @@ export function buildModelQuotaBadges(
     else {
       const lowest = selectLowestQuotaEntry(safeEntries, classKey, normalizedEntries);
       if (lowest) {
-        const label = `${lowest.pct}%${formatBadgeReset(lowest.entry, lowest.pct, effectiveNowMs)}`.trim();
-        if (label) result = { label, critical: quotaLevel(lowest.pct, lowest.entry, effectiveNowMs) === "low" };
+        const row = assessQuotaRow(lowest.entry, lowest.pct, effectiveNowMs);
+        const label = `${lowest.pct}%${row.badgeReset}`.trim();
+        if (label) result = { label, critical: row.level === "low" };
       }
     }
     classCache.set(classKey, result);
@@ -139,7 +140,7 @@ export function buildModelQuotaBadges(
 export function buildMcpServerRows(availableServers: readonly AgyAvailableMcpServer[], allow: readonly string[], deny: readonly string[], scope: "codeMode" | "mcpForward") {
   return buildMcpServerRowModels(availableServers, allow, deny, scope).map((row) => ({
     name: row.name, enabled: row.enabled, available: row.available, eligible: row.eligible,
-    description: row.available ? row.detail : "Not in OpenCode MCP settings",
+    description: row.available ? row.detail : "Not in OpenCode MCP settings (click to remove)",
   }));
 }
 

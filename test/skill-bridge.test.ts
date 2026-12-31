@@ -13,7 +13,6 @@ import {
   buildOpenCodeSkillsInstructionBlockAsync,
   clearNativeSkillCaches,
   extractOpenCodeSkillEntries,
-  hasManualOpenCodeSkills,
   isOpenCodeSkillToolName,
   normalizeSkillId,
   resolveOpenCodeSkills,
@@ -384,7 +383,7 @@ describe("SkillBridgeHost loopback HTTP MCP server", () => {
       const loadEmpty = await call("load", { id: "mcp-skill" });
       expect(loadEmpty.body.result.isError).toBe(true);
       expect(loadEmpty.body.result.content[0].text).toContain(
-        'Skill "mcp-skill" comes from an MCP server (skill://) and cannot be loaded through opencode-skill.',
+        'Skill "mcp-skill" comes from an MCP server (skill://) and cannot be loaded through opencode-skill. Call that MCP server\'s tool or resource directly.',
       );
       const loadInline = await call("load", { id: "inline-skill" });
       expect(loadInline.body.result.isError).toBeUndefined();
@@ -463,7 +462,7 @@ describe("SkillBridgeHost loopback HTTP MCP server", () => {
       const first = await call("load", { id: "sorted-files" });
       const firstText: string = first.body.result.content[0].text;
       expect(first.body.result.isError).toBeUndefined();
-      expect(firstText).toContain("Note: companion file list sampled (first 30 files).");
+      expect(firstText).toContain("Note: companion file list limited to 30 files (scanned up to 300 entries).");
       expect(parseFiles(firstText)).toEqual(expected);
       const secondText: string = (await call("load", { id: "sorted-files" })).body.result.content[0].text;
       expect(parseFiles(secondText)).toEqual(expected);
@@ -508,9 +507,6 @@ describe("SkillBridgeHost loopback HTTP MCP server", () => {
       );
       expect(instrBlock).toContain("advertised-skill");
       expect(instrBlock).not.toContain("deploy-prod");
-      // hasManualOpenCodeSkills detects loadable autoinvoke: false skills
-      expect(await hasManualOpenCodeSkills(root, { list: async () => ({ location: { directory: root }, data: catalog }) })).toBe(true);
-      expect(await hasManualOpenCodeSkills(root, { list: async () => ({ location: { directory: root }, data: [catalog[0], catalog[2]] }) })).toBe(false);
       // list omits autoinvoke: false skill
       const listPayload = JSON.parse((await call("list")).body.result.content[0].text);
       expect(listPayload.skills.map((s: any) => s.id)).toEqual(["advertised-skill"]);
@@ -538,7 +534,7 @@ describe("SkillBridgeHost loopback HTTP MCP server", () => {
       const beforeDeniedAuto = permissionRequests.length;
       const deniedAuto = await call("load", { id: "denied-auto-skill" });
       expect(deniedAuto.body.result.isError).toBe(true);
-      expect(deniedAuto.body.result.content[0].text).toContain("not available in this session");
+      expect(deniedAuto.body.result.content[0].text).toContain("was not found in this session");
       expect(permissionRequests.length).toBe(beforeDeniedAuto);
       // Fails closed when permission.assert rejects
       allowManual = false;
@@ -1398,8 +1394,18 @@ describe("skill bridge perf caches and async companion walk", () => {
       expect(text).toContain("<file>d1/d2/d3/d4/at-depth-4.txt</file>");
       expect(text).not.toContain("at-depth-5.txt");
       expect(text).not.toContain("skip.txt");
-      if (symlinkMade) expect(text).toContain("<file>linked-refs/guide.md</file>");
-      else expect(text).toContain("<file>references/guide.md</file>");
+      if (symlinkMade) {
+        expect(text).toContain("<file>linked-refs/guide.md</file>");
+        expect(text).not.toContain("<file>references/guide.md</file>");
+        const linkedRes = await call("load", { id: "walk-skill", file: "linked-refs/guide.md" });
+        expect(linkedRes.status).toBe(200);
+        expect(linkedRes.body.result.isError).toBeUndefined();
+        const linkedText: string = linkedRes.body.result.content[0].text;
+        expect(linkedText).toContain('path="references/guide.md"');
+        expect(linkedText).toContain("guide");
+      } else {
+        expect(text).toContain("<file>references/guide.md</file>");
+      }
     });
   });
 

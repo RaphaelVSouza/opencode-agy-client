@@ -76,7 +76,7 @@ async function probeRejectionsOnce(handle: AgyQuotaBridgeHandle): Promise<void> 
     const res = await fetch(handle.url, {
       headers: { Authorization: `Bearer ${VALID_TOKEN}`, Origin: "https://evil.example" },
     });
-    await check("bad-origin", res.status, parseError(await res.text().catch(() => "")), 403, "Forbidden origin");
+    await check("bad-origin", res.status, parseError(await res.text().catch(() => "")), 403, "Forbidden origin (loopback only)");
   }
   {
     const badHost = await new Promise<{ status: number; text: string }>((resolve, reject) => {
@@ -100,7 +100,7 @@ async function probeRejectionsOnce(handle: AgyQuotaBridgeHandle): Promise<void> 
       req.on("error", reject);
       req.end();
     });
-    await check("bad-host", badHost.status, parseError(badHost.text), 403, "Forbidden host");
+    await check("bad-host", badHost.status, parseError(badHost.text), 403, "Forbidden host (loopback only)");
   }
   {
     const res = await fetch(handle.url, { method: "POST", headers: { Authorization: `Bearer ${VALID_TOKEN}` } });
