@@ -1338,6 +1338,9 @@ const msgText = (msg: any) => typeof msg?.content === "string" ? msg.content.tri
   : Array.isArray(msg?.content) ? msg.content.flatMap((p: any) => (p?.type === "text" && typeof p.text === "string" ? [p.text] : [])).join("\n").trim() : "";
 const SYSTEM_UPDATE_BLOCK_RE = /<system-update\b[^>]*>[\s\S]*?<\/system-update>/gi;
 const stripSystemUpdateBlocks = (text: string) => text.replace(SYSTEM_UPDATE_BLOCK_RE, "").trim();
+const SUBAGENT_METRIC_BLOCK_RE = /(^|\r?\n|(?<=<\/system-update>))(\[subagent (ses[^\s|\]]+)(?:\s*\|[^\]]*)?\]\s+outcome=([^\s]+)[^\r\n]*(?:\r?\n(?:tools:|files:)[^\r\n]*)*)(?=\r?\n|$)/g;
+const stripNonSubstantiveTrailingBlocks = (text: string): string =>
+  stripSystemUpdateBlocks(text).replace(SUBAGENT_METRIC_BLOCK_RE, "").trim();
 
 function matchesPendingCommandPrompt(prompt: readonly any[], commandText: string): boolean {
   const trailing = extractTrailingUserMessages(prompt);
@@ -1357,7 +1360,7 @@ function inspectBackgroundOnlyPrompt(prompt: readonly any[], trailing = extractT
   let hasNonCompleted = false, hasOther = false;
   const scan = (txt: string) => {
     if (!txt.includes("<background-result")) {
-      if (stripSystemUpdateBlocks(txt)) hasOther = true;
+      if (stripNonSubstantiveTrailingBlocks(txt)) hasOther = true;
       return;
     }
     const rem = txt.replace(BACKGROUND_RESULT_RE, (full, attrsText: string) => {
@@ -1367,7 +1370,7 @@ function inspectBackgroundOnlyPrompt(prompt: readonly any[], trailing = extractT
       if (a.state !== "completed") hasNonCompleted = true;
       return "";
     });
-    if (stripSystemUpdateBlocks(rem)) hasOther = true;
+    if (stripNonSubstantiveTrailingBlocks(rem)) hasOther = true;
   };
   for (const m of trailing) {
     if (typeof m?.content === "string") scan(m.content);
@@ -1415,7 +1418,7 @@ function isRestartOrReloadResumePrompt(prompt: readonly any[], trailing = extrac
     if (Array.isArray(m?.content) && m.content.some((p: any) => p?.type !== "text")) return false;
     const raw = msgText(m);
     if (raw.includes("<background-result")) return false;
-    const stripped = stripSystemUpdateBlocks(raw).trim();
+    const stripped = stripNonSubstantiveTrailingBlocks(raw);
     if (!stripped) continue;
     if (stripped.startsWith(RESTART_RESUME_NOTICE_PREFIX) || stripped === RELOAD_RESUME_NOTICE_TEXT) found = true;
     else return false;
@@ -1444,6 +1447,7 @@ export function filterSettledBackgroundPrompt(
 ): {
   readonly suppressTurn: boolean;
   readonly suppressedReason?: "reload" | "active" | "cancelled" | "duplicate";
+  readonly strippedReloadOrActiveCancelled?: boolean;
   readonly prompt: readonly any[];
   readonly nextSuppressedCounts: ReadonlyMap<string, number>;
   readonly suppressedTasks: ReadonlyArray<{ readonly sessionID: string; readonly description?: string }>;
@@ -1453,27 +1457,35 @@ export function filterSettledBackgroundPrompt(
   const trailingSet = new Set<any>(trailing);
   const ids: string[] = [];
   const cancelledIds = new Set<string>();
+  const metricInterruptedIds = new Set<string>();
   const lastTerminalIdx = new Map<string, number>();
   const cancelledIndices = new Map<string, number[]>();
   const trailingBlocks: ReturnType<typeof parseBackgroundResultAttrs>[] = [];
   let scanIdx = 0;
   for (const m of trailing) {
     const scan = (text: string) => {
-      if (!text.includes("<background-result")) return;
-      for (const match of text.matchAll(BACKGROUND_RESULT_RE)) {
-        const a = parseBackgroundResultAttrs(match[1] ?? "");
-        trailingBlocks.push(a);
-        if (a.kind !== "subagent" || !a.sessionID) continue;
-        ids.push(a.sessionID);
-        if (a.state === "cancelled") {
-          cancelledIds.add(a.sessionID);
-          const arr = cancelledIndices.get(a.sessionID) ?? [];
-          arr.push(scanIdx);
-          cancelledIndices.set(a.sessionID, arr);
-        } else if (a.state === "completed" || a.state === "error") {
-          lastTerminalIdx.set(a.sessionID, scanIdx);
+      if (text.includes("<background-result")) {
+        for (const match of text.matchAll(BACKGROUND_RESULT_RE)) {
+          const a = parseBackgroundResultAttrs(match[1] ?? "");
+          trailingBlocks.push(a);
+          if (a.kind !== "subagent" || !a.sessionID) continue;
+          ids.push(a.sessionID);
+          if (a.state === "cancelled") {
+            cancelledIds.add(a.sessionID);
+            const arr = cancelledIndices.get(a.sessionID) ?? [];
+            arr.push(scanIdx);
+            cancelledIndices.set(a.sessionID, arr);
+          } else if (a.state === "completed" || a.state === "error") {
+            lastTerminalIdx.set(a.sessionID, scanIdx);
+          }
+          scanIdx += 1;
         }
-        scanIdx += 1;
+      }
+      if (text.includes("[subagent ")) {
+        for (const match of text.matchAll(SUBAGENT_METRIC_BLOCK_RE)) {
+          const sid = match[3], outcome = match[4];
+          if (sid && outcome === "interrupted") metricInterruptedIds.add(sid);
+        }
       }
     };
     if (typeof m?.content === "string") scan(m.content);
@@ -1484,18 +1496,35 @@ export function filterSettledBackgroundPrompt(
     if ((cancelledIndices.get(sid) ?? []).some((idx) => idx < termIdx)) { hasSupersededCancelled = true; break; }
   }
   const hasPrior = Boolean(priorSuppressed && priorSuppressed.size > 0);
-  if (ids.length === 0 && !hasPrior && !hasSupersededCancelled) return { suppressTurn: false, prompt, nextSuppressedCounts: new Map(), suppressedTasks: [] };
+  if (ids.length === 0 && metricInterruptedIds.size === 0 && !hasPrior && !hasSupersededCancelled) return { suppressTurn: false, prompt, nextSuppressedCounts: new Map(), suppressedTasks: [] };
   const settled = broker && ids.length > 0 ? broker.consumeSettledChildIds([...new Set(ids)]) : new Set<string>();
   const suppressedCancelled = new Set<string>();
   const suppressedCancelledReasons = new Map<string, "reload" | "active" | "cancelled">();
-  if (broker && cancelledIds.size > 0) {
-    for (const id of cancelledIds) {
+  if (broker && (cancelledIds.size > 0 || metricInterruptedIds.size > 0)) {
+    const candidateCancelledIds = new Set<string>([...cancelledIds, ...metricInterruptedIds]);
+    for (const id of candidateCancelledIds) {
       if (settled.has(id)) continue;
       const reason = broker.cancelledNoticeSuppressionReason(id);
       if (reason) { suppressedCancelledReasons.set(id, reason); suppressedCancelled.add(id); }
     }
   }
-  if (settled.size === 0 && suppressedCancelled.size === 0 && !hasPrior && !hasSupersededCancelled) return { suppressTurn: false, prompt, nextSuppressedCounts: new Map(), suppressedTasks: [] };
+  const priorCancelledIds = new Set<string>();
+  if (priorSuppressed) {
+    for (const [key, count] of priorSuppressed) {
+      if (count > 0 && key.endsWith(":cancelled")) {
+        const sid = key.slice(0, -":cancelled".length);
+        if (sid) priorCancelledIds.add(sid);
+      }
+    }
+  }
+  const supersededCancelledIds = new Set<string>();
+  for (const [sid, termIdx] of lastTerminalIdx) {
+    if ((cancelledIndices.get(sid) ?? []).some((idx) => idx < termIdx) || metricInterruptedIds.has(sid)) {
+      supersededCancelledIds.add(sid);
+    }
+  }
+  const suppressedMetricIds = new Set<string>([...settled, ...suppressedCancelled, ...supersededCancelledIds, ...priorCancelledIds]);
+  if (settled.size === 0 && suppressedCancelled.size === 0 && !hasPrior && !hasSupersededCancelled && suppressedMetricIds.size === 0) return { suppressTurn: false, prompt, nextSuppressedCounts: new Map(), suppressedTasks: [] };
 
   const remainingQuota = new Map(priorSuppressed ?? []);
   const nextCounts = new Map<string, number>();
@@ -1523,26 +1552,43 @@ export function filterSettledBackgroundPrompt(
   let trailingBlockIdx = 0;
   const replaceBlocks = (text: string, isTrailing: boolean): string => {
     if (!isTrailing && remainingQuota.size === 0) return text;
-    if (!text.includes("<background-result")) return text;
-    return text.replace(BACKGROUND_RESULT_RE, (full: string, attrText: string) => {
-      const a = isTrailing ? trailingBlocks[trailingBlockIdx++] : parseBackgroundResultAttrs(attrText ?? "");
-      if (!a || a.kind !== "subagent" || !a.sessionID) return full;
-      const sid = a.sessionID, currentReplaceIdx = isTrailing ? replaceIdx++ : -1;
-      const k = `${sid}:${a.state ?? ""}`;
-      const q = remainingQuota.get(k) ?? 0;
-      if (q > 0) {
-        remainingQuota.set(k, q - 1);
-        return suppress(sid, a.description, k, isTrailing);
-      }
-      if (isTrailing && a.state === "cancelled" && (lastTerminalIdx.get(sid) ?? -1) > currentReplaceIdx) {
-        return suppress(sid, a.description, k, true, "cancelled");
-      }
-      if (isTrailing && (settled.has(sid) || (a.state === "cancelled" && suppressedCancelled.has(sid)))) {
-        const reason = a.state === "cancelled" && suppressedCancelled.has(sid) ? suppressedCancelledReasons.get(sid) ?? "cancelled" : undefined;
-        return suppress(sid, a.description, k, true, reason);
-      }
-      return full;
-    });
+    let out = text;
+    if (out.includes("<background-result")) {
+      out = out.replace(BACKGROUND_RESULT_RE, (full: string, attrText: string) => {
+        const a = isTrailing ? trailingBlocks[trailingBlockIdx++] : parseBackgroundResultAttrs(attrText ?? "");
+        if (!a || a.kind !== "subagent" || !a.sessionID) return full;
+        const sid = a.sessionID, currentReplaceIdx = isTrailing ? replaceIdx++ : -1;
+        const k = `${sid}:${a.state ?? ""}`;
+        const q = remainingQuota.get(k) ?? 0;
+        if (q > 0) {
+          remainingQuota.set(k, q - 1);
+          return suppress(sid, a.description, k, isTrailing);
+        }
+        if (isTrailing && a.state === "cancelled" && (lastTerminalIdx.get(sid) ?? -1) > currentReplaceIdx) {
+          return suppress(sid, a.description, k, true, "cancelled");
+        }
+        if (isTrailing && (settled.has(sid) || (a.state === "cancelled" && suppressedCancelled.has(sid)))) {
+          const reason = a.state === "cancelled" && suppressedCancelled.has(sid) ? suppressedCancelledReasons.get(sid) ?? "cancelled" : undefined;
+          return suppress(sid, a.description, k, true, reason);
+        }
+        return full;
+      });
+    }
+    if (out.includes("[subagent ") && suppressedMetricIds.size > 0) {
+      out = out.replace(SUBAGENT_METRIC_BLOCK_RE, (full: string, _lead: string, _block: string, sid: string, outcome: string) => {
+        if (outcome !== "interrupted" || !sid || !suppressedMetricIds.has(sid)) return full;
+        if (isTrailing) {
+          strippedInTrailing = true;
+          const reason = suppressedCancelledReasons.get(sid);
+          if (reason === "reload") sawReload = true;
+          else if (reason === "active") sawActive = true;
+          else if (reason === "cancelled" || supersededCancelledIds.has(sid) || priorCancelledIds.has(sid)) sawCancelled = true;
+          recordSuppressedTask(sid);
+        }
+        return "";
+      });
+    }
+    return out;
   };
 
   const filtered = isPromptArray ? prompt.map((msg) => {
@@ -1551,11 +1597,11 @@ export function filterSettledBackgroundPrompt(
     if (typeof msg?.content === "string") {
       const raw = msg.content, replaced = replaceBlocks(raw, isTrailing);
       if (replaced === raw) {
-        if (isTrailing && stripSystemUpdateBlocks(raw)) hasRemainingTrailing = true;
+        if (isTrailing && stripNonSubstantiveTrailingBlocks(raw)) hasRemainingTrailing = true;
         return msg;
       }
       const cleaned = replaced.trim();
-      if (isTrailing && stripSystemUpdateBlocks(cleaned)) hasRemainingTrailing = true;
+      if (isTrailing && stripNonSubstantiveTrailingBlocks(cleaned)) hasRemainingTrailing = true;
       return { ...msg, content: cleaned };
     }
     if (Array.isArray(msg?.content)) {
@@ -1565,13 +1611,13 @@ export function filterSettledBackgroundPrompt(
         if (part?.type === "text" && typeof part.text === "string") {
           const replaced = replaceBlocks(part.text, isTrailing);
           if (replaced === part.text) {
-            if (isTrailing && stripSystemUpdateBlocks(part.text)) hasRemainingTrailing = true;
+            if (isTrailing && stripNonSubstantiveTrailingBlocks(part.text)) hasRemainingTrailing = true;
             nextContent.push(part);
             continue;
           }
           const cleaned = replaced.trim();
           if (cleaned) {
-            if (isTrailing && stripSystemUpdateBlocks(cleaned)) hasRemainingTrailing = true;
+            if (isTrailing && stripNonSubstantiveTrailingBlocks(cleaned)) hasRemainingTrailing = true;
             nextContent.push({ ...part, text: cleaned });
           }
           changed = true;
@@ -1595,9 +1641,11 @@ export function filterSettledBackgroundPrompt(
   const suppressedReason = suppressTurn
     ? (sawReload ? "reload" : sawActive ? "active" : sawCancelled ? "cancelled" : "duplicate")
     : undefined;
+  const strippedReloadOrActiveCancelled = sawReload || sawActive;
   return {
     suppressTurn,
     ...(suppressedReason ? { suppressedReason } : {}),
+    ...(strippedReloadOrActiveCancelled ? { strippedReloadOrActiveCancelled: true } : {}),
     prompt: filtered,
     nextSuppressedCounts: nextCounts,
     suppressedTasks,
@@ -5680,6 +5728,7 @@ export class AgySessionBridge {
     deferredRestartFlushNotice?: string,
     abortSignal?: AbortSignal,
     overrideFlushed?: readonly string[],
+    strippedReloadOrActiveCancelled = false,
   ) {
     const flushed = overrideFlushed !== undefined ? [...overrideFlushed] : s.bufferedBackgroundResults ? [...s.bufferedBackgroundResults] : [];
     const flushedSet = flushed.length > 0 ? new Set(flushed) : undefined;
@@ -5722,13 +5771,22 @@ export class AgySessionBridge {
     }
     if (deferredRestartFlushNotice && (flushBufferedOnly || flushed.length > 0)) tailBlocks = [{ type: "text", text: deferredRestartFlushNotice }, ...tailBlocks];
     let headBlocks: any[] = [];
-    const isRestartResumePrompt = extractTrailingUserMessages(effectivePrompt).some((m) => msgText(m).includes(RESTART_RESUME_NOTICE_PREFIX));
-    if (sessionState === "resumed" || sessionState === "fresh" || isRestartResumePrompt) {
+    const isRestartOrReloadResumeNotice = extractTrailingUserMessages(effectivePrompt).some((m) => {
+      const t = msgText(m);
+      return t.includes(RESTART_RESUME_NOTICE_PREFIX) || t.includes(RELOAD_RESUME_NOTICE_TEXT);
+    });
+    const hasUnannouncedResumed = this.bridgeOptions.subagentBroker?.hasUnannouncedResumedRuns?.(sessionID) === true;
+    if (sessionState === "resumed" || sessionState === "fresh" || isRestartOrReloadResumeNotice || strippedReloadOrActiveCancelled || hasUnannouncedResumed) {
       if (!reconciledSubagents) await this.bridgeOptions.subagentBroker?.reconcileActiveRuns?.(sessionID).catch(() => {});
       const activeRuns = this.bridgeOptions.subagentBroker?.listActiveRuns?.(sessionID) ?? [];
       if (activeRuns.length > 0) {
-        const list = activeRuns.map((r) => `- ${r.sessionID} (${r.agent}): ${r.description}`).join("\n");
-        headBlocks = [{ type: "text", text: `[OpenCode active subagents: ${activeRuns.length} running]\nAntigravity server-restart notices apply only to Antigravity native subagents and background tasks. These OpenCode subagents are still running in OpenCode and will notify this session via <background-result kind="subagent"> when idle. Wait for their results and do not launch duplicates; use opencode-subagent cancel only if you need to stop one:\n${list}\n[End OpenCode active subagents]` }, ...headBlocks];
+        const list = activeRuns.map((r) => {
+          const resumedFrom = this.bridgeOptions.subagentBroker?.resumedRunOrigin?.(r.sessionID);
+          const statusSuffix = resumedFrom === "restart" ? ", resumed after server restart" : resumedFrom === "reload" ? ", resumed after plugin reload" : "";
+          return `- ${r.sessionID} (${r.agent}${statusSuffix}): ${r.description}`;
+        }).join("\n");
+        headBlocks = [{ type: "text", text: `[OpenCode active subagents: ${activeRuns.length} running]\nThese OpenCode subagents are still running in OpenCode (including any resumed automatically after an OpenCode plugin reload or server restart). Antigravity server-restart notices apply only to Antigravity native subagents and background tasks, and any earlier reload or restart cancel or interrupt notice for these IDs no longer applies. They will notify this session via <background-result kind="subagent"> when idle. Wait for their results and do not launch duplicates; use opencode-subagent cancel only if you need to stop one:\n${list}\n[End OpenCode active subagents]` }, ...headBlocks];
+        this.bridgeOptions.subagentBroker?.markResumedRunsAnnounced?.(sessionID, activeRuns.map((r) => r.sessionID));
       }
     }
 
@@ -6166,6 +6224,7 @@ export class AgySessionBridge {
         const broker = bridge.bridgeOptions.subagentBroker, s = bridge.getOrCreateSession(sessionID), storedCtx = bridge.sessionStoredTurnContext(s);
         let reconciledSubagentsThisTurn = false;
         const priorSuppressed = await bridge.loadSuppressedBackgroundCounts(s);
+        if (broker && typeof broker.waitForHydration === "function") await broker.waitForHydration().catch(() => {});
         const bgFilter = filterSettledBackgroundPrompt(rawPrompt, broker, priorSuppressed);
         await bridge.saveSuppressedBackgroundCounts(s, bgFilter.nextSuppressedCounts);
         let flushBufferedOnly = false;
@@ -6334,7 +6393,7 @@ export class AgySessionBridge {
           history = await raceAbort(bridge.inspectExternalHistory(sessionID, effectivePrompt, ensured.sessionState, priorPrompt));
           if (abortSignal?.aborted) throw new Error("Aborted");
           turnFlushed = s.bufferedBackgroundResults ? [...s.bufferedBackgroundResults] : [];
-          promptBlocks = await raceAbort(bridge.assembleTurnContextBlocks(s, sessionID, agentForTurn, turnContext, storedCtx, ensured.sessionState, historyDecision, history, priorPrompt, effectivePrompt, flushBufferedOnly, ensured.computedInstructions, reconciledSubagentsThisTurn, deferredRestartFlushNotice, abortSignal));
+          promptBlocks = await raceAbort(bridge.assembleTurnContextBlocks(s, sessionID, agentForTurn, turnContext, storedCtx, ensured.sessionState, historyDecision, history, priorPrompt, effectivePrompt, flushBufferedOnly, ensured.computedInstructions, reconciledSubagentsThisTurn, deferredRestartFlushNotice, abortSignal, undefined, bgFilter.strippedReloadOrActiveCancelled === true));
           if (abortSignal?.aborted) throw new Error("Aborted");
         } catch (err) {
           if (bridge.disposed) return handleDisposedDuringPrep();

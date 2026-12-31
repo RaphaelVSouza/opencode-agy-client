@@ -6489,3 +6489,209 @@ describe("SubagentBroker Wave 1 security and reliability regressions", () => {
     }
   });
 });
+
+describe("SubagentBroker reload awareness", () => {
+  test("waitForHydration resolves immediately when idle and waits for in-flight hydration", async () => {
+    await withHarness(async (harness, ctx) => {
+      await harness.broker.waitForHydration();
+      const broker = brokerInternals(harness.broker);
+      const reloadKey = broker.reloadCancelledStorageKey() as string;
+      const gate = makeGate("wait-hydration");
+      const originalGet = ctx.storage.get.bind(ctx.storage);
+      ctx.storage.get = async (key: string) => {
+        if (key === reloadKey) {
+          gate.markEntered();
+          await gate.releasePromise;
+        }
+        return originalGet(key);
+      };
+      const hydrateTask = harness.broker.hydrateReloadCancelledChildren();
+      await gate.enteredPromise;
+      let waited = false;
+      const waitTask = harness.broker.waitForHydration().then(() => {
+        waited = true;
+      });
+      await yieldTick();
+      expect(waited).toBe(false);
+      gate.release();
+      await Promise.all([hydrateTask, waitTask]);
+      expect(waited).toBe(true);
+    });
+  });
+
+  test("cancelledNoticeSuppressionReason returns reload for pendingReloadRuns omitted from reloadCancelledChildren", async () => {
+    await withHarness(async (harness) => {
+      const internal = brokerInternals(harness.broker);
+      const childID = "pending-awaiting-bg-child";
+      seedInterruptedRuns(harness, harness.broker, [
+        { ...makeSubagentRunRecord({ runID: "pending-awaiting-bg-run", childSessionID: childID, description: "waiting bg" }), awaitingBackground: true },
+      ], { reason: "reload" });
+      await harness.broker.hydrateReloadCancelledChildren();
+      expect(internal.reloadCancelledChildren.has(childID)).toBe(false);
+      expect(internal.pendingReloadRuns.has(childID)).toBe(true);
+      expect(harness.broker.cancelledNoticeSuppressionReason(childID)).toBe("reload");
+    });
+  });
+
+  test("hydrateReloadCancelledChildren tracks resumedRunOrigin and announcement state without altering listActiveRuns", async () => {
+    const cases: ReadonlyArray<{ readonly reason: "reload" | "shutdown"; readonly expected: "reload" | "restart"; readonly childID: string; readonly description: string; readonly selective: boolean }> = [
+      { reason: "reload", expected: "reload", childID: "hydrate-origin-reload", description: "reload task", selective: true },
+      { reason: "shutdown", expected: "restart", childID: "hydrate-origin-restart", description: "restart task", selective: false },
+    ];
+    for (const entry of cases) {
+      await withHarness(async (harness) => {
+        seedInterruptedRuns(harness, harness.broker, [
+          makeSubagentRunRecord({ runID: `${entry.childID}-run`, childSessionID: entry.childID, description: entry.description }),
+        ], { reason: entry.reason });
+        await harness.broker.hydrateReloadCancelledChildren();
+        expect(harness.broker.listActiveRuns("p1")).toEqual([{ sessionID: entry.childID, agent: "explore", description: entry.description }]);
+        expect(harness.broker.resumedRunOrigin(entry.childID)).toBe(entry.expected);
+        expect(harness.broker.hasUnannouncedResumedRuns("p1")).toBe(true);
+        expect(harness.broker.hasUnannouncedResumedRuns("other-parent")).toBe(false);
+        if (entry.selective) {
+          harness.broker.markResumedRunsAnnounced("p1", ["other-child"]);
+          expect(harness.broker.hasUnannouncedResumedRuns("p1")).toBe(true);
+          harness.broker.markResumedRunsAnnounced("p1", [entry.childID]);
+        } else {
+          harness.broker.markResumedRunsAnnounced("p1");
+        }
+        expect(harness.broker.hasUnannouncedResumedRuns("p1")).toBe(false);
+      });
+    }
+  });
+
+  test("restoreInterruptedRuns and reconcileActiveRuns preserve resumedFrom and resumedAnnounced on live runs", async () => {
+    {
+      await withHarness(async (harness, ctx) => {
+        const now = Date.now();
+        const childID = "branch-b-busy-child";
+        const internal = brokerInternals(harness.broker);
+        seedResumeChild(harness, childID, "branch-b-busy-run", {
+          state: {
+            messages: [],
+            time: { created: now - 60_000, updated: now - 5_000, busy: now - 5_000 },
+          },
+        });
+        seedInterruptedRuns(harness, harness.broker, [
+          makeSubagentRunRecord({ runID: "branch-b-busy-run", childSessionID: childID, description: "busy restart task", savedAt: now - 10_000 }),
+        ], { savedAt: now - 10_000, reason: "shutdown" });
+        const waitGate = makeGate("branch-b-wait");
+        let released = false;
+        const originalWait = ctx.session.wait.bind(ctx.session);
+        const originalGet = ctx.session.get.bind(ctx.session);
+        ctx.session.wait = async (input: any) => {
+          if (input?.sessionID === childID && !released) {
+            waitGate.markEntered();
+            await waitGate.releasePromise;
+          }
+          return originalWait(input);
+        };
+        ctx.session.get = async (input: any) => {
+          const info = await originalGet(input);
+          if (input?.sessionID === childID && released && info) {
+            return { ...info, outcome: "succeeded", time: { ...info.time, idle: Date.now() } };
+          }
+          return info;
+        };
+        await harness.broker.hydrateReloadCancelledChildren();
+        harness.broker.markResumedRunsAnnounced("p1", [childID]);
+        expect(harness.broker.hasUnannouncedResumedRuns("p1")).toBe(false);
+        const restoreTask = harness.broker.restoreInterruptedRuns();
+        await waitGate.enteredPromise;
+        expect(internal.pendingReloadRuns.has(childID)).toBe(false);
+        expect(harness.broker.resumedRunOrigin(childID)).toBe("restart");
+        expect(harness.broker.hasUnannouncedResumedRuns("p1")).toBe(false);
+        expect(internal.childRuns.get(childID)?.resumedAnnounced).toBe(true);
+        released = true;
+        waitGate.release();
+        await restoreTask;
+        await waitForCondition(() => !harness.broker.hasActiveRuns("p1"));
+      });
+    }
+
+    {
+      await withHarness(async (harness, ctx) => {
+        const now = Date.now();
+        const childID = "branch-d-reload-child";
+        const internal = brokerInternals(harness.broker);
+        seedResumeChild(harness, childID, "branch-d-reload-run");
+        seedInterruptedRuns(harness, harness.broker, [
+          makeSubagentRunRecord({ runID: "branch-d-reload-run", childSessionID: childID, description: "synthetic reload task", savedAt: now - 5_000 }),
+        ], { savedAt: now - 5_000, reason: "reload" });
+        const waitGate = makeGate("branch-d-wait");
+        let syntheticSent = false;
+        const originalSynthetic = ctx.session.synthetic.bind(ctx.session);
+        const originalWait = ctx.session.wait.bind(ctx.session);
+        ctx.session.synthetic = async (input: any) => {
+          if (input?.sessionID === childID) syntheticSent = true;
+          return originalSynthetic(input);
+        };
+        ctx.session.wait = async (input: any) => {
+          if (input?.sessionID === childID && syntheticSent) {
+            waitGate.markEntered();
+            await waitGate.releasePromise;
+          }
+          return originalWait(input);
+        };
+        await harness.broker.hydrateReloadCancelledChildren();
+        const restoreTask = harness.broker.restoreInterruptedRuns();
+        await waitGate.enteredPromise;
+        expect(internal.pendingReloadRuns.has(childID)).toBe(false);
+        expect(harness.broker.resumedRunOrigin(childID)).toBe("reload");
+        expect(harness.broker.hasUnannouncedResumedRuns("p1")).toBe(true);
+        harness.broker.markResumedRunsAnnounced("p1", [childID]);
+        expect(harness.broker.hasUnannouncedResumedRuns("p1")).toBe(false);
+        waitGate.release();
+        await restoreTask;
+        await waitForCondition(() => !harness.broker.hasActiveRuns("p1"));
+      });
+    }
+
+    {
+      await withHarness(async (harness, ctx) => {
+        const now = Date.now();
+        const childID = "reconcile-busy-child";
+        const internal = brokerInternals(harness.broker);
+        seedResumeChild(harness, childID, "reconcile-busy-run", {
+          state: {
+            messages: [],
+            time: { created: now - 60_000, updated: now - 5_000, busy: now - 5_000 },
+          },
+        });
+        seedInterruptedRuns(harness, harness.broker, [
+          makeSubagentRunRecord({ runID: "reconcile-busy-run", childSessionID: childID, description: "reconciled restart task", savedAt: now - 10_000 }),
+        ], { savedAt: now - 10_000, reason: "shutdown" });
+        const waitGate = makeGate("reconcile-wait");
+        let released = false;
+        const originalGet = ctx.session.get.bind(ctx.session);
+        const originalWait = ctx.session.wait.bind(ctx.session);
+        const childInfo = await originalGet({ sessionID: childID });
+        Object.assign(ctx.session, { list: async () => [childInfo] });
+        ctx.session.wait = async (input: any) => {
+          if (input?.sessionID === childID && !released) {
+            waitGate.markEntered();
+            await waitGate.releasePromise;
+          }
+          return originalWait(input);
+        };
+        ctx.session.get = async (input: any) => {
+          const info = await originalGet(input);
+          if (input?.sessionID === childID && released && info) {
+            return { ...info, outcome: "succeeded", time: { ...info.time, idle: Date.now() } };
+          }
+          return info;
+        };
+        await harness.broker.hydrateReloadCancelledChildren();
+        const reconcileTask = harness.broker.reconcileActiveRuns("p1");
+        await waitGate.enteredPromise;
+        expect(internal.pendingReloadRuns.has(childID)).toBe(false);
+        expect(harness.broker.resumedRunOrigin(childID)).toBe("restart");
+        expect(harness.broker.hasUnannouncedResumedRuns("p1")).toBe(true);
+        released = true;
+        waitGate.release();
+        await reconcileTask;
+        await waitForCondition(() => !harness.broker.hasActiveRuns("p1"));
+      });
+    }
+  });
+});

@@ -5786,6 +5786,102 @@ describe("subagent batch suppression deduplication", () => {
       expect(sentPrompts.length).toBe(0);
     }, { opts: { subagentBroker: fakeBroker } });
   });
+
+  test("handles companion subagent metric blocks across suppression, mixed live turns, batch/restart waiting, and prose", async () => {
+    const sentPrompts: any[][] = [];
+    const activeChildren = new Set<string>();
+    const suppressCancelled = new Set<string>(["ses_1"]);
+    const activeByParent = new Map<string, Array<{ sessionID: string; agent: string; description: string }>>();
+    const origins = new Map<string, "reload" | "restart">([["ses_1", "reload"]]);
+    const fakeBroker = makeFakeBroker({
+      owned: ["ses_1", "ses_completed_1", "ses_child_active"],
+      active: activeChildren,
+      suppressed: suppressCancelled,
+      reasons: new Map([["ses_1", "reload"]]),
+      extra: {
+        listActiveRuns: (parentSessionID: string) => activeByParent.get(parentSessionID) ?? [],
+        resumedRunOrigin: (childID: string) => origins.get(childID),
+      },
+    });
+    await withReloadBridge("proj_subagent_metrics", async (bridge) => {
+      installFakeAcp(bridge, sentPrompts, { acpSessionId: "acp-subagent-metrics-1", sessionState: () => "live", history: { contextList: [] } });
+      const model = bridge.createLanguageModel("gemini-4-neon");
+      const sysUpdate = "<system-update>Code Mode catalog updated.</system-update>";
+      const metricSucceeded = "[subagent ses_1 | general | agy-client/gemini-helium#xhigh] outcome=succeeded wall=38.5s\ntools: 2 calls (shell=2)";
+      const metricInterrupted = '[subagent ses_1 | general | agy-client/gemini-helium#xhigh] outcome=interrupted error="user" wall=5m26s\ntools: 8 calls (shell=8)';
+      const bgCancelled = '<background-result kind="subagent" sessionID="ses_1" state="cancelled">Subagent cancelled</background-result>';
+      const userParts = (parts: string[]) => ({
+        role: "user" as const,
+        content: parts.map((text) => ({ type: "text" as const, text })),
+      });
+
+      // 1. Exact repro: reload-cancelled notice plus system-update and succeeded/interrupted metric blocks suppresses the turn.
+      const r1 = await drainStream((await model.doStream({
+        prompt: [userParts([sysUpdate, metricSucceeded, metricInterrupted, bgCancelled])],
+        headers: headersFor("ses_d3616d407ffe6Li7iG1vDpDgyE"),
+      })).stream);
+      expect(r1.rawFinish).toBe("subagent_background_suppressed");
+      expect(sentPrompts.length).toBe(0);
+
+      // 2. Mixed real user prompt strips cancelled notice and interrupted metric, keeps succeeded metric, and injects active subagents on a live session.
+      activeByParent.set("ses_metrics_mixed", [{ sessionID: "ses_1", agent: "general", description: "Long task" }]);
+      const r2 = await drainStream((await model.doStream({
+        prompt: [userParts([sysUpdate, metricSucceeded, metricInterrupted, bgCancelled, "what is the status?"])],
+        headers: headersFor("ses_metrics_mixed"),
+      })).stream);
+      expect(r2.rawFinish).toBe("end_turn");
+      expect(sentPrompts.length).toBe(1);
+      const mixedText = promptText(sentPrompts[0]);
+      expect(mixedText).not.toContain("Subagent cancelled");
+      expect(mixedText).not.toContain("outcome=interrupted");
+      expect(mixedText).toContain("what is the status?");
+      expect(mixedText).toContain(metricSucceeded);
+      expect(mixedText).toContain("[OpenCode active subagents: 1 running]");
+      expect(mixedText).toContain("- ses_1 (general, resumed after plugin reload): Long task");
+      expect(mixedText).toContain("including any resumed automatically after an OpenCode plugin reload or server restart");
+
+      // 3. Piggyback metrics preserve subagent_batch_waiting and subagent_restart_waiting for restart and reload notices.
+      sentPrompts.length = 0;
+      const piggybackMetric = "[subagent ses_old | explore] outcome=succeeded wall=10s";
+      activeChildren.add("ses_child_active");
+      const bgCompleted = '<background-result kind="subagent" sessionID="ses_completed_1" state="completed">Result completed</background-result>';
+      const rBatch = await drainStream((await model.doStream({
+        prompt: [userParts([bgCompleted, piggybackMetric])],
+        headers: headersFor("ses_metrics_batch"),
+      })).stream);
+      expect(rBatch.rawFinish).toBe("subagent_batch_waiting");
+      expect(sentPrompts.length).toBe(0);
+
+      activeByParent.set("ses_metrics_restart", [{ sessionID: "ses_child_active", agent: "explore", description: "Restart task" }]);
+      const rRestart = await drainStream((await model.doStream({
+        prompt: [userParts(["The server restarted while you were working. Continue from where you left off without repeating completed work.", piggybackMetric])],
+        headers: headersFor("ses_metrics_restart"),
+      })).stream);
+      expect(rRestart.rawFinish).toBe("subagent_restart_waiting");
+      expect(sentPrompts.length).toBe(0);
+
+      activeByParent.set("ses_metrics_reload", [{ sessionID: "ses_child_active", agent: "explore", description: "Reload task" }]);
+      const rReload = await drainStream((await model.doStream({
+        prompt: [userParts(["[OpenCode plugin reloaded; continue from where you left off.]", piggybackMetric])],
+        headers: headersFor("ses_metrics_reload"),
+      })).stream);
+      expect(rReload.rawFinish).toBe("subagent_restart_waiting");
+      expect(sentPrompts.length).toBe(0);
+
+      // 7. User prose mentioning a metric block mid-sentence is neither stripped nor treated as non-substantive.
+      const proseText = "Please inspect [subagent ses_1 | general] outcome=interrupted in the log";
+      const proseMsg = { role: "user", content: proseText };
+      const proseOnly = filterSettledBackgroundPrompt([proseMsg], fakeBroker);
+      expect(proseOnly.suppressTurn).toBe(false);
+      expect(proseOnly.prompt[0]).toBe(proseMsg);
+      const proseMixed = filterSettledBackgroundPrompt([userParts([bgCancelled, proseText])], fakeBroker);
+      expect(proseMixed.suppressTurn).toBe(false);
+      expect(proseMixed.strippedReloadOrActiveCancelled).toBe(true);
+      const proseMixedText = promptText(proseMixed.prompt.flatMap((m) => (Array.isArray(m.content) ? m.content : [])));
+      expect(proseMixedText).toContain(proseText);
+      expect(proseMixedText).not.toContain("Subagent cancelled");
+    }, { opts: { subagentBroker: fakeBroker } });
+  });
 });
 
 describe("subagent batch idle-drain flush", () => {
@@ -6846,6 +6942,90 @@ describe("subagent restored context and suppressed background counts", () => {
       expect(reconcileCalls).toEqual(["ses_restart_reconcile"]);
       expect(restart.text).toContain("> **Background task** · `1 running`");
       expect(restart.text).toContain("reconciled ses\\_restart\\_reconcile");
+    }, { opts: { subagentBroker: fakeBroker } });
+  });
+
+  test("injects active subagents on live reload-resume notices, unannounced resumed runs, and awaits hydration before filtering", async () => {
+    const sentPrompts: any[][] = [];
+    const activeByParent = new Map<string, Array<{ sessionID: string; agent: string; description: string }>>();
+    const origins = new Map<string, "reload" | "restart">();
+    const unannounced = new Set<string>();
+    const announcedCalls: Array<{ parentID: string; childIDs: string[] }> = [];
+    const hydratedSuppressed = new Set<string>();
+    let hydrationCalls = 0;
+    const fakeBroker = makeFakeBroker({
+      owned: ["ses_hydrated_1"],
+      suppressed: hydratedSuppressed,
+      extra: {
+        waitForHydration: async () => {
+          hydrationCalls += 1;
+          await Promise.resolve();
+          hydratedSuppressed.add("ses_hydrated_1");
+        },
+        listActiveRuns: (parentSessionID: string) => activeByParent.get(parentSessionID) ?? [],
+        hasUnannouncedResumedRuns: (parentSessionID: string) => unannounced.has(parentSessionID),
+        resumedRunOrigin: (childID: string) => origins.get(childID),
+        markResumedRunsAnnounced: (parentSessionID: string, childIDs: readonly string[]) => {
+          announcedCalls.push({ parentID: parentSessionID, childIDs: [...childIDs] });
+          unannounced.delete(parentSessionID);
+        },
+      },
+    });
+    await withReloadBridge("proj_reload_awareness", async (bridge) => {
+      installFakeAcp(bridge, sentPrompts, { acpSessionId: "acp-reload-awareness-1", sessionState: () => "live" });
+      const model = bridge.createLanguageModel("gemini-4-neon");
+
+      const userText = (text: string) => ({ role: "user" as const, content: [{ type: "text" as const, text }] });
+
+      // 4. Reload resume notice mixed with user text on a live session injects active subagents with reload origin.
+      activeByParent.set("ses_live_reload_notice", [{ sessionID: "ses_child_reload", agent: "general", description: "Resume reload work" }]);
+      origins.set("ses_child_reload", "reload");
+      const rReload = await drainStream((await model.doStream({
+        prompt: [userText("[OpenCode plugin reloaded; continue from where you left off.]\nCheck progress.")],
+        headers: headersFor("ses_live_reload_notice"),
+      })).stream);
+      expect(rReload.rawFinish).toBe("end_turn");
+      expect(sentPrompts.length).toBe(1);
+      expect(promptText(sentPrompts[0])).toContain("[OpenCode active subagents: 1 running]");
+      expect(promptText(sentPrompts[0])).toContain("- ses_child_reload (general, resumed after plugin reload): Resume reload work");
+
+      // 5. Unannounced resumed run injects once on a live user turn, marks announced, and omits on the next live turn.
+      sentPrompts.length = 0;
+      activeByParent.set("ses_live_unannounced", [{ sessionID: "ses_child_unannounced", agent: "explore", description: "Background scan" }]);
+      origins.set("ses_child_unannounced", "reload");
+      unannounced.add("ses_live_unannounced");
+      const rFirst = await drainStream((await model.doStream({
+        prompt: [userText("Next question")],
+        headers: headersFor("ses_live_unannounced"),
+      })).stream);
+      expect(rFirst.rawFinish).toBe("end_turn");
+      expect(promptText(sentPrompts[0])).toContain("[OpenCode active subagents: 1 running]");
+      expect(promptText(sentPrompts[0])).toContain("- ses_child_unannounced (explore, resumed after plugin reload): Background scan");
+      expect(announcedCalls).toContainEqual({ parentID: "ses_live_unannounced", childIDs: ["ses_child_unannounced"] });
+
+      sentPrompts.length = 0;
+      const rSecond = await drainStream((await model.doStream({
+        prompt: [
+          userText("Next question"),
+          { role: "assistant" as const, content: [{ type: "text" as const, text: "Acknowledged." }] },
+          userText("Follow up"),
+        ],
+        headers: headersFor("ses_live_unannounced"),
+      })).stream);
+      expect(rSecond.rawFinish).toBe("end_turn");
+      expect(promptText(sentPrompts[0])).not.toContain("[OpenCode active subagents:");
+
+      // 6. doStream awaits broker.waitForHydration() before filterSettledBackgroundPrompt suppresses reload-cancelled notices.
+      sentPrompts.length = 0;
+      hydrationCalls = 0;
+      hydratedSuppressed.clear();
+      const rHydrate = await drainStream((await model.doStream({
+        prompt: [userText('<background-result kind="subagent" sessionID="ses_hydrated_1" state="cancelled">Subagent cancelled</background-result>')],
+        headers: headersFor("ses_hydration_gate"),
+      })).stream);
+      expect(hydrationCalls).toBe(1);
+      expect(rHydrate.rawFinish).toBe("subagent_background_suppressed");
+      expect(sentPrompts.length).toBe(0);
     }, { opts: { subagentBroker: fakeBroker } });
   });
 

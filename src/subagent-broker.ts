@@ -54,6 +54,7 @@ interface SubagentRun {
   readonly persistedSavedAt?: number;
   lastAssistantCount?: number; childSessionID?: string; promptDispatched?: boolean; detached: boolean; succeeded: boolean; childSettled: boolean;
   abortCode?: string; abortMessage?: string; preserveUnsettled?: boolean; settlePromise?: Promise<void>; completionPromise?: Promise<void>;
+  resumedFrom?: "reload" | "restart"; resumedAnnounced?: boolean;
 }
 type ChildGuardRun = Readonly<Pick<SubagentRun, "parentCwd" | "readOnly" | "childSessionID">> & { readonly model: { readonly providerID: string } };
 type ValidatedSubagentInput =
@@ -1004,7 +1005,7 @@ function buildSubagentInstructions(subagents: readonly SubagentTarget[], options
     "pass sessionID to continue a previous subagent session. DO NOT poll or duplicate a running subagent's work; end your response or work on non-overlapping tasks while waiting. " +
     "Use cancel with a child sessionID only when the user asks or to stop and redirect a running subagent before sending a new prompt. " +
     'A <background-result kind="subagent" state="running"> message is an interim update while background work (such as a shell command) is still running inside that child session; wait for state="completed" before reporting the subagent as finished, or call cancel with its sessionID if the interim result is already sufficient. ' +
-    "Antigravity server-restart notices apply only to Antigravity native subagents and background tasks; OpenCode subagents run in OpenCode and auto-resume across plugin reloads, so wait for <background-result kind=\"subagent\"> and do not launch duplicate runs. " +
+    "Antigravity server-restart notices apply only to Antigravity native subagents and background tasks; OpenCode subagents run in OpenCode and auto-resume across plugin reloads and server restarts. Ignore earlier reload or restart interruption notices for active OpenCode subagents, wait for <background-result kind=\"subagent\">, and do not launch duplicate runs. " +
     `OpenCode subagent runs cannot access credential or secret paths, including .gemini (such as Antigravity brain/<id>/scratch); assign any temporary files to a task-specific directory under ${path.join(os.tmpdir(), "opencode")} or inside the workspace.\n\n` +
     `Available subagents (${sorted.map((a) => a.id).join(", ")}):\n${summary}`
   );
@@ -1059,7 +1060,7 @@ export class SubagentBroker {
   private readonly reloadCancelledChildren = new Map<string, number>();
   private readonly revocationEpochs = new Map<string, number>();
   private readonly interruptedEpochs = new Map<string, number>();
-  private readonly pendingReloadRuns = new Map<string, { readonly parentSessionID: string; readonly sessionID: string; readonly agent: string; readonly description: string; readonly readOnly: boolean; readonly parentCwd: string; readonly providerID: string; readonly model?: SubagentModel; readonly savedAt: number; readonly promptHash?: string }>();
+  private readonly pendingReloadRuns = new Map<string, { readonly parentSessionID: string; readonly sessionID: string; readonly agent: string; readonly description: string; readonly readOnly: boolean; readonly parentCwd: string; readonly providerID: string; readonly model?: SubagentModel; readonly savedAt: number; readonly promptHash?: string; readonly resumedFrom?: "reload" | "restart"; resumedAnnounced?: boolean }>();
   private readonly reconcileInFlight = new Map<string, Promise<{ readonly listed: any[]; readonly listAttempted: boolean }>>();
   private hydrationPromise?: Promise<void>;
   private readonly completedRuns = new Map<string, { readonly parentSessionID: string; readonly status: "completed" | "failed" | "cancelled"; readonly error?: string; readonly finishedAt: number }>();
@@ -1258,6 +1259,8 @@ export class SubagentBroker {
   cancelledNoticeSuppressionReason(childSessionID: string): "reload" | "active" | undefined {
     this.pruneMapByAge(this.reloadCancelledChildren, SHUTDOWN_RESUME_TTL_MS);
     if (this.reloadCancelledChildren.has(childSessionID)) return "reload";
+    this.pruneMapByAge(this.pendingReloadRuns, SHUTDOWN_RESUME_TTL_MS, (r) => r.savedAt);
+    if (this.pendingReloadRuns.has(childSessionID)) return "reload";
     if (this.childRuns.has(childSessionID)) return "active";
     return undefined;
   }
@@ -1327,6 +1330,10 @@ export class SubagentBroker {
     return task;
   }
 
+  waitForHydration(): Promise<void> {
+    return this.hydrationPromise ?? Promise.resolve();
+  }
+
   private async hydrateReloadCancelledChildrenInternal(): Promise<void> {
     let reloadCancelledRaw: unknown;
     let workspaceRec: StoredInterruptedRuns | undefined;
@@ -1374,6 +1381,8 @@ export class SubagentBroker {
               ...(parsedModel ? { model: parsedModel } : {}),
               savedAt: now,
               ...(nonEmpty(item.promptHash) ? { promptHash: nonEmpty(item.promptHash) } : {}),
+              resumedFrom: rec.reason === "shutdown" ? "restart" : "reload",
+              resumedAnnounced: false,
             });
           }
         }
@@ -1421,6 +1430,38 @@ export class SubagentBroker {
       out.push({ sessionID: p.sessionID, agent: p.agent, description: p.description });
     }
     return out;
+  }
+
+  resumedRunOrigin(childSessionID: string): "reload" | "restart" | undefined {
+    this.pruneMapByAge(this.pendingReloadRuns, SHUTDOWN_RESUME_TTL_MS, (r) => r.savedAt);
+    return this.childRuns.get(childSessionID)?.resumedFrom ?? this.pendingReloadRuns.get(childSessionID)?.resumedFrom;
+  }
+
+  hasUnannouncedResumedRuns(parentSessionID: string): boolean {
+    this.pruneMapByAge(this.pendingReloadRuns, SHUTDOWN_RESUME_TTL_MS, (r) => r.savedAt);
+    for (const id of this.parentRuns.get(parentSessionID) ?? []) {
+      const r = this.runs.get(id);
+      if (r && !r.childSettled && r.resumedFrom !== undefined && r.resumedAnnounced !== true) return true;
+    }
+    for (const p of this.pendingReloadRuns.values()) {
+      if (p.parentSessionID === parentSessionID && p.resumedFrom !== undefined && p.resumedAnnounced !== true) return true;
+    }
+    return false;
+  }
+
+  markResumedRunsAnnounced(parentSessionID: string, sessionIDs?: readonly string[]): void {
+    const filter = sessionIDs ? new Set(sessionIDs) : undefined;
+    for (const id of this.parentRuns.get(parentSessionID) ?? []) {
+      const r = this.runs.get(id);
+      if (!r || r.childSettled || r.resumedFrom === undefined) continue;
+      if (filter && (!r.childSessionID || !filter.has(r.childSessionID))) continue;
+      r.resumedAnnounced = true;
+    }
+    for (const p of this.pendingReloadRuns.values()) {
+      if (p.parentSessionID !== parentSessionID || p.resumedFrom === undefined) continue;
+      if (filter && !filter.has(p.sessionID)) continue;
+      p.resumedAnnounced = true;
+    }
   }
 
   private async filterWorkspaceChildCandidates(
@@ -1502,6 +1543,11 @@ export class SubagentBroker {
         const parentCwd = nonEmpty(parentInfo.location?.directory) || this.workspaceRoot;
         const run = this.beginRun({ parentSessionID, parentAgent, cwd: parentCwd }, description, { id: agent, model, readOnly: isReadOnlySubagent(subMeta.readOnly, agent), description: "" }, { runID: nonEmpty(subMeta.runID) || undefined, continueSessionID: child.id, childSessionID: child.id, detached: true, promptHash });
         run.promptDispatched = true;
+        const pending = this.pendingReloadRuns.get(child.id);
+        if (pending?.resumedFrom) {
+          run.resumedFrom = pending.resumedFrom;
+          run.resumedAnnounced = pending.resumedAnnounced === true;
+        }
         this.pendingReloadRuns.delete(child.id);
         run.completionPromise = this.completeBackgroundRun(run, child.id, 0);
       }
@@ -2168,6 +2214,7 @@ export class SubagentBroker {
           run.promptDispatched = true;
           const latestChild = await this.ctx.session.get({ sessionID: childSessionID }).catch(() => child);
           if (itemInvalidated({ afterClaim: true }) || run.controller.signal.aborted || run.childSettled) { this.finishRun(run); if (this.disposed) return; dropItem(item); continue; }
+          const priorPending = this.pendingReloadRuns.get(childSessionID);
           if (awaitingBackground && !isShutdown) {
             const restoredJobs: Array<readonly [string, BackgroundJobEntry]> = [];
             for (const pair of Array.isArray(item.backgroundJobs) ? item.backgroundJobs : []) {
@@ -2192,11 +2239,19 @@ export class SubagentBroker {
             } else {
               run.awaitingBackground = false;
             }
+            run.resumedFrom = isShutdown ? "restart" : "reload";
+            run.resumedAnnounced = priorPending?.resumedAnnounced === true;
             dropItem(item);
             run.completionPromise = this.completeBackgroundRun(run, childSessionID, priorCount, priorLastText);
             continue;
           }
-          if (isChildSessionBusy(latestChild)) { dropItem(item); run.completionPromise = this.completeBackgroundRun(run, childSessionID, 0); continue; }
+          if (isChildSessionBusy(latestChild)) {
+            run.resumedFrom = isShutdown ? "restart" : "reload";
+            run.resumedAnnounced = priorPending?.resumedAnnounced === true;
+            dropItem(item);
+            run.completionPromise = this.completeBackgroundRun(run, childSessionID, 0);
+            continue;
+          }
           if (typeof latestChild?.time?.idle === "number" && Number.isFinite(latestChild.time.idle) && latestChild.time.idle > itemSavedAt && latestChild?.outcome === "succeeded") {
             this.finishRun(run); dropItem(item); continue;
           }
@@ -2212,6 +2267,8 @@ export class SubagentBroker {
           catch { this.reloadCancelledChildren.delete(childSessionID); this.finishRun(run); await this.persistReloadCancelledChildren(); dropItem(item); continue; }
           if (itemInvalidated({ afterClaim: true }) || run.controller.signal.aborted || run.childSettled) { this.finishRun(run); if (this.disposed) return; dropItem(item); continue; }
           dropItem(item, { preserveReloadCancellation: true });
+          run.resumedFrom = isShutdown ? "restart" : "reload";
+          run.resumedAnnounced = priorPending?.resumedAnnounced === true;
           run.completionPromise = this.completeBackgroundRun(run, childSessionID, priorCount, "", resumeBaseline);
         }
       } finally {
