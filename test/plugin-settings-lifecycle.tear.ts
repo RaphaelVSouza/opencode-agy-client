@@ -1,7 +1,7 @@
 import net from "node:net";
 import { assert, choice, host, test, type Choice } from "@anomaly/tear/mbt";
 import plugin from "../src/index.js";
-import { DEFAULT_EFFECTIVE_SETTINGS, SETTINGS_STORAGE_KEY } from "../src/settings-store.js";
+import { DEFAULT_EFFECTIVE_SETTINGS, SETTINGS_MIGRATED_STORAGE_KEY, SETTINGS_STORAGE_KEY } from "../src/settings-store.js";
 
 const TOKEN_ENV = "OPENCODE_AGY_QUOTA_BRIDGE_TOKEN";
 const PORT_ENV = "OPENCODE_AGY_QUOTA_BRIDGE_PORT";
@@ -109,6 +109,7 @@ type Action =
   | { readonly op: "siblingTokenCheck" }
   | { readonly op: "reloadThenShutdown" }
   | { readonly op: "toggleStorageFault" }
+  | { readonly op: "startupReadFault"; readonly key: string }
   | { readonly op: "dispose" };
 
 interface Reply {
@@ -140,6 +141,8 @@ interface Reply {
   readonly tokenConfigured?: boolean;
   readonly portSource?: string;
   readonly snapshotConsistent?: boolean;
+  readonly causePreserved?: boolean;
+  readonly writeCount?: number;
 }
 
 interface MutationRecord {
@@ -195,6 +198,7 @@ interface Snap {
   readonly envPortLock: boolean;
   readonly generatedTokenTreatedAsExternal: boolean;
   readonly storageFault: boolean;
+  readonly startupReadFaults: number;
   readonly websearchDefault: boolean;
   readonly providerActivation: "auto" | "enabled" | "unknown";
   readonly providerReloads: number;
@@ -207,6 +211,7 @@ interface App {
   readonly envBackup: Record<string, string | undefined>;
   readonly storageMap: Map<string, any>;
   storageFault: boolean;
+  startupReadFaults: number;
   envTokenLock: boolean;
   envPortLock: boolean;
   readonly mcpConfigEntries: ReadonlyArray<readonly [string, any]>;
@@ -689,6 +694,7 @@ const buildSnapshot = (app: App, raw: any, statusParsed: boolean): Snap => {
     envPortLock: app.envPortLock,
     generatedTokenTreatedAsExternal: app.flags.generatedTokenTreatedAsExternal,
     storageFault: app.storageFault,
+    startupReadFaults: app.startupReadFaults,
     websearchDefault: app.websearchDefault,
     providerActivation: app.providerActivation,
     providerReloads: app.providerReloads,
@@ -916,6 +922,7 @@ const pluginHost = host<App, Action, Reply, Snap>({
       envBackup,
       storageMap,
       storageFault: false,
+      startupReadFaults: 0,
       envTokenLock: false,
       envPortLock: false,
       mcpConfigEntries: [
@@ -1419,6 +1426,32 @@ const pluginHost = host<App, Action, Reply, Snap>({
         };
       }
 
+      if (action.op === "startupReadFault") {
+        const cause = new Error("injected storage read fault");
+        let writeCount = 0;
+        let causePreserved = false;
+        // setup must reject on the read, so no other host surface is needed; legacy options tempt an import.
+        const faultCtx: any = {
+          location: app.location,
+          options: { skills: false },
+          storage: {
+            get: async (key: string) => {
+              if (key === action.key) throw cause;
+              return cloneJson(app.storageMap.get(key));
+            },
+            set: async () => { writeCount += 1; },
+            remove: async () => { writeCount += 1; },
+          },
+        };
+        try {
+          await plugin.setup(faultCtx);
+        } catch (error) {
+          causePreserved = error instanceof Error && error.cause === cause;
+        }
+        app.startupReadFaults += 1;
+        return { op: action.op, causePreserved, writeCount, threw: false };
+      }
+
       if (action.op === "dispose") {
         app.disposeCalls += 1;
         if (app.disposePhase === "none") app.disposePhase = "started";
@@ -1516,6 +1549,7 @@ export default test<Action, Record<string, never>, { plugin: typeof pluginHost }
   concurrency: 2,
   cover: {
     "storage-fault-hit": 5,
+    "storage-read-fault-hit": 5,
     "env-lock-hit": 5,
     "disposed-once": 5,
   },
@@ -1578,6 +1612,8 @@ export default test<Action, Record<string, never>, { plugin: typeof pluginHost }
     add({ op: "siblingTokenCheck" }, 2);
     add({ op: "reloadThenShutdown" }, w.step >= 10 ? 3 : 1);
     add({ op: "toggleStorageFault" }, 3);
+    add({ op: "startupReadFault", key: SETTINGS_STORAGE_KEY }, 2);
+    add({ op: "startupReadFault", key: SETTINGS_MIGRATED_STORAGE_KEY }, 2);
     add({ op: "dispose" }, w.step >= 9 ? 8 : 2);
     return options;
   },
@@ -1771,6 +1807,12 @@ export default test<Action, Record<string, never>, { plugin: typeof pluginHost }
       return;
     }
 
+    if (action.op === "startupReadFault") {
+      assert(r.causePreserved === true, "startup-read-fault-rejects-with-cause", "setup did not reject with the storage error as cause");
+      assert(r.writeCount === 0, "startup-read-fault-writes-nothing", "setup wrote to storage " + String(r.writeCount) + " times after a failed read");
+      return;
+    }
+
     if (action.op === "dispose") {
       assert(r.cleanupSettled === true, "dispose-cleanup-settled", "dispose cleanup did not settle");
       assert(r.cleanupRejected === false, "dispose-cleanup-does-not-reject", "cleanup promise rejected");
@@ -1785,6 +1827,7 @@ export default test<Action, Record<string, never>, { plugin: typeof pluginHost }
     w.collect(snap.providerActivation, "provider-activation");
     if (snap.mutationsPending) w.collect("mutations-pending");
     if (snap.storageFault) w.collect("storage-fault-hit");
+    if (snap.startupReadFaults > 0) w.collect("storage-read-fault-hit");
     if (snap.envTokenLock || snap.envPortLock) w.collect("env-lock-hit");
     if (snap.disposed && snap.rpcDisposeCalls === 1 && snap.transformDisposeCounts.mcp === 1 && snap.quotaBridgeClosedAfterDispose) w.collect("disposed-once");
     assert(!snap.generatedTokenTreatedAsExternal, "generated-env-token-never-treated-as-external-lock", "plugin-generated quota token was reported or locked as external env token");
