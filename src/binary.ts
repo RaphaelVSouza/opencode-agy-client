@@ -292,15 +292,27 @@ export const resolveExplicitAcpAuthMethod = (env: NodeJS.ProcessEnv = process.en
 export const hasEnvGeminiApiKey = (env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): boolean =>
   Boolean(findEnvValue(env, "GEMINI_API_KEY", platform === "win32")?.trim());
 
-/** Builds child env for spawning `agy`, scrubbing colliding API-key vars unless `gemini-api-key` auth is selected. */
+/** Builds child env for spawning `agy`, stripping inherited `OPENCODE_*` vars and colliding credentials outside the active auth method. */
 export function buildAgySpawnEnv(source: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform, configuredMethod?: string, apiKey?: string, overrides?: NodeJS.ProcessEnv): Record<string, string | undefined> {
-  const isWin = platform === "win32", env: Record<string, string | undefined> = overrides ? { ...source, ...overrides } : { ...source };
+  const isWin = platform === "win32", norm = (k: string) => (isWin ? k.toUpperCase() : k);
+  const env: Record<string, string | undefined> = {};
+  for (const [key, value] of Object.entries(source)) {
+    if (!norm(key).startsWith("OPENCODE_")) env[key] = value;
+  }
+  for (const [key, value] of Object.entries(overrides ?? {})) {
+    const n = norm(key);
+    if (isWin) {
+      for (const existing of Object.keys(env)) {
+        if (norm(existing) === n) delete env[existing];
+      }
+    }
+    env[key] = value;
+  }
   const method = resolveExplicitAcpAuthMethod(env, configuredMethod, platform), doomed = new Set([QUOTA_BRIDGE_TOKEN_ENV]);
   if (method !== "gemini-api-key") {
     doomed.add("GEMINI_API_KEY"); doomed.add("GOOGLE_API_KEY");
     if (method !== "agent-platform") doomed.add("GOOGLE_APPLICATION_CREDENTIALS");
   }
-  const norm = (k: string) => (isWin ? k.toUpperCase() : k);
   const trimmedApiKey = method === "gemini-api-key" && typeof apiKey === "string" ? apiKey.trim() : "";
   for (const key of Object.keys(env)) {
     const n = norm(key);
