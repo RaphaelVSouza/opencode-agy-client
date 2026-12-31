@@ -9,7 +9,7 @@ import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import nodeModule from "node:module";
 import { Host, Runtime } from "psychoscript";
-import { PEM_TRIGGER_RE, editDistance, formatError, hasNonDriveColon, isPathInsideRoot, isSensitiveExternalPath, isSensitiveRelativePath, mightContainSecret, sanitizeProcessEnv, scrubDeepValue, scrubSecrets, suggestNames, toPosixPath, utf8SafePrefixEnd } from "./security.mjs";
+import { PEM_TRIGGER_RE, analyzeSecretTriggers, editDistance, fitsUtf8Bytes, formatError, hasNonDriveColon, isPathInsideRoot, isSensitiveExternalPath, isSensitiveRelativePath, sanitizeProcessEnv, scrubDeepValue, scrubSecrets, suggestNames, toPosixPath, utf8SafePrefixEnd } from "./security.mjs";
 
 const stripTypeScriptTypes = typeof nodeModule?.stripTypeScriptTypes === "function" ? nodeModule.stripTypeScriptTypes : undefined;
 const TS_STRIP_PREFIX = "async function __codeModeScriptBody() {\n";
@@ -61,9 +61,9 @@ const CODE_MODE_ENV_KEYS = ["OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES", "OPE
 const BINARY_EXTENSIONS = new Set([".7z", ".avi", ".bmp", ".db", ".dll", ".dta", ".dylib", ".eot", ".exe", ".gif", ".gz", ".ico", ".jpeg", ".jpg", ".lockb", ".mov", ".mp3", ".mp4", ".parquet", ".pdf", ".png", ".pyc", ".rar", ".so", ".sqlite", ".sqlite3", ".tar", ".ttf", ".wasm", ".wav", ".webp", ".woff", ".woff2", ".zip"]);
 const DIAGNOSTIC_KINDS = new Set(["ParseError", "UnsupportedSyntax", "UnknownTool", "InvalidToolInput", "InvalidToolOutput", "InvalidDataValue", "ToolCallLimitExceeded", "TimeoutExceeded", "ToolFailure", "ExecutionFailure", "Truncated"]);
 const DIAGNOSTIC_HINTS = [
-  [/(?:Unknown identifier '?)(setTimeout|setInterval|setImmediate|clearTimeout|clearInterval)'?\b|\b(setTimeout|setInterval|setImmediate|clearTimeout|clearInterval)\b[^.\n]*\bnot defined\b/, "No timers (setTimeout/setInterval) exist in Code Mode; use tool wait_for/timeout options or return immediately."],
+  [/(?:Unknown identifier '?)(setTimeout|setInterval|setImmediate|clearTimeout|clearInterval)'?\b|\b(setTimeout|setInterval|setImmediate|clearTimeout|clearInterval)\b[^.\n]*\bnot defined\b/, "No timers (setTimeout/setInterval/setImmediate/clearTimeout/clearInterval) exist in Code Mode; use tool timeoutMs options or return immediately."],
   [/(?:Unknown identifier '?)(eval|Function)'?\b|\b(eval|Function)\b[^.\n]*\bnot defined\b/, "Dynamic eval/Function is unavailable in Code Mode; run static JS directly."],
-  [/(?:Unknown identifier '?)(require|process|Buffer)'?\b|\b(require|process|Buffer)\b[^.\n]*\bnot defined\b|Cannot import\s+"[^"]+": this runtime doesn'?t provide it/, "Node globals (require/process/Buffer) are unavailable in Code Mode; use tools.* and standard JS."],
+  [/(?:Unknown identifier '?)(require|process|Buffer)'?\b|\b(require|process|Buffer)\b[^.\n]*\bnot defined\b|Cannot import\s+"[^"]+": this runtime doesn'?t provide it/, "Node globals (require/process/Buffer) and module imports are unavailable in Code Mode; use tools.* and standard JS."],
 ];
 const NAMED_HTML_ENTITIES = { "&nbsp;": " ", "&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": '"', "&#39;": "'", "&apos;": "'", "&ndash;": "-", "&mdash;": "--", "&hellip;": "...", "&copy;": "(c)", "&rarr;": "->", "&larr;": "<-" };
 
@@ -110,11 +110,14 @@ export function scrubJsonValue(rawText) {
 
 function assertReadablePath(absolute, rootOrDisplay, isExternal = false) {
   if (isExternal) {
-    if (isSensitiveExternalPath(absolute)) throw new Error(`Refusing to read a sensitive file: ${rootOrDisplay ?? absolute}`);
+    if (isSensitiveExternalPath(absolute)) {
+      const display = scrubSecrets(path.posix.basename(toPosixPath(rootOrDisplay ?? absolute)) || "external path");
+      throw new Error(`Refusing to access a sensitive path: ${display}`);
+    }
     return;
   }
   const relative = path.relative(rootOrDisplay, absolute);
-  if (isSensitiveRelativePath(relative, SENSITIVE_PATH_OPTIONS)) throw new Error(`Refusing to read a sensitive file: ${relative}`);
+  if (isSensitiveRelativePath(relative, SENSITIVE_PATH_OPTIONS)) throw new Error(`Refusing to access a sensitive path: ${relative}`);
 }
 
 function formatDisplayPath(root, absolute, isExternal) {
@@ -131,12 +134,12 @@ async function realDirectoryInsideRoot(root, target) {
 
 async function resolveAccessiblePath(root, candidate, context) {
   if (typeof candidate !== "string" || !candidate.trim()) throw new TypeError("path must be a non-empty string");
-  if (hasNonDriveColon(candidate)) throw new Error(`Refusing to access path with a colon or Alternate Data Stream: ${candidate}`);
+  if (hasNonDriveColon(candidate)) throw new Error(`Refusing to access path containing a colon or NTFS Alternate Data Stream: ${candidate}`);
   const checkExternalPath = context?.checkExternalPath, tool = context?.tool ?? "read", pattern = context?.pattern;
   const requestExternalApproval = async (targetPath, boundaryDir) => {
     for (const p of [boundaryDir, targetPath]) assertReadablePath(p, toPosixPath(p), true);
     const approved = await checkExternalPath({ tool, targetPath, boundaryDir, ...(pattern !== undefined ? { pattern } : {}) });
-    if (!approved || typeof approved.boundary !== "string" || !path.isAbsolute(approved.boundary)) throw new Error(`External path permission returned an invalid boundary for: ${candidate}`);
+    if (!approved || typeof approved.boundary !== "string" || !path.isAbsolute(approved.boundary)) throw new Error(`External path permission returned an invalid approved directory for: ${candidate}`);
     const approvedBoundary = await fs.realpath(approved.boundary);
     assertReadablePath(approvedBoundary, toPosixPath(approvedBoundary), true);
     return approvedBoundary;
@@ -153,7 +156,7 @@ async function resolveAccessiblePath(root, candidate, context) {
     if (isPathInsideRoot(root, real)) { assertReadablePath(real, root); return { real, boundary: root, isExternal: false, stat: undefined }; }
   } else {
     assertReadablePath(lexical, toPosixPath(lexical), true);
-    if (typeof checkExternalPath !== "function") throw new Error(`Path is outside the workspace: ${candidate}`);
+    if (typeof checkExternalPath !== "function") throw new Error(`Path is outside the workspace: ${candidate} (request access within the workspace or an approved directory)`);
     try { real = await fs.realpath(lexical); } catch (error) {
       if (!isMissingPathError(error)) throw error;
       let cursor = lexical, ancestorReal, suffixSegments = [];
@@ -190,7 +193,7 @@ async function resolveAccessiblePath(root, candidate, context) {
   const approvedBoundary = await requestExternalApproval(real, boundaryDir), finalReal = await fs.realpath(real);
   if (!isPathInsideRoot(approvedBoundary, finalReal)) throw new Error(`Path resolves outside the approved directory: ${candidate}`);
   assertReadablePath(finalReal, toPosixPath(finalReal), true);
-  return { real: finalReal, boundary: approvedBoundary, isExternal: true, stat: await fs.stat(finalReal) };
+  return { real: finalReal, boundary: approvedBoundary, isExternal: true, stat: finalReal === real ? stat : await fs.stat(finalReal) };
 }
 
 // Path.matchesGlob dot-segment behavior differs between Node and Bun, so calibrate it once at module load.
@@ -202,8 +205,8 @@ export function normalizeGlobPattern(pattern) {
   if (typeof pattern !== "string" || !pattern.trim()) throw new TypeError("pattern must be a non-empty string");
   let normalized = pattern.trim().replaceAll("\\", "/");
   if (normalized.length > 4_096) throw new Error("Glob pattern exceeds 4096 characters");
-  if (path.posix.isAbsolute(normalized) || /^[A-Za-z]:\//.test(normalized)) throw new Error("Glob patterns must be relative to the workspace");
-  if (normalized.split("/").includes("..")) throw new Error("Glob patterns cannot contain '..'");
+  if (path.posix.isAbsolute(normalized) || /^[A-Za-z]:\//.test(normalized)) throw new Error("Glob patterns must be relative to the workspace (pass the directory in the path option instead).");
+  if (normalized.split("/").includes("..")) throw new Error("Glob patterns cannot contain '..' (pass the directory in the path option instead).");
   while (normalized.startsWith("./")) normalized = normalized.slice(2);
   if (!normalized) throw new TypeError("pattern must be a non-empty string");
   return normalized.includes("/") ? normalized : `**/${normalized}`;
@@ -471,9 +474,9 @@ async function readTextFile(boundary, absolute, maxFileBytes, knownStat, isExter
   assertReadablePath(absolute, isExternal ? toPosixPath(absolute) : boundary, isExternal);
   const stat = knownStat ?? await fs.stat(absolute), display = formatDisplayPath(boundary, absolute, isExternal);
   if (!stat.isFile()) throw new Error(`Path is not a file: ${display}`);
-  if (stat.size > maxFileBytes) throw new Error(`File exceeds the ${maxFileBytes}-byte read limit: ${display}`);
+  if (stat.size > maxFileBytes) throw new Error(`File exceeds the ${maxFileBytes}-byte read limit: ${display} (read a smaller line range with offset and limit)`);
   const buffer = await fs.readFile(absolute);
-  if (buffer.byteLength > maxFileBytes) throw new Error(`File exceeds the ${maxFileBytes}-byte read limit: ${display}`);
+  if (buffer.byteLength > maxFileBytes) throw new Error(`File exceeds the ${maxFileBytes}-byte read limit: ${display} (read a smaller line range with offset and limit)`);
   if (buffer.subarray(0, 8_192).includes(0)) throw new Error(`File appears to be binary: ${display}`);
   const text = buffer.toString("utf8");
   return text.startsWith("\uFEFF") ? text.slice(1) : text;
@@ -485,36 +488,44 @@ function countNewlines(str) {
   return count;
 }
 
-function redactMultilineSecrets(rawText) {
+function redactMultilineSecrets(rawText, hasPem = PEM_TRIGGER_RE.test(rawText), initialInPem = false) {
   let replaced = rawText;
-  if (PEM_TRIGGER_RE.test(rawText)) {
-    const redactPemLine = createPemLineRedactor();
+  if (hasPem) {
+    const redactPemLine = createPemLineRedactor(initialInPem);
     replaced = rawText.split(/\r?\n/).map(redactPemLine).join("\n");
   }
-  if (!mightContainSecret(replaced)) {
-    return replaced.includes("\r") ? replaced.replace(/\r\n/g, "\n") : replaced;
-  }
   const normalized = replaced.includes("\r") ? replaced.replace(/\r\n/g, "\n") : replaced;
-  const scrubbed = scrubSecrets(normalized);
+  const triggers = analyzeSecretTriggers(normalized);
+  if (!triggers) return normalized;
+  const scrubbed = scrubSecrets(normalized, undefined, triggers);
   if (scrubbed === normalized) return scrubbed;
   if (countNewlines(normalized) === countNewlines(scrubbed)) return scrubbed;
-  return normalized.split("\n").map((line) => scrubSecrets(line)).join("\n");
+  return normalized.split("\n").map((line) => scrubSecrets(line, undefined, triggers)).join("\n");
 }
 
 const PEM_LINE_BEGIN_RE = /-----BEGIN [A-Z0-9 ]+-----/i;
 const PEM_LINE_END_RE = /-----END [A-Z0-9 ]+-----/i;
+const nextPemState = (inPem, line) => inPem ? !PEM_LINE_END_RE.test(line) : PEM_LINE_BEGIN_RE.test(line) && !PEM_LINE_END_RE.test(line);
 
-function createPemLineRedactor() {
-  let inPem = false;
+function createPemLineRedactor(initialInPem = false) {
+  let inPem = initialInPem;
   return (line) => {
-    if (inPem) {
-      if (PEM_LINE_END_RE.test(line)) inPem = false;
-      return "[REDACTED]";
-    }
-    if (!PEM_LINE_BEGIN_RE.test(line)) return line;
-    inPem = !PEM_LINE_END_RE.test(line);
+    if (!inPem && !PEM_LINE_BEGIN_RE.test(line)) return line;
+    inPem = nextPemState(inPem, line);
     return "[REDACTED]";
   };
+}
+
+function pemStateBeforeLine(text, lineCount) {
+  let inPem = false, start = 0;
+  for (let i = 0; i < lineCount; i += 1) {
+    const nl = text.indexOf("\n", start);
+    if (nl === -1) break;
+    const end = nl > start && text.charCodeAt(nl - 1) === 13 ? nl - 1 : nl;
+    inPem = nextPemState(inPem, text.slice(start, end));
+    start = nl + 1;
+  }
+  return inPem;
 }
 
 function redactPemLinesInText(text) {
@@ -569,7 +580,7 @@ async function recoverCanonicalPath(root, absoluteLexical, options) {
 
 async function listSafeEntryNames(dirAbsolute, boundary, external) {
   const dirents = await fs.readdir(dirAbsolute, { withFileTypes: true });
-  const kept = await Promise.all(dirents.map(async (dirent) => {
+  const kept = await mapWithBoundedConcurrency(dirents, WALK_CONCURRENCY, async (dirent) => {
     const entryAbsolute = path.join(dirAbsolute, dirent.name);
     const isSensitive = (target) => external ? isSensitiveExternalPath(target) : isSensitiveRelativePath(path.relative(boundary, target), SENSITIVE_PATH_OPTIONS);
     if (isSensitive(entryAbsolute)) return undefined;
@@ -578,23 +589,19 @@ async function listSafeEntryNames(dirAbsolute, boundary, external) {
       if (!real || !isPathInsideRoot(boundary, real) || isSensitive(real)) return undefined;
     }
     return dirent.name;
-  }));
+  });
   return kept.filter((name) => typeof name === "string").sort((a, b) => a.localeCompare(b));
 }
 
 async function buildMissingReadError(root, requested, absoluteLexical, options) {
   const external = options?.external === true;
   const requestedRel = external ? toPosixPath(absoluteLexical) : (toPosixPath(path.relative(root, absoluteLexical)) || requested);
-  const parentAbsolute = path.dirname(absoluteLexical);
-  const parentExists = Boolean(await realDirectoryInsideRoot(root, parentAbsolute));
-  let nearestAbsolute = parentAbsolute, nearestReal;
-  for (;;) {
-    nearestReal = await realDirectoryInsideRoot(root, nearestAbsolute);
-    if (nearestReal) break;
-    if (path.resolve(nearestAbsolute) === path.resolve(root)) { nearestReal = root; break; }
-    const parent = path.dirname(nearestAbsolute);
-    if (parent === nearestAbsolute) { nearestReal = root; break; }
-    nearestAbsolute = parent;
+  const parentAbsolute = path.dirname(absoluteLexical), parentReal = await realDirectoryInsideRoot(root, parentAbsolute);
+  const parentExists = Boolean(parentReal);
+  let nearestAbsolute = parentAbsolute, nearestReal = parentReal;
+  while (!nearestReal) {
+    if (path.resolve(nearestAbsolute) === path.resolve(root) || path.dirname(nearestAbsolute) === nearestAbsolute) { nearestReal = root; break; }
+    nearestAbsolute = path.dirname(nearestAbsolute); nearestReal = await realDirectoryInsideRoot(root, nearestAbsolute);
   }
   const nearestRel = toPosixPath(path.relative(root, nearestReal));
   let entryNames = [];
@@ -615,15 +622,21 @@ async function buildMissingReadError(root, requested, absoluteLexical, options) 
   return new Error(message);
 }
 
+function readPaginationWindow(total, offset, limit) {
+  const normalizedOffset = offset === 0 ? 1 : offset;
+  const tail = normalizedOffset < 0 || (normalizedOffset > total && total > 0), startOffset = normalizedOffset < 0 ? Math.max(1, total + normalizedOffset + 1) : tail ? Math.max(1, total - limit + 1) : normalizedOffset, startIdx = startOffset - 1;
+  return { startOffset, tail, startIdx, endIdx: Math.min(total, startIdx + limit) };
+}
 export function scanReadLineWindow(text, offset, limit) {
-  const reqStartIdx = offset - 1;
+  const normalizedOffset = offset === 0 ? 1 : offset;
+  const reqStartIdx = normalizedOffset - 1;
   const reqWinStart = Math.max(0, reqStartIdx - 64);
   const reqWinEnd = reqStartIdx + limit + 64;
-  const needBeforeIdx = offset >= 0 && reqWinStart > 0 ? reqWinStart - 1 : -1;
-  const needAfterIdx = offset >= 0 ? reqWinEnd - 1 : -1;
-  const ringCap = offset > 0 ? Math.max(0, limit + 64) : offset < 0 ? Math.min(65_536, Math.max(0, -offset + 64)) : 0;
+  const needBeforeIdx = normalizedOffset >= 0 && reqWinStart > 0 ? reqWinStart - 1 : -1;
+  const needAfterIdx = normalizedOffset >= 0 ? reqWinEnd - 1 : -1;
+  const ringCap = normalizedOffset > 0 ? Math.max(0, limit + 64) : normalizedOffset < 0 ? Math.max(0, -normalizedOffset + 64) : 0;
   const ring = [];
-  const stopRingAt = offset < 0 ? Infinity : offset;
+  const stopRingAt = normalizedOffset < 0 ? Infinity : normalizedOffset;
   let nlCount = 0, posBefore = -1, posAfter = -1;
   for (let pos = text.indexOf("\n"); pos !== -1; pos = text.indexOf("\n", pos + 1)) {
     if (nlCount === needBeforeIdx) posBefore = pos;
@@ -634,21 +647,14 @@ export function scanReadLineWindow(text, offset, limit) {
     }
     nlCount += 1;
   }
-  const totalLines = nlCount + 1;
-  let startOffset = offset, tail = false;
-  if (offset < 0) { startOffset = Math.max(1, totalLines + offset + 1); tail = true; }
-  else if (offset > totalLines && totalLines > 0) { startOffset = Math.max(1, totalLines - limit + 1); tail = true; }
-  const startIdx = startOffset - 1, endIdx = Math.min(totalLines, startIdx + limit);
+  const totalLines = nlCount + 1; const { startOffset, tail, startIdx, endIdx } = readPaginationWindow(totalLines, normalizedOffset, limit);
   const windowed = totalLines > limit + 128;
   const winStart = windowed ? Math.max(0, startIdx - 64) : 0;
   const winEnd = windowed ? Math.min(totalLines, endIdx + 64) : totalLines;
   const lookupNewline = (idx) => {
     if (idx === needBeforeIdx && posBefore !== -1) return posBefore;
     if (idx === needAfterIdx && posAfter !== -1) return posAfter;
-    if (ringCap > 0 && nlCount - 1 - idx < ringCap) return ring[idx % ringCap];
-    let p = -1;
-    for (let k = 0; k <= idx; k += 1) p = text.indexOf("\n", p + 1);
-    return p;
+    return ring[idx % ringCap];
   };
   let rangeStart = 0, rangeEnd = text.length;
   if (windowed && winStart > 0) rangeStart = lookupNewline(winStart - 1) + 1;
@@ -667,12 +673,8 @@ async function readTool(input, root, limits, checkExternalPath) {
   const stat = resolved.stat ?? await fs.stat(absolute);
   const displayPath = formatDisplayPath(root, absolute, isExternal);
   if (stat.isDirectory()) {
-    const names = await listSafeEntryNames(absolute, boundary, isExternal);
-    let startOffset = offset, tail = false;
-    if (offset < 0) { startOffset = Math.max(1, names.length + offset + 1); tail = true; }
-    else if (offset > names.length && names.length > 0) { startOffset = Math.max(1, names.length - limit + 1); tail = true; }
-    const selected = names.slice(startOffset - 1, startOffset - 1 + limit);
-    const truncated = startOffset - 1 + selected.length < names.length;
+    const names = await listSafeEntryNames(absolute, boundary, isExternal), { startOffset, tail, startIdx, endIdx } = readPaginationWindow(names.length, offset, limit);
+    const selected = names.slice(startIdx, endIdx), truncated = startIdx + selected.length < names.length;
     return { path: displayPath, entries: selected, totalEntries: names.length, truncated, ...(tail ? { tail: true } : {}), ...(truncated ? { next: startOffset + selected.length } : {}) };
   }
   if (!stat.isFile()) throw new Error(`Path is not a file: ${displayPath}`);
@@ -680,8 +682,9 @@ async function readTool(input, root, limits, checkExternalPath) {
   const scanned = scanReadLineWindow(text, offset, limit);
   const { totalLines, startOffset, tail, startIdx, endIdx, winStart } = scanned;
   const hasPem = PEM_TRIGGER_RE.test(text);
-  const redactedText = hasPem ? redactMultilineSecrets(text) : redactMultilineSecrets(scanned.rawText);
-  const sliceBase = hasPem ? 0 : winStart;
+  const initialInPem = hasPem && winStart > 0 ? pemStateBeforeLine(text, winStart) : false;
+  const redactedText = redactMultilineSecrets(scanned.rawText, hasPem, initialInPem);
+  const sliceBase = winStart;
   const selectedRaw = redactedText.split("\n").slice(startIdx - sliceBase, endIdx - sliceBase);
   const oversized = [];
   const selected = selectedRaw.map((line, idx) => {
@@ -753,7 +756,9 @@ function windowLongLine(line, matchIndex) {
 
 function scrubbedGrepLine(line, matchIndex) {
   const scrubbed = scrubSecrets(line);
-  return line.length > GREP_LONG_LINE_LIMIT ? windowLongLine(scrubbed, matchIndex) : scrubbed;
+  if (line.length <= GREP_LONG_LINE_LIMIT) return scrubbed;
+  const scrubbedIndex = matchIndex !== undefined && scrubbed.length !== line.length && scrubbed.length > GREP_LONG_LINE_LIMIT ? scrubSecrets(line.slice(0, matchIndex)).length : matchIndex;
+  return windowLongLine(scrubbed, scrubbedIndex);
 }
 
 async function grepTool(input, root, limits, checkExternalPath) {
@@ -783,13 +788,20 @@ async function grepTool(input, root, limits, checkExternalPath) {
 
   const GREP_IN_MEMORY_LIMIT = 64 * 1024;
 
-  const createLineScanner = (rel) => {
+  const createLineScanner = (rel, hasPem) => {
     const localMatches = [], beforeBuffer = [], pendingAfter = [];
     let perFile = 0, count = 0, lineNumber = 0;
-    const redactPemLine = createPemLineRedactor();
+    let redactPemLine = hasPem === true ? createPemLineRedactor() : null;
+    const redactLine = (rawLine) => {
+      if (hasPem === false) return rawLine;
+      if (redactPemLine) return redactPemLine(rawLine);
+      if (!rawLine.includes("-----") || !PEM_LINE_BEGIN_RE.test(rawLine)) return rawLine;
+      redactPemLine = createPemLineRedactor();
+      return redactPemLine(rawLine);
+    };
     const feed = (rawLine) => {
       lineNumber += 1;
-      const line = redactPemLine(rawLine);
+      const line = redactLine(rawLine);
       let contextEntry;
       const contextScrubbed = () => {
         if (!contextEntry) contextEntry = { raw: line, scrubbed: scrubbedGrepLine(line) };
@@ -838,7 +850,7 @@ async function grepTool(input, root, limits, checkExternalPath) {
         if (buffer.subarray(0, 8_192).includes(0)) return { ok: false };
         const rawText = buffer.toString("utf8");
         const text = rawText.startsWith("\uFEFF") ? rawText.slice(1) : rawText;
-        const scanner = createLineScanner(rel);
+        const scanner = createLineScanner(rel, PEM_TRIGGER_RE.test(text));
         if (text.length > 0) {
           const lines = text.split(/\r?\n/);
           if (lines.length > 0 && lines[lines.length - 1] === "" && (text.endsWith("\n") || text.endsWith("\r"))) lines.pop();
@@ -1158,23 +1170,23 @@ function lookupHostCached(hostname) {
   return entry.promise;
 }
 
-export async function resolvePinnedTarget(rawUrl) {
+export async function resolvePinnedTarget(rawUrl, errorPrefix = "webfetch") {
   const url = rawUrl instanceof URL ? rawUrl : new URL(rawUrl);
-  if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error("webfetch only supports http and https URLs");
-  if (url.username || url.password) throw new Error("webfetch URLs cannot contain credentials");
+  if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error(`${errorPrefix} only supports http and https URLs`);
+  if (url.username || url.password) throw new Error(`${errorPrefix} URLs cannot contain credentials`);
   const hostname = url.hostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
   if (hostname === "localhost" || hostname.endsWith(".localhost") || hostname.endsWith(".local") || hostname.endsWith(".internal")) {
-    throw new Error(`webfetch blocked a local or private host: ${hostname}`);
+    throw new Error(`${errorPrefix} blocked a local or private host: ${hostname}`);
   }
   const literalFamily = net.isIP(hostname);
   const resolved = literalFamily ? [{ address: hostname, family: literalFamily }] : await lookupHostCached(hostname);
   if (!resolved?.length) {
     if (!literalFamily) dnsLookupCache.delete(hostname);
-    throw new Error(`webfetch could not resolve host: ${hostname}`);
+    throw new Error(`${errorPrefix} could not resolve host: ${hostname}`);
   }
   if (resolved.some((e) => isPrivateAddress(e.address))) {
     if (!literalFamily) dnsLookupCache.delete(hostname);
-    throw new Error(`webfetch blocked a private address for host: ${hostname}`);
+    throw new Error(`${errorPrefix} blocked a private address for host: ${hostname}`);
   }
   return { url, hostname, address: resolved[0].address, family: resolved[0].family };
 }
@@ -1258,6 +1270,8 @@ export function requestPinnedTarget(target, headers, signal, method = "GET") {
 
 const abortErrorFromSignal = (signal) => (signal.reason instanceof Error ? signal.reason : new DOMException(typeof signal.reason === "string" && signal.reason ? signal.reason : "This operation was aborted", "AbortError"));
 
+const MAX_REDIRECTS = 5;
+
 async function fetchPinnedResponse({ url, method = "GET", headers, timeoutMs, signal: callerSignal, redirect = "follow", maxFileBytes, validateResponse, readBody, errorPrefix }) {
   if (callerSignal?.aborted) throw abortErrorFromSignal(callerSignal);
   const controller = new AbortController();
@@ -1268,19 +1282,19 @@ async function fetchPinnedResponse({ url, method = "GET", headers, timeoutMs, si
   if (callerSignal) callerSignal.addEventListener("abort", onCallerAbort, { once: true });
   try {
     if (requestSignal.aborted) throw abortErrorFromSignal(requestSignal);
-    let target = await resolvePinnedTarget(url), response, redirectCount = 0, requestHeaders = headers;
+    let target = await resolvePinnedTarget(url, errorPrefix), response, redirectCount = 0, requestHeaders = headers;
     for (;;) {
       if (requestSignal.aborted) throw abortErrorFromSignal(requestSignal);
       response = await requestPinnedTarget(target, requestHeaders, requestSignal, method);
       const statusCode = response.statusCode ?? 0;
       if (![301, 302, 303, 307, 308].includes(statusCode)) break;
-      if (redirect === "error") { response.destroy(); throw new Error(`${errorPrefix} failed: redirect response received in redirect 'error' mode`); }
+      if (redirect === "error") { response.destroy(); throw new Error(`${errorPrefix} failed: received HTTP ${statusCode} redirect in redirect 'error' mode`); }
       const loc = firstHeaderValue(response.headers.location);
       if (redirect === "manual" || !loc) break;
       response.destroy();
-      if (redirectCount >= 5) throw new Error(`${errorPrefix} redirect limit exceeded`);
+      if (redirectCount >= MAX_REDIRECTS) throw new Error(`${errorPrefix} exceeded the ${MAX_REDIRECTS}-redirect limit`);
       if (requestSignal.aborted) throw abortErrorFromSignal(requestSignal);
-      const nextTarget = await resolvePinnedTarget(new URL(loc, target.url));
+      const nextTarget = await resolvePinnedTarget(new URL(loc, target.url), errorPrefix);
       if (nextTarget.url.origin !== target.url.origin) requestHeaders = Object.fromEntries(Object.entries(requestHeaders ?? {}).filter(([name]) => SAFE_CROSS_ORIGIN_HEADERS.has(name.toLowerCase())));
       target = nextTarget;
       redirectCount += 1;
@@ -1329,10 +1343,10 @@ export async function webfetchTool(input, limits, signal) {
   });
   const contentType = firstHeaderValue(responseHeaders["content-type"]) ?? "";
   if (format === "json") {
-    if (initialTruncated) throw new Error(`webfetch JSON response exceeded ${limits.maxFileBytes}-byte read limit`);
+    if (initialTruncated) throw new Error(`webfetch JSON response exceeded the ${limits.maxFileBytes}-byte read limit (fetch a smaller endpoint or slice via global fetch())`);
     const scrubbed = scrubJsonValue(body), serialized = JSON.stringify(scrubbed) ?? "";
-    if (maxChars !== undefined && serialized.length > maxChars) throw new Error(`webfetch JSON response exceeded ${maxChars}-char maxChars limit`);
-    if (Buffer.byteLength(serialized, "utf8") > limits.maxOutputBytes) throw new Error(`webfetch JSON response exceeded ${limits.maxOutputBytes}-byte output limit`);
+    if (maxChars !== undefined && serialized.length > maxChars) throw new Error(`webfetch JSON response exceeded the ${maxChars}-character limit (increase maxChars or use format: "text")`);
+    if (Buffer.byteLength(serialized, "utf8") > limits.maxOutputBytes) throw new Error(`webfetch JSON response exceeded the ${limits.maxOutputBytes}-byte output limit (filter or summarize in JS)`);
     return { url: target.url.href, status, contentType, json: scrubbed, truncated: false };
   }
   let content = body, truncated = initialTruncated;
@@ -1365,9 +1379,9 @@ function sanitizeFetchHeaders(raw) {
   for (const [name, value] of Object.entries(raw)) {
     if (typeof value !== "string") throw new TypeError("fetch header \"" + name + "\" must be a string");
     const lower = name.toLowerCase();
-    if (FORBIDDEN_FETCH_HEADERS.has(lower)) throw new TypeError("fetch does not allow the \"" + lower + "\" request header");
+    if (FORBIDDEN_FETCH_HEADERS.has(lower)) throw new TypeError(`fetch does not allow the "${lower}" request header for security reasons`);
     if (!FETCH_HEADER_NAME_RE.test(name)) throw new TypeError("fetch header name is invalid: " + name);
-    if (/[\r\n]/.test(value)) throw new TypeError("fetch header \"" + name + "\" contains an invalid character");
+    if (/[\r\n]/.test(value)) throw new TypeError(`fetch header "${name}" contains an invalid CR or LF character`);
     headers[name] = value;
   }
   return headers;
@@ -1535,7 +1549,7 @@ async function runCodeMode(options, hostBridge, onToolEvent) {
   const invalidToolKind = (error) => error instanceof TypeError ? "InvalidToolInput" : "ToolFailure";
   const runTracked = async (tool, summary, action, validate) => {
     const tracked = beginCall(tool, summary);
-    if (limits.maxToolCalls !== undefined && ++toolCalls > limits.maxToolCalls) return failResult(tracked, "ToolCallLimitExceeded", "Tool call limit exceeded (" + limits.maxToolCalls + ")");
+    if (limits.maxToolCalls !== undefined && ++toolCalls > limits.maxToolCalls) return failResult(tracked, "ToolCallLimitExceeded", `Tool call limit exceeded (${limits.maxToolCalls} calls per script). Batch or narrow your tool calls.`);
     try {
       const value = await action(), rejection = validate?.(value);
       if (rejection) return failResult(tracked, rejection.kind, rejection.error);
@@ -1546,8 +1560,9 @@ async function runCodeMode(options, hostBridge, onToolEvent) {
   const checkIntermediateLimit = (value) => {
     if (20 + estimateMaxJsonBytes(value, limits.maxFileBytes - 20) <= limits.maxFileBytes) return undefined;
     const serialized = JSON.stringify({ ok: true, value });
-    if (serialized.length <= limits.maxFileBytes && !(serialized.length * 3 > limits.maxFileBytes && Buffer.byteLength(serialized, "utf8") > limits.maxFileBytes)) return undefined;
-    return { kind: "Truncated", error: "Tool result exceeds the " + limits.maxFileBytes + "-byte intermediate limit" };
+    const bytes = serialized.length * 3 > limits.maxFileBytes ? Buffer.byteLength(serialized, "utf8") : serialized.length;
+    if (serialized.length <= limits.maxFileBytes && bytes <= limits.maxFileBytes) return undefined;
+    return { kind: "Truncated", error: `Tool result exceeds the ${limits.maxFileBytes}-byte per-call limit. Request a smaller range or limit.` };
   };
   const invoke = async (name, inputJson, signal) => {
     let input, inputError;
@@ -1601,8 +1616,8 @@ async function runCodeMode(options, hostBridge, onToolEvent) {
     resolve: (p) => {
       if (p.length === 1 && p[0] === "search" && !searchOwnedByProxied) return searchTool;
       if (p.length === 1 && Object.hasOwn(builtinTools, p[0]) && !(p[0] === "search" && searchOwnedByProxied)) return builtinTools[p[0]];
-      if (p.length === 1 && bareToolSet.has(p[0])) return Host.fn(async ([args], call) => runStep("__mcp_call", { server: "opencode-plugin-tools", tool: p[0], args: args ?? {} }, call?.signal), { type: "async" });
       if (p.length === 1 && mcpServerSet.has(p[0])) return Host.fail("UnknownTool", "tools." + p[0] + " is an MCP namespace; call tools." + p[0] + ".<tool>(args) or await search({ server: \"" + p[0] + "\" })", ["search({ server: \"" + p[0] + "\" })"]);
+      if (p.length === 1 && bareToolSet.has(p[0])) return Host.fn(async ([args], call) => runStep("__mcp_call", { server: "opencode-plugin-tools", tool: p[0], args: args ?? {} }, call?.signal), { type: "async" });
       if (p.length >= 2 && p.length <= 4 && mcpServerSet.has(p[0])) {
         const toolPath = p.slice(1).join(".");
         return Host.fn(async ([args], call) => runStep("__mcp_call", { server: p[0], tool: toolPath, args: args ?? {} }, call?.signal), { type: "async" });
@@ -1612,7 +1627,8 @@ async function runCodeMode(options, hostBridge, onToolEvent) {
       const suggestions = [...new Set([...ranked.map((k) => "tools." + k), ...(p.length === 2 && Object.hasOwn(builtinTools, p[0]) ? ["tools." + p[0]] : []), ...(p.length >= 1 && mcpServerSet.has(p[0]) ? ["search({ server: \"" + p[0] + "\" })"] : [])])];
       const didYouMean = ranked.length > 0 ? ` Did you mean ${ranked.map((k) => "tools." + k).join(", ")}?` : "";
       const listing = formatToolsListing(ranked.length > 0 ? ranked : topLevelNames);
-      return Host.fail("UnknownTool", `Unknown tool: ${full}.${didYouMean}${listing}`, suggestions);
+      const message = p.length > 4 ? `Unknown tool: ${full} (tool paths support at most 4 segments).` : `Unknown tool: ${full}.${didYouMean}${listing}`;
+      return Host.fail("UnknownTool", message, suggestions);
     },
   });
 
@@ -1639,7 +1655,8 @@ async function runCodeMode(options, hostBridge, onToolEvent) {
     outcome = await runtime.execute(compiled.value, { signal: runController.signal });
   } catch (error) {
     const kind = timedOutRun ? "TimeoutExceeded" : "ExecutionFailure";
-    const message = timedOutRun ? `Execution timed out after ${limits.timeoutMs}ms.` : error?.name === "AbortError" ? "Code Mode execution aborted" : formatError(error);
+    const abortMessage = typeof error?.message === "string" && error.message.trim() && error.message.trim() !== "This operation was aborted" ? formatError(error) : "Code Mode execution aborted";
+    const message = timedOutRun ? `Code Mode execution timed out after ${Math.max(1, Math.round(limits.timeoutMs / 1000))}s. Narrow the script or pass background: true.` : error?.name === "AbortError" ? abortMessage : formatError(error);
     throw new DiagnosticError(normalizeDiagnostic({ kind, message }), logs, logsTruncated, snapshotRecordedCalls(true));
   } finally {
     if (timeoutTimer) clearTimeout(timeoutTimer);
@@ -1721,8 +1738,9 @@ function startCodeModeWorker() {
 
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
   rl.on("close", () => { stdinClosed = true; if (!running) process.exit(0); failPending("Host closed worker stdin"); });
+  const maxLineBytes = MAX_INPUT_BYTES + 65_536;
   rl.on("line", (rawLine) => {
-    if (rawLine.length * 3 > MAX_INPUT_BYTES + 65_536 && Buffer.byteLength(rawLine, "utf8") > MAX_INPUT_BYTES + 65_536) return writeNdjson({ type: "done", ok: false, error: "Code Mode worker input exceeded limit" }, () => process.exit(1));
+    if (!fitsUtf8Bytes(rawLine, maxLineBytes)) return writeNdjson({ type: "done", ok: false, error: `Code Mode worker input exceeded the ${Math.round(maxLineBytes / (1024 * 1024))} MB limit` }, () => process.exit(1));
     if (!rawLine) return;
     let msg;
     try { msg = JSON.parse(rawLine); } catch { return; }

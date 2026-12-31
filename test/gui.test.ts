@@ -14,8 +14,8 @@ import {
   buildMcpServerPickerItems,
   countSettingsOverrides,
   formatMcpServerDetail,
-  formatQuotaBridgePortStatus,
-  formatQuotaBridgeTokenStatus,
+  formatQuotaBridgePortFieldStatus,
+  formatQuotaBridgeTokenFieldStatus,
   normalizeGuiQuotaPillSetting,
   parseQuotaResponse,
   parseStatusResponse,
@@ -86,7 +86,7 @@ describe("GUI pure helpers", () => {
       block: { kind: "cooldown", untilMs: NOW_MS + 60_000, message: "Cooldown active" },
     });
     expect(parseStatusResponse({ summary: "Bridge ready" })).toEqual({ summary: "Bridge ready" });
-    expect(parseStatusResponse({})).toEqual({ summary: "No Antigravity status summary returned." });
+    expect(parseStatusResponse({})).toEqual({ summary: "Antigravity did not return a status summary. Run /agy-status again or check the OpenCode server." });
 
     const parsed = parseQuotaResponse({
       text: "Fallback",
@@ -206,7 +206,7 @@ describe("GUI pure helpers", () => {
     expect(loadingCapsule!.tone).toBeUndefined();
 
     const errorCapsule = capsuleFor({ entries: [], hasError: true });
-    expect(errorCapsule!.label).toBe("AGY");
+    expect(errorCapsule!.label).toBe("AGY !");
     expect(errorCapsule!.tone).toBe("warning");
     expect(errorCapsule!.icon).toBe("warning");
 
@@ -314,7 +314,7 @@ describe("GUI pure helpers", () => {
       { name: "docs", enabled: true, available: true, eligible: true, description: "local · connected" },
       { name: "remote-api", enabled: false, available: true, eligible: false, description: "remote · connected · cannot run in Code Mode" },
       { name: "excluded", enabled: false, available: true, eligible: false, description: "local · disabled · disabled in OpenCode config · turned off for Code Mode in OpenCode settings" },
-      { name: "stale-server", enabled: false, available: false, eligible: false, description: "Not in OpenCode MCP settings" },
+      { name: "stale-server", enabled: false, available: false, eligible: false, description: "Not in OpenCode MCP settings (click to remove)" },
     ]);
     expect(codeRows.every((row) => !("mode" in row))).toBe(true);
 
@@ -720,16 +720,16 @@ describe("GUI/TUI MCP detail parity", () => {
       );
       for (const row of guiRows) {
         const item = pickerItems.find((p) => p.name === row.name)!;
-        expect(row.description).toBe(row.available ? item.detail : "Not in OpenCode MCP settings");
+        expect(row.description).toBe(row.available ? item.detail : "Not in OpenCode MCP settings (click to remove)");
       }
     }
 
     const tokenInfo = { configured: true, source: "storage" as const, readOnly: false, masked: "abcd…wxyz" };
-    expect(formatQuotaBridgeTokenDescription(tokenInfo)).not.toBe(formatQuotaBridgeTokenStatus(tokenInfo).description);
+    expect(formatQuotaBridgeTokenDescription(tokenInfo)).not.toBe(formatQuotaBridgeTokenFieldStatus(tokenInfo, "tui").description);
     expect(formatQuotaBridgeTokenDescription(tokenInfo)).toContain("abcd…wxyz");
     const portInfo = { port: 47921, source: "storage" as const, readOnly: false };
     expect(formatQuotaBridgePortDescription(portInfo)).toContain("47921");
-    expect(formatQuotaBridgePortStatus(portInfo).canEdit).toBe(true);
+    expect(formatQuotaBridgePortFieldStatus(portInfo, "tui").canEdit).toBe(true);
   });
 
   test("buildMcpServerRows delegates descriptions to formatMcpServerDetail", () => {

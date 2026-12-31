@@ -7,7 +7,7 @@ import { editDistance, formatError, hasNonDriveColon, isPathInsideRoot, isSensit
 import { deriveSafeShellSavePattern, isUnsafeWorkspacePath } from "../src/session-permissions.js";
 import { requestPinnedTarget } from "../src/code-mode-mcp.mjs";
 import { resolveCodeModeMcpTargets } from "../src/code-mode-config.js";
-import { scrubUnknownValueBounded, serializeCappedToolInput } from "../src/session-tools.js";
+import { mcpErrorResult, mcpJsonResult } from "../src/mcp-http.js";
 
 const REF_SENSITIVE_QUERY_WORDS = new Set(["token", "secret", "password", "passwd", "pwd", "key", "signature", "sig", "credential", "credentials", "auth", "authorization", "apikey", "jwt", "bearer"]);
 const refIsSensitiveQueryName = (name: string) =>
@@ -47,7 +47,7 @@ function referenceScrubSecrets(text: string, secrets?: readonly string[]): strin
     .replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "[REDACTED]")
     .replace(/\bxox[baprs]-[A-Za-z0-9-]{4,}/g, "[REDACTED]")
     .replace(
-      /\b(password|passwd|pwd|token|secret|api[-_]key|apikey|access[-_]key|private[-_]key|client[-_]secret|accessToken|clientSecret|privateKey|refreshToken|authToken|secretKey|accessKey|[A-Z0-9_-]+[-_](?:KEY|TOKEN|SECRET|PASSWORD))["']?\s*[:=]\s*("(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'|`(?:[^`\\\r\n]|\\.)*`|["'`][^\s]*|[^\s"'`{}()[\],;][^\s"'`]*)/gi,
+      /\b(password|passwd|pwd|pass|token|secret|api[-_]key|apikey|access[-_]key|private[-_]key|client[-_]secret|accessToken|clientSecret|privateKey|refreshToken|authToken|secretKey|accessKey|[A-Z0-9_-]+[-_](?:KEY|TOKEN|SECRET|PASSWORD|PASS))["']?\s*[:=]\s*("(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'|`(?:[^`\\\r\n]|\\.)*`|["'`][^\s]*|[^\s"'`{}()[\],;][^\s"'`]*)/gi,
       (_m: string, name: string) => `${name}=[REDACTED]`,
     );
 }
@@ -698,6 +698,24 @@ describe("scrubSecrets guarded stages match the unguarded regex chain", () => {
     const longText = `${LONG_PAD} x-api-key=hyphensecretvalue123 tail`;
     expect(scrubSecrets(longText)).toBe(referenceScrubSecrets(longText));
     expect(scrubSecrets(longText)).toContain("x-api-key=[REDACTED]");
+  });
+
+  test("redacts standalone pass keys while preserving plain prose", () => {
+    for (const [text, expected] of [
+      ["pass=hunter2 end", "pass=[REDACTED] end"],
+      ["DB_PASS=hunter2 end", "DB_PASS=[REDACTED] end"],
+      ['{"pass":"hunter2"}', '{"pass=[REDACTED]}'],
+      [`${LONG_PAD} DB_PASS=hunter2 tail`, `${LONG_PAD} DB_PASS=[REDACTED] tail`],
+    ] as const) {
+      const out = scrubSecrets(text);
+      expect(out).toBe(expected);
+      expect(out).toBe(referenceScrubSecrets(text));
+      expect(mightContainSecret(text)).toBe(true);
+    }
+    for (const prose of ["pass the check", "please pass the test", "password and token are words without assignment"]) {
+      expect(scrubSecrets(prose)).toBe(prose);
+      expect(mightContainSecret(prose)).toBe(false);
+    }
   });
 });
 
@@ -1744,35 +1762,31 @@ describe("B27, B28, and B29 shell save pattern regression fixes", () => {
   test.each(b29Cases)("B29: deriveSafeShellSavePattern handles %s", (command, expected) => {
     expect(deriveSafeShellSavePattern(command, cwd)).toBe(expected);
   });
+});
 
-  test("serializeCappedToolInput and scrubUnknownValueBounded redact sensitive object keys without false positives", () => {
-    const input = {
-      cookie: "sid=abc123",
-      authorization: "Basic dXNlcjpwYXNz",
-      "proxy-authorization": "Basic cHJveHk6cGFzcw==",
-      accessToken: "tok-123",
-      clientSecret: "sec-456",
-      token: ["a", "b"],
-      password: 12345,
-      sort_key: "name",
-      primary_key: "id",
-      next_page_token: "cursor-1",
-      pwd: "/home/user",
-    };
-    const serialized = serializeCappedToolInput(input);
-    const parsed = JSON.parse(serialized);
-    expect(parsed.cookie).toBe("[REDACTED]");
-    expect(parsed.authorization).toBe("[REDACTED]");
-    expect(parsed["proxy-authorization"]).toBe("[REDACTED]");
-    expect(parsed.accessToken).toBe("[REDACTED]");
-    expect(parsed.clientSecret).toBe("[REDACTED]");
-    expect(parsed.token).toBe("[REDACTED]");
-    expect(parsed.password).toBe("[REDACTED]");
-    expect(parsed.sort_key).toBe("name");
-    expect(parsed.primary_key).toBe("id");
-    expect(parsed.next_page_token).toBe("cursor-1");
-    expect(parsed.pwd).toBe("/home/user");
-    expect(input.cookie).toBe("sid=abc123");
-    expect(scrubUnknownValueBounded({ cookie: "a=b", sort_key: "asc" })).toEqual({ cookie: "[REDACTED]", sort_key: "asc" });
-  });
+test("matchesSensitiveGlobToken caches segments and lowercased targets without stale matches", () => {
+  const targets = [".env", "secret", "token"];
+  const options = { targets, skipDoubleStar: true, checkRelativePath: true };
+  expect(matchesSensitiveGlobToken("foo*/secret/config.json", options)).toBe(true);
+  expect(matchesSensitiveGlobToken("FOO*/SeCrEt/config.json", options)).toBe(true);
+  expect(matchesSensitiveGlobToken("[z-a]*", options)).toBe(false);
+  expect(matchesSensitiveGlobToken("[z-a]*", options)).toBe(false);
+  expect(matchesSensitiveGlobToken("src/*.ts", options)).toBe(false);
+  targets.push("private-key");
+  expect(matchesSensitiveGlobToken("src/keys/PRIVATE-KEY*", options)).toBe(true);
+  expect(matchesSensitiveGlobToken("src/*.ts", options)).toBe(false);
+});
+
+test("mcp result helpers redact secrets without mutating the caller's secrets array", () => {
+  const secrets = ["beta-secret", "alpha-secret-long"];
+  const err = mcpErrorResult("failed with alpha-secret-long and beta-secret", secrets);
+  expect(err.isError).toBe(true);
+  expect(err.content[0]!.text).toBe("failed with [REDACTED] and [REDACTED]");
+  const json = mcpJsonResult({ token: "alpha-secret-long", nested: ["beta-secret", "ok"] }, secrets);
+  expect(json.isError).toBeUndefined();
+  expect(JSON.parse(json.content[0]!.text)).toEqual({ token: "[REDACTED]", nested: ["[REDACTED]", "ok"] });
+  expect(secrets).toEqual(["beta-secret", "alpha-secret-long"]);
+  secrets.push("gamma-secret");
+  expect(mcpErrorResult("failed with gamma-secret", secrets).content[0]!.text).not.toContain("gamma-secret");
+  expect(secrets).toEqual(["beta-secret", "alpha-secret-long", "gamma-secret"]);
 });

@@ -2,7 +2,9 @@
  * Runtime surface of the generated `src/rune/helpers.js` bundle.
  */
 
-export { AGY_RPC_ID } from "./rpc-events.js";
+import { AGY_RPC_ID } from "./rpc-events.js";
+export { AGY_RPC_ID };
+export const AGY_RPC_EVENT_PREFIX = `rpc.${AGY_RPC_ID}.`;
 export {
   AGY_COMMAND_DESCRIPTORS,
   RUNE_SETTINGS_CONTROL_ROWS,
@@ -52,14 +54,14 @@ export {
   formatQuotaBridgeTokenDescription as describeQuotaBridgeToken,
 } from "./gui-helpers.js";
 import { computeComposerPillCapsule, type GuiComposerPillCapsuleInput, type GuiComposerPillInput } from "./gui-helpers.js";
-import { describeQuotaPace, extractHttpPluginErrorMessage, formatCompactCooldown, formatDurationMinutes, isRecord, normalizeQuotaEntries, type QuotaBadgeLevel } from "./tui-helpers.js";
+import { assessQuotaRow, extractHttpPluginErrorMessage, formatCompactCooldown, formatDurationMinutes, isRecord, normalizeQuotaEntries, type QuotaBadgeLevel } from "./tui-helpers.js";
 export { isRecord };
 
 export const defaultUtcOffsetSeconds = (ms: number): number => -new Date(ms).getTimezoneOffset() * 60;
 
 export function unwrapRpcPayload(method: string, response: unknown): unknown {
   const fallbackType = `rpc.${method}`;
-  if (!isRecord(response)) throw { type: fallbackType, message: "Antigravity request failed." };
+  if (!isRecord(response)) throw { type: fallbackType, message: "Antigravity request failed. Check that the OpenCode server is running and try again." };
   const body = isRecord(response.json) ? response.json : undefined;
   if (response.ok === true && body) {
     if (body.output !== undefined) return body.output;
@@ -74,13 +76,6 @@ export function unwrapRpcPayload(method: string, response: unknown): unknown {
 }
 
 const quotaLevelToRuneColor = (level: QuotaBadgeLevel): "markdown-quote" | "markdown-code" | "markdown-heading" => (level === "low" ? "markdown-heading" : level === "warn" ? "markdown-code" : "markdown-quote");
-
-function formatPillPaceText(summary: string): string | undefined {
-  if (!summary) return undefined;
-  if (summary === "normal pace (enough until reset)") return "enough until reset";
-  if (summary.startsWith("normal pace (") && summary.endsWith(")")) return summary.slice("normal pace (".length, -1);
-  return summary;
-}
 
 const SHORT_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
@@ -149,18 +144,17 @@ export function buildComposerPillView(input: Omit<GuiComposerPillInput, "actions
   const { activeBlock, sidebarAlert } = capsule;
   const getOffset = input.utcOffset ?? defaultUtcOffsetSeconds, nowOffset = getOffset(nowMs);
   const updatedClock = typeof input.quotaUpdatedAt === "number" && input.quotaUpdatedAt > 0 ? callFormatter(input.formatDate, input.quotaUpdatedAt, "time") ?? formatLocalTime(input.quotaUpdatedAt, input.quotaUpdatedAt === nowMs ? nowOffset : getOffset(input.quotaUpdatedAt)) : "";
-  const feedback = input.loading ? { detail: "refreshing…" } : input.quotaRefreshed ? { detail: "updated", tone: "success" as const } : updatedClock !== "" ? { detail: `Updated ${updatedClock}`, color: "text-weaker" as const } : {};
+  const feedback = input.loading ? { detail: "Refreshing…" } : input.quotaRefreshed ? { detail: "Updated", tone: "success" as const } : input.hasError && !activeBlock ? { detail: "Update failed", tone: "danger" as const } : updatedClock !== "" ? { detail: `Updated ${updatedClock}`, color: "text-weaker" as const } : {};
   const alertDetail = activeBlock?.kind === "tos_disabled" ? "ToS" : activeBlock?.kind === "cooldown" ? `paused${formatCompactCooldown(activeBlock.untilMs, nowMs)}` : undefined;
   const infoRows = [
     ...(sidebarAlert ? [{ id: "alert", label: sidebarAlert.text, icon: sidebarAlert.level === "low" ? "circle-exclamation" : "warning", tone: sidebarAlert.level === "low" ? ("danger" as const) : ("warning" as const), ...(alertDetail ? { detail: alertDetail } : {}), kind: "info" as const }] : []),
     ...normalizedEntries.map((item) => {
-      const entry = item.entry, percent = item.pct;
-      const pace = entry ? describeQuotaPace(percent, entry, nowMs) : undefined, paceText = pace ? formatPillPaceText(pace.summary) : undefined;
-      const resetTimeIso = entry && percent < 100 && typeof entry.resetTimeIso === "string" ? entry.resetTimeIso : undefined;
-      const resetMs = resetTimeIso !== undefined ? Date.parse(resetTimeIso) : Number.NaN, remaining = resetTimeIso !== undefined ? formatCompactDuration(resetMs, nowMs) : undefined, hasValidReset = resetTimeIso !== undefined && Number.isFinite(resetMs);
-      const resetBrief = hasValidReset ? formatResetBrief(resetMs, nowMs, getOffset(resetMs), nowOffset, input.formatDate) : undefined;
+      const percent = item.pct, row = assessQuotaRow(item.entry, percent, nowMs), pace = row.pace;
+      const paceText = pace.paceText;
+      const resetMs = row.resetMs, remaining = percent < 100 ? formatCompactDuration(resetMs, nowMs) : undefined;
+      const resetBrief = percent < 100 && Number.isFinite(resetMs) ? formatResetBrief(resetMs, nowMs, getOffset(resetMs), nowOffset, input.formatDate) : undefined;
       const percentText = callFormatter(input.formatPercent, percent);
-      return { id: `bucket-${item.index}`, label: item.label, percent, ...(percentText !== undefined ? { percentText } : {}), color: quotaLevelToRuneColor(pace?.level ?? "ok"), kind: "info" as const, ...(pace ? { tooltip: pace.tooltip } : {}), ...(paceText && pace ? { paceText, paceLevel: pace.level } : {}), ...(remaining ? { remaining } : {}), ...(resetBrief ? { resetBrief } : {}) };
+      return { id: `bucket-${item.index}`, label: item.label, percent, ...(percentText !== undefined ? { percentText } : {}), color: quotaLevelToRuneColor(pace.level), kind: "info" as const, ...(pace ? { tooltip: pace.tooltip } : {}), ...(paceText ? { paceText, paceLevel: pace.level } : {}), ...(remaining ? { remaining } : {}), ...(resetBrief ? { resetBrief } : {}) };
     }),
   ];
   const actionRows = input.actions ? [

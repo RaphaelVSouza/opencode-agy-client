@@ -52,7 +52,7 @@ keywords = "antigravity agy tui sidebar quota panel"
 id = "agy-tui-commands"
 page = "antigravity"
 title = "TUI command palette"
-description = "Show status, quota, refresh, and update commands in the TUI palette. Settings stays available"
+description = "Show status, quota, refresh, and update commands in the TUI palette. Settings stays available."
 keywords = "antigravity agy tui commands palette"
 
 [[settings_search]]

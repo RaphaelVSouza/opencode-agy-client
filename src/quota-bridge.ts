@@ -1,15 +1,14 @@
 import { randomBytes } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { fetchAgyQuotaStructured, formatAgyQuotaBuckets, normalizeQuotaWindow, shortenQuotaGroup, type AgyQuotaBucket } from "./binary.js";
+import { clampPercent, fetchAgyQuotaStructured, formatAgyQuotaBuckets, normalizeQuotaWindow, shortenQuotaGroup, type AgyQuotaBucket } from "./binary.js";
 import { scrubSecrets } from "./security.mjs";
 import {
-  closeNodeHttpServer, isAllowedLoopbackOrigin, isLoopbackHostHeader, listenLoopback,
+  closeNodeHttpServer, configureLoopbackKeepAlive, guardLoopbackHttpRequest, listenLoopback,
   sha256, verifyBearerAuthorization, writeJsonHttpResponse,
 } from "./mcp-http.js";
-import { QUOTA_BRIDGE_TOKEN_MIN_LENGTH } from "./rpc-events.js";
+import { QUOTA_BRIDGE_PORT_ENV, QUOTA_BRIDGE_TOKEN_ENV, QUOTA_BRIDGE_TOKEN_MIN_LENGTH } from "./rpc-events.js";
 
-export const QUOTA_BRIDGE_PORT_ENV = "OPENCODE_AGY_QUOTA_BRIDGE_PORT";
-export const QUOTA_BRIDGE_TOKEN_ENV = "OPENCODE_AGY_QUOTA_BRIDGE_TOKEN";
+export { QUOTA_BRIDGE_PORT_ENV, QUOTA_BRIDGE_TOKEN_ENV };
 
 interface QuotaV1PercentRow {
   readonly kind: "percent";
@@ -58,11 +57,13 @@ export function isValidQuotaBridgePort(value: unknown): value is number {
   return typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 65535;
 }
 
+const isPinnedQuotaBridgePort = (value: unknown): value is number => isValidQuotaBridgePort(value) && value >= 1;
+
 export function parseEnvQuotaBridgePort(raw: string | undefined): number | undefined {
   const text = raw?.trim();
   if (!text) return undefined;
   const parsed = Number(text);
-  return Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535 ? parsed : undefined;
+  return isPinnedQuotaBridgePort(parsed) ? parsed : undefined;
 }
 
 export function isValidQuotaBridgeToken(value: unknown): value is string {
@@ -90,7 +91,7 @@ export function toQuotaV1Payload(buckets: readonly AgyQuotaBucket[]): QuotaV1Res
       kind: "percent",
       name,
       resultType: "quota",
-      percentRemaining: Number.isFinite(bucket.percentRemaining) ? Math.min(100, Math.max(0, bucket.percentRemaining)) : 0,
+      percentRemaining: clampPercent(bucket.percentRemaining),
       label: name,
       ...(bucket.resetTimeIso !== undefined ? { resetTimeIso: bucket.resetTimeIso } : {}),
     };
@@ -122,20 +123,17 @@ function resolveToken(optionsToken: string | undefined): { readonly token: strin
 
 export async function startAgyQuotaBridge(options: AgyQuotaBridgeOptions): Promise<AgyQuotaBridgeHandle> {
   const requestedPort =
-    isValidQuotaBridgePort(options.port) && options.port >= 1
+    isPinnedQuotaBridgePort(options.port)
       ? options.port
       : parseEnvQuotaBridgePort(process.env[QUOTA_BRIDGE_PORT_ENV]) ?? 0;
   const { token, wroteEnvToken, release } = resolveToken(options.token);
   const tokenHash = sha256(token);
 
   let closed = false;
-  let lastEmittedSnapshot: unknown;
+  let lastEmittedSnapshot: unknown, lastEmittedPayload: QuotaV1Response | undefined;
   const fireCallback = <A extends readonly unknown[]>(cb: ((...args: A) => void | Promise<void>) | undefined, ...args: A) => {
     if (typeof cb !== "function" || closed) return;
-    void (async () => {
-      if (closed) return;
-      try { await cb(...args); } catch {}
-    })();
+    try { void Promise.resolve(cb(...args)).catch(() => {}); } catch {}
   };
 
   const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
@@ -144,13 +142,11 @@ export async function startAgyQuotaBridge(options: AgyQuotaBridgeOptions): Promi
     let apiKey: string | undefined;
     const scrub = (text: string) => scrubSecrets(text, apiKey ? [apiKey] : undefined);
     try {
-      if (!isLoopbackHostHeader(req.headers.host)) return fail(403, "Forbidden host");
-      if (!isAllowedLoopbackOrigin(req.headers.origin)) return fail(403, "Forbidden origin");
-      if (!verifyBearerAuthorization(req.headers.authorization, tokenHash)) return fail(401, "Unauthorized");
-      let pathname: string;
-      try { pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname; } catch { return fail(404, "Not found"); }
-      if (pathname !== "/quota") return fail(404, "Not found");
-      if (req.method !== "GET") return fail(405, "Method not allowed");
+      const guarded = guardLoopbackHttpRequest<undefined>(req, {
+        allowedMethods: ["GET"], invalidUrl: { status: 404, error: "Not found" },
+        authorize: (pathname) => !verifyBearerAuthorization(req.headers.authorization, tokenHash) ? { ok: false, status: 401, error: "Unauthorized" } : pathname !== "/quota" ? { ok: false, status: 404, error: "Not found" } : { ok: true, value: undefined },
+      });
+      if ("error" in guarded) return fail(guarded.status, guarded.error);
 
       let authMethod = options.getAuthMethod?.() ?? options.authMethod, authIdentity: string | undefined;
       const resolved = await options.resolveAuth?.().catch(() => undefined);
@@ -162,25 +158,27 @@ export async function startAgyQuotaBridge(options: AgyQuotaBridgeOptions): Promi
       if (typeof options.getQuotaPauseReason === "function") {
         let pauseReason: string | undefined;
         try { pauseReason = await options.getQuotaPauseReason(authIdentity); }
-        catch { return fail(503, "Quota bridge paused: could not verify whether a quota cooldown or account block is active."); }
+        catch { return fail(503, "Quota bridge paused: could not verify whether a cooldown or account block is active. Try again shortly."); }
         if (typeof pauseReason === "string" && pauseReason.trim()) return fail(503, scrub(pauseReason.trim()));
       }
-      if (closed) return fail(503, "Quota bridge is closing.");
+      if (closed) return fail(503, "Quota bridge is shutting down. Try again after reload.");
       try {
         const cacheTtlMs = options.cacheTtlMs ?? 60_000;
         const snapshot = await fetchAgyQuotaStructured({
           authMethod, apiKey, cwd: options.cwd, agyVersion: options.getAgyVersion(), timeoutMs: options.timeoutMs ?? 10_000,
           cacheTtlMs, staleWhileRevalidateMs: cacheTtlMs > 0 ? 120_000 : 0, canBackgroundRefresh: () => !closed,
         });
-        if (snapshot.buckets.length === 0) return fail(503, "No quota buckets returned by agy usage");
-        const payload = toQuotaV1Payload(snapshot.buckets);
+        if (snapshot.buckets.length === 0) return fail(503, "No Antigravity quota data available. Run /agy-status to verify your sign-in.");
+        const payload = snapshot === lastEmittedSnapshot && lastEmittedPayload ? lastEmittedPayload : toQuotaV1Payload(snapshot.buckets);
         if (snapshot !== lastEmittedSnapshot) {
           lastEmittedSnapshot = snapshot;
+          lastEmittedPayload = payload;
           fireCallback(options.onQuotaFetched, { entries: payload.entries, text: snapshot.text ?? formatAgyQuotaBuckets(snapshot.buckets), updatedAt: Date.now() });
         }
         return send(200, payload);
       } catch (err) {
         lastEmittedSnapshot = undefined;
+        lastEmittedPayload = undefined;
         fireCallback(options.onQuotaError, err, { authMethod, apiKey, identity: authIdentity });
         return fail(502, scrub(err instanceof Error ? err.message : String(err)));
       }
@@ -190,6 +188,7 @@ export async function startAgyQuotaBridge(options: AgyQuotaBridgeOptions): Promi
   };
 
   const server: Server = createServer((req, res) => void handleRequest(req, res));
+  configureLoopbackKeepAlive(server);
   let boundPort: number;
   try {
     boundPort = await listenLoopback(server, requestedPort, "Quota bridge");
