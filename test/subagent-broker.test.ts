@@ -701,6 +701,24 @@ describe("SubagentBroker node tests", () => {
     });
   });
 
+  test("reconcileActiveRuns updates a listed child when get fails and parent rules derive to empty", async () => {
+    await withBrokerHarness(async (harness, ctx) => {
+      const childID = seedAdoptedChild(harness, adoptedCases[0]);
+      const { permissions: _omitted, ...listed } = harness.sessions.get(childID)!;
+      harness.sessions.get("p1")!.permissions = [{ action: "edit", resource: "*", effect: "deny" }];
+      const originalGet = ctx.session.get;
+      ctx.session.get = async (input: { readonly sessionID: string }) => {
+        if (input.sessionID === childID) throw new Error("child unavailable");
+        return originalGet(input);
+      };
+      ctx.session.list = async () => ({ data: [listed] });
+      await harness.broker.reconcileActiveRuns("p1");
+      expect(harness.broker.hasActiveRuns("p1")).toBe(true);
+      expect(harness.sessions.get(childID)!.permissions).toEqual([]);
+      expect(harness.sessionUpdateCalls).toEqual([{ sessionID: childID, permissions: [] }]);
+    });
+  });
+
   test("cancels an active child run with AGENT_DRIFT on session.agent.selected drift", async () => {
     await withGatedChildRun({ description: "drift event task", prompt: "do work", agent: "explore" }, async ({ harness, childID, run, release }) => {
       const child = harness.sessions.get(childID) as ChildState | undefined;
@@ -3045,6 +3063,7 @@ describe("SubagentBroker regression: dispose race, settled cancel, and reload re
     return {
       id: childID, parentID, agent: "reviewer", model, location: { directory: root },
       metadata: { opencodeAgyClientSubagent: { parentSessionID: parentID, agent: "reviewer", model: "openai/gpt-5.4" } },
+      permissions: [],
       ...extra,
     };
   }

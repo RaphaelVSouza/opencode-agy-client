@@ -2512,7 +2512,7 @@ export class SubagentBroker {
    * Throws `SubagentFailure` when changed permissions could not be applied; failures that only affect title or metadata are ignored.
    */
   private async syncChildSession(child: SessionInfo, permissions: any[], details?: { readonly title: string; readonly metadata: Record<string, any> }): Promise<void> {
-    const inSync = isDeepStrictEqual(Array.isArray(child.permissions) ? child.permissions : [], permissions);
+    const inSync = Array.isArray(child.permissions) && isDeepStrictEqual(child.permissions, permissions);
     if (inSync && !details) return;
     if (typeof this.ctx.session.update === "function") {
       const updated = await this.withTimeout(
