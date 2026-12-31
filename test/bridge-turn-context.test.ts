@@ -8881,6 +8881,166 @@ describe("cancellation hardening regressions", () => {
     });
   });
 
+  test("handleInterrupt and disposeSessionProcess cancel in-flight compactSession and restore state", async () => {
+    type InspectSession = {
+      proc?: unknown;
+      acpSessionId?: string;
+      authIdentity?: string;
+      compactAbort?: AbortController;
+      sessionOpLock?: Promise<void>;
+      lastContextUsed?: number;
+    };
+    const getSession = (bridge: AgySessionBridge, sid: string): InspectSession | undefined =>
+      (bridge as unknown as { sessions: Map<string, InspectSession> }).sessions.get(sid);
+
+    const runCompactInterruptScenario = async (
+      prefix: string,
+      interrupt: (bridge: AgySessionBridge, sid: string) => Promise<void>,
+      expectCancelCall: boolean,
+    ) => {
+      await withTempDir(prefix, async (directory) => {
+        const harness = createLifecycleHarness(directory);
+        let cancelCalls = 0;
+        let disposeCalls = 0;
+        let onCompactStart: (() => void) | undefined;
+        const bridge = harness.makeBridge({
+          cancelSettleTimeoutMs: 25,
+          createProc: (procOptions: { readonly onUpdate?: (sid: string, u: unknown) => void; readonly onExit?: (code: number | null, sig: NodeJS.Signals | null, tail: string) => void }) => {
+            const p = makeFakeAcpProc({
+              disposed: false,
+              initialize: async () => ({ agentInfo: { version: "1.6.0" } }),
+              newSession: async () => ({ sessionId: "acp-compact-int", models: { currentModelId: "gemini-4-neon" } }),
+              resumeSession: async (id: string) => ({ sessionId: id, models: { currentModelId: "gemini-4-neon" } }),
+              prompt: async (_sid: string, blocks?: ReadonlyArray<{ readonly text?: string }>) => {
+                if (blocks?.[0]?.text === "/compact") {
+                  onCompactStart?.();
+                  return new Promise<never>(() => {});
+                }
+                procOptions.onUpdate?.("acp-compact-int", {
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: "ok" },
+                });
+                return { stopReason: "end_turn" };
+              },
+              notifyCancel: () => { cancelCalls += 1; },
+              dispose: async () => {
+                disposeCalls += 1;
+                p.disposed = true;
+                p.isClosed = true;
+                procOptions.onExit?.(0, null, "");
+              },
+            });
+            return p;
+          },
+        });
+        const failSpy = spyOn(bridge as unknown as { recordUpstreamFailure: (...args: unknown[]) => void }, "recordUpstreamFailure");
+        const sid = "ses_compact_int";
+        expect((await runLifecycleTurn(bridge, sid, "warm")).rawFinish).toBe("end_turn");
+        const before = getSession(bridge, sid)!;
+        before.lastContextUsed = 1234;
+        onCompactStart = () => {
+          queueMicrotask(() => { void interrupt(bridge, sid); });
+        };
+        const res = await bridge.compactSession(sid);
+        expect(res.compacted).toBe(false);
+        expect(res.reason).toBe("Antigravity compaction was cancelled.");
+        if (expectCancelCall) expect(cancelCalls).toBe(1);
+        expect(disposeCalls).toBe(1);
+        const after = getSession(bridge, sid);
+        expect(after?.proc).toBeUndefined();
+        expect(after?.acpSessionId).toBeUndefined();
+        expect(after?.compactAbort).toBeUndefined();
+        expect(after?.sessionOpLock).toBeUndefined();
+        expect(after?.lastContextUsed).toBe(1234);
+        expect(failSpy).not.toHaveBeenCalled();
+        failSpy.mockRestore();
+      });
+    };
+
+    await runCompactInterruptScenario("agy-compact-int-user-", (bridge, sid) => bridge.handleInterrupt(sid, "Interrupted by user"), true);
+    await runCompactInterruptScenario("agy-compact-int-timeout-", (bridge, sid) => bridge.handleInterrupt(sid, "Interrupted (timeout)"), true);
+    await runCompactInterruptScenario("agy-compact-int-dispose-", (bridge, sid) => bridge.disposeSessionProcess(sid), false);
+
+    await withTempDir("agy-compact-int-ensure-", async (directory) => {
+      const harness = createLifecycleHarness(directory);
+      let promptCalls = 0;
+      const sid = "ses_compact_int_ensure";
+      const bridge = harness.makeBridge({
+        createProc: (procOptions: { readonly onExit?: (code: number | null, sig: NodeJS.Signals | null, tail: string) => void }) => {
+          const p = makeFakeAcpProc({
+            disposed: false,
+            initialize: async () => {
+              queueMicrotask(() => { void bridge.handleInterrupt(sid, "Interrupted by user"); });
+              return new Promise<never>(() => {});
+            },
+            newSession: async () => ({ sessionId: "acp-unused", models: { currentModelId: "gemini-4-neon" } }),
+            resumeSession: async (id: string) => ({ sessionId: id, models: { currentModelId: "gemini-4-neon" } }),
+            prompt: async () => {
+              promptCalls += 1;
+              return { stopReason: "end_turn" };
+            },
+            dispose: async () => {
+              p.disposed = true;
+              p.isClosed = true;
+              procOptions.onExit?.(0, null, "");
+            },
+          });
+          return p;
+        },
+      });
+      const failSpy = spyOn(bridge as unknown as { recordUpstreamFailure: (...args: unknown[]) => void }, "recordUpstreamFailure");
+      harness.storage.data.set(`opencode-agy-client:session:${sid}`, "acp-stored-ensure");
+      const s = (bridge as unknown as { getOrCreateSession: (id: string) => InspectSession }).getOrCreateSession(sid);
+      s.lastContextUsed = 4321;
+      const res = await bridge.compactSession(sid);
+      expect(res.compacted).toBe(false);
+      expect(res.reason).toBe("Antigravity compaction was cancelled.");
+      expect(promptCalls).toBe(0);
+      expect(s.compactAbort).toBeUndefined();
+      expect(s.sessionOpLock).toBeUndefined();
+      expect(s.lastContextUsed).toBe(4321);
+      expect(failSpy).not.toHaveBeenCalled();
+      failSpy.mockRestore();
+    });
+
+    await withTempDir("agy-compact-stale-proc-", async (directory) => {
+      const harness = createLifecycleHarness(directory);
+      const bridge = harness.makeBridge({
+        createProc: (procOptions: { readonly onUpdate?: (sid: string, u: unknown) => void; readonly onExit?: (code: number | null, sig: NodeJS.Signals | null, tail: string) => void }) => {
+          const p = makeFakeAcpProc({
+            disposed: false,
+            initialize: async () => ({ agentInfo: { version: "1.6.0" } }),
+            newSession: async () => ({ sessionId: "acp-stale-compact", models: { currentModelId: "gemini-4-neon" } }),
+            resumeSession: async (id: string) => ({ sessionId: id, models: { currentModelId: "gemini-4-neon" } }),
+            prompt: async (_sid: string, blocks?: ReadonlyArray<{ readonly text?: string }>) => {
+              const text = blocks?.[0]?.text === "/compact" ? "Compacted summary" : "ok";
+              procOptions.onUpdate?.("acp-stale-compact", {
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text },
+              });
+              return { stopReason: "end_turn" };
+            },
+            dispose: async () => {
+              p.disposed = true;
+              p.isClosed = true;
+              procOptions.onExit?.(0, null, "");
+            },
+          });
+          return p;
+        },
+      });
+      const sid = "ses_compact_stale_proc";
+      expect((await runLifecycleTurn(bridge, sid, "warm")).rawFinish).toBe("end_turn");
+      const s = getSession(bridge, sid)!;
+      s.authIdentity = "stale-auth-identity";
+      const res = await bridge.compactSession(sid);
+      expect(res.compacted).toBe(true);
+      expect(res.summary).toBe("Compacted summary");
+      expect(s.compactAbort).toBeUndefined();
+      expect(s.sessionOpLock).toBeUndefined();
+    });
+  });
+
   test("JSON-RPC -32800 maps to 499 request_cancelled, prevents resume retry, and settles prompt as cancelled", async () => {
     const cancelledRpcErr = toUpstreamApiCallError(new AcpRpcError("Request cancelled", -32800));
     expect(cancelledRpcErr.statusCode).toBe(499);
