@@ -131,7 +131,7 @@ interface BridgeSession {
   historyPrefix?: { readonly count: number; readonly digest: string; readonly messages: number };
   capturedPriorGroups?: { readonly prompt: readonly any[]; readonly groups: readonly PromptGroupFingerprint[]; readonly summarized?: boolean; readonly prefixLength?: number };
   suppressedBackgroundCounts?: ReadonlyMap<string, number>;
-  compactCapture?: string[]; activeTurn?: ActiveTurn;
+  compactCapture?: string[]; compactAbort?: AbortController; activeTurn?: ActiveTurn;
   pendingSilentCompactionInstructionReplay?: boolean;
   preparingTurn?: { readonly abortSignal?: AbortSignal; cancelled: boolean; cleanup?: () => void };
   startLock?: Promise<void>; cancelWaitLock?: Promise<void>;
@@ -4141,6 +4141,7 @@ export class AgySessionBridge {
 
   async handleShutdownInterrupt(sessionID: string): Promise<void> {
     if (!sessionID || !this.hasSession(sessionID)) return;
+    this.sessions.get(sessionID)?.compactAbort?.abort();
     this.shutdownInterruptedIds.add(sessionID);
     this.pendingShutdownInterruptIds.add(sessionID);
     while (this.pendingShutdownInterruptIds.has(sessionID)) await this.flushPendingShutdownInterrupts();
@@ -4148,6 +4149,7 @@ export class AgySessionBridge {
 
   async handleInterrupt(sessionID: string, reason = "Cancelled", options?: { readonly onlyTurn?: ActiveTurn }): Promise<void> {
     const s = this.sessions.get(sessionID);
+    if (!options?.onlyTurn) s?.compactAbort?.abort();
     const isDirectUserStop = !options?.onlyTurn && (reason === "Interrupted by user" || reason === "Stream cancelled" || reason === "Cancelled");
     if (isDirectUserStop && s?.preparingTurn) s.preparingTurn.cancelled = true;
     if (options?.onlyTurn && s?.activeTurn !== options.onlyTurn) {
@@ -4275,9 +4277,12 @@ export class AgySessionBridge {
     let failureIdentity = s.authIdentity ?? this.lastAuthIdentity;
     let failureSecrets = this.activeAuthSecrets();
     const releaseSessionOpLock = this.acquireSessionOpLock(s);
+    const compactAbort = new AbortController();
+    s.compactAbort = compactAbort;
+    const compactSignal = AbortSignal.any([this.disposeAbort.signal, compactAbort.signal]);
     let compacted = false;
     try {
-      const { proc, acpSessionId, sessionState } = await this.ensureAcpSession(s);
+      const { proc, acpSessionId, sessionState } = await this.ensureAcpSession(s, undefined, undefined, undefined, { preserveActiveTurn: true, signal: compactAbort.signal });
       if (s.authIdentity && s.authIdentity !== failureIdentity) {
         failureIdentity = s.authIdentity;
         failureSecrets = this.activeAuthSecrets() ?? failureSecrets;
@@ -4293,12 +4298,13 @@ export class AgySessionBridge {
       const postEnsureCooldown = effectiveModelId ? this.cooldownForModel(effectiveModelId) : undefined;
       if (postEnsureCooldown) return { compacted: false, summary: "", reason: formatCircuitOpenMessage(postEnsureCooldown) };
       if (s.availableCommands && !s.availableCommands.has("compact")) return { compacted: false, summary: "" };
+      if (compactSignal.aborted) return { compacted: false, summary: "", reason: "Antigravity compaction was cancelled." };
       s.lastContextUsed = undefined;
       const capture: string[] = []; s.compactCapture = capture;
       let promptResult: AcpPromptResult | undefined;
       try {
         const promptPromise = proc.prompt(acpSessionId, [{ type: "text", text: "/compact" }], { timeoutMs: COMPACT_TIMEOUT_MS });
-        const outcome = await awaitAbortableRace(promptPromise, this.disposeAbort.signal, COMPACT_TIMEOUT_MS);
+        const outcome = await awaitAbortableRace(promptPromise, compactSignal, COMPACT_TIMEOUT_MS);
         if (outcome.status === "fulfilled") promptResult = outcome.value;
         const timedOut = outcome.status === "timeout" || (outcome.status === "rejected" && (outcome.error as any)?.acpTimeout === true);
         if (timedOut || outcome.status === "aborted") {
@@ -4323,9 +4329,10 @@ export class AgySessionBridge {
       return { compacted: true, summary: summary || "Antigravity compacted this session.", ...(tokens ? { tokens } : {}) };
     } catch (err) {
       const msg = scrubErrorMessage(err, this.activeAuthSecrets(failureSecrets));
-      if (!isAbortError(err)) this.recordUpstreamFailure(msg, { modelID: s.lastModelId ?? modelId, secrets: failureSecrets, identity: failureIdentity });
-      return { compacted: false, summary: "", reason: isAbortError(err) ? "Antigravity compaction was cancelled." : truncateMessage(msg, 200) || "Antigravity compaction failed." };
+      if (!isAbortError(err) && !compactSignal.aborted) this.recordUpstreamFailure(msg, { modelID: s.lastModelId ?? modelId, secrets: failureSecrets, identity: failureIdentity });
+      return { compacted: false, summary: "", reason: isAbortError(err) || compactSignal.aborted ? "Antigravity compaction was cancelled." : truncateMessage(msg, 200) || "Antigravity compaction failed." };
     } finally {
+      if (s.compactAbort === compactAbort) s.compactAbort = undefined;
       if (!compacted && s.lastContextUsed === undefined) s.lastContextUsed = prevUsed;
       releaseSessionOpLock();
     }
@@ -5010,7 +5017,7 @@ export class AgySessionBridge {
         if (s.proc) {
           const { proc, acpSessionId: sid } = s;
           if (turn && !proc.isClosed && sid) proc.notifyCancel(sid);
-          if (allowHandover && !turn && !s.startLock && !proc.isClosed && !isTempDirectory(s.cwd) && !s.hasPluginHostedMcp) {
+          if (allowHandover && !turn && !s.startLock && !s.sessionOpLock && !s.compactAbort && !proc.isClosed && !isTempDirectory(s.cwd) && !s.hasPluginHostedMcp) {
             parked.push({ sessionID: s.sessionID, proc, cwd: s.cwd, authIdentity: s.authIdentity, lastContextUsed: s.lastContextUsed, lastActiveAt: s.lastActivityAt, mcpSignature: s.lastMcpSignature });
             this.deleteActiveProc(proc); s.proc = undefined;
             proc.rebindHandlers({ ...QUIET_ACP_HANDLERS, onElicitationRequest: undefined });
