@@ -4,22 +4,21 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { promisify } from "node:util";
 import type { Plugin } from "@opencode/plugin";
 import { terminateProcessTree } from "./binary.js";
 import {
   CODE_MODE_BACKGROUND_TIMEOUT_MS, CODE_MODE_CANCEL_TOOL_NAME, CODE_MODE_MAX_FILE_BYTES, CODE_MODE_MAX_FOREGROUND_TIMEOUT_MS,
   CODE_MODE_MAX_OUTPUT_BYTES, CODE_MODE_PLUGIN_TOOL_TARGET, CODE_MODE_SERVER_NAME,
-  CODE_MODE_TIMEOUT_MS, CODE_MODE_TOOL_NAME, getRootMcpNamespace, getSafeRootMcpNamespace, isReservedOrBuiltinMcpName, isSafeMcpIdentifier, normalizeCodeModeOptions, normalizeMcpNamespace, parseClampedTimeoutMs,
+  CODE_MODE_TIMEOUT_MS, CODE_MODE_TOOL_NAME, getRootMcpNamespace, getSafeRootMcpNamespace, isReservedOrBuiltinMcpNameVariant, isSafeMcpIdentifier, normalizeCodeModeOptions, normalizeMcpNamespace, parseClampedTimeoutMs,
   resolveCodeModeMcpTargets, resolveNodeBinaryAsync, resolveValidatedProxiedMcpCwd,
   type AcpHttpMcpServer, type CodeModeOptions, type CodeModeProxiedMcpTarget, type CodeModeStdioMcpTarget, type NormalizedCodeModeOptions,
 } from "./code-mode-config.js";
 import {
   LoopbackMcpHttpServer, MCP_SERVER_VERSION, RpcError, assertCapabilityActive, canonicalizePathAsync, createNdjsonLineParser,
-  dispatchMcpRpc, mcpObjectSchema, mcpTextResult, normalizePathKey, revokeSessionCapability, setBoundedMapEntry, type McpSessionCapability,
+  dispatchMcpRpc, isPlainRecord, mcpObjectSchema, mcpTextResult, normalizePathKey, realpathCanonical, revokeSessionCapability, setBoundedMapEntry, type McpSessionCapability,
 } from "./mcp-http.js";
 import { ACP_PROVIDER_ID } from "./prompt-guard.js";
-import { SECRET_ENV_KEY_RE, buildSanitizedEnv, formatError, hasNonDriveColon, isPathInsideRoot, isSensitiveExternalPath, scrubDeepValue, scrubSecrets, suggestNames, toPosixPath, truncateUtf8 } from "./security.mjs";
+import { ANSI_ESCAPE_RE, CONTROL_CHAR_RE, SECRET_ENV_KEY_RE, buildSanitizedEnv, fitsUtf8Bytes, formatError, hasNonDriveColon, isPathInsideRoot, isSensitiveExternalPath, scrubDeepValue, scrubSecrets, suggestNames, toPosixPath, truncateUtf8 } from "./security.mjs";
 import { isVirtualSkillPath } from "./skill-bridge.js";
 import { buildCodeModeInstructionBlock } from "./session-tools.js";
 import { normalizeRecordedWorktrees } from "./worktree-bridge.js";
@@ -35,14 +34,6 @@ const MAX_SEARCH_CATALOG_CACHE_ENTRIES = 32;
 const MAX_OPENCODE_LIST_CACHE_ENTRIES = 64;
 const MAX_HOST_MCP_CACHE_ENTRIES = 128;
 const CODE_MODE_PRETTY_THRESHOLD_BYTES = 16_000;
-const realpathNativeInitial = typeof fs.realpath?.native === "function" ? fs.realpath.native : undefined;
-const realpathNativePromisified = realpathNativeInitial ? promisify(realpathNativeInitial) : undefined;
-const realpathCanonical = (targetPath: string): Promise<string> => {
-  const nativeFn = fs.realpath?.native;
-  if (typeof nativeFn !== "function") return fs.promises.realpath(targetPath);
-  if (nativeFn === realpathNativeInitial) return realpathNativePromisified!(targetPath);
-  return new Promise<string>((resolve, reject) => { nativeFn(targetPath, (err, resolved) => { if (err) reject(err); else resolve(String(resolved)); }); });
-};
 
 interface WarmWorkerSlot {
   readonly child: ChildProcessWithoutNullStreams;
@@ -89,12 +80,6 @@ const CODE_MODE_MAX_WAIT_MS = 270_000;
 const CODE_MODE_DEFAULT_WAIT_MS = 120_000;
 const CODE_MODE_COMPLETED_JOB_TTL_MS = 5 * 60_000;
 const CODE_MODE_MAX_COMPLETED_JOBS = 128;
-function isBlockedBarePluginToolName(name: string): boolean {
-  const lower = name.trim().toLowerCase();
-  if (!lower) return true;
-  const root = getRootMcpNamespace(lower);
-  return [lower, root, lower.replace(/_/g, "-"), root.replace(/_/g, "-")].some(isReservedOrBuiltinMcpName);
-}
 function extractRegisteredNamespaces(tools: readonly RegisteredOpenCodeTool[]): string[] {
   const seen = new Set<string>();
   let hasEligibleBarePluginTool = false;
@@ -104,7 +89,7 @@ function extractRegisteredNamespaces(tools: readonly RegisteredOpenCodeTool[]): 
     if (rootNs) { seen.add(rootNs); continue; }
     const toolNs = typeof tool?.options?.namespace === "string" ? tool.options.namespace.trim() : "";
     if (toolNs) continue;
-    if (tool?.options?.codemode === true || isPlainObject(tool?.options?.codemode)) hasEligibleBarePluginTool = true;
+    if (tool?.options?.codemode === true || isPlainRecord(tool?.options?.codemode)) hasEligibleBarePluginTool = true;
   }
   if (hasEligibleBarePluginTool) seen.add(CODE_MODE_PLUGIN_TOOL_TARGET);
   return [...seen].sort((a, b) => a.localeCompare(b));
@@ -188,32 +173,39 @@ class CodeModeDiagnosticError extends Error {
   constructor(readonly diagnostic: CodeModeDiagnostic, readonly logs?: readonly string[], readonly logsTruncated?: boolean, readonly toolCalls?: readonly CodeModeToolCallRecord[]) { super(diagnostic.message); this.name = "CodeModeDiagnosticError"; }
 }
 
-const isPlainObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const isFiniteNum = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
 function copyCompactSearchItem(item: Record<string, unknown>): Record<string, unknown> {
   const params = item.params;
-  return isPlainObject(params) ? { ...item, params: { ...params } } : { ...item };
+  return isPlainRecord(params) ? { ...item, params: { ...params } } : { ...item };
 }
 const nonEmptyStr = (v: unknown): string | undefined => (typeof v === "string" && v.trim() ? v.trim() : undefined);
-const unwrapOpenCodeApiData = (raw: unknown): unknown => (isPlainObject(raw) && "data" in raw ? raw.data : raw);
+const unwrapOpenCodeApiData = (raw: unknown): unknown => (isPlainRecord(raw) && "data" in raw ? raw.data : raw);
 
 function optIntArg(raw: unknown, label: string, def: number, min: number, max: number, requireInteger = false): number {
   if (raw === undefined) return def;
-  if (typeof raw !== "number" || (requireInteger ? !Number.isInteger(raw) || raw < min || raw > max : !Number.isFinite(raw))) throw new TypeError(`${label} must be ${requireInteger ? `an integer between ${min} and ${max}` : "a finite integer"}`);
+  if (typeof raw !== "number" || (requireInteger ? !Number.isInteger(raw) || raw < min || raw > max : !Number.isFinite(raw))) throw new TypeError(`${label} must be ${requireInteger ? `an integer between ${min} and ${max}` : "a finite number"}`);
   return Math.min(max, Math.max(min, Math.trunc(raw)));
 }
 
 const collectEnvSecrets = (env?: Readonly<Record<string, string>>) => env ? Object.entries(env).filter(([k, v]) => typeof v === "string" && v.length >= 6 && SECRET_ENV_KEY_RE.test(k)).map(([, v]) => v) : [];
 
 function assertObjectWithKeys(raw: unknown, label: string, allowed: readonly string[]): Record<string, unknown> {
-  if (raw !== undefined && !isPlainObject(raw)) throw new TypeError(`${label} input must be an object`);
+  if (raw !== undefined && !isPlainRecord(raw)) throw new TypeError(`${label} input must be an object`);
   const args = (raw ?? {}) as Record<string, unknown>;
   for (const key of Object.keys(args)) if (!allowed.includes(key)) throw new TypeError(`Unknown ${label} argument: ${key}`);
   return args;
 }
 
+const optBoolArg = (raw: unknown, label: string): boolean => { if (raw !== undefined && typeof raw !== "boolean") throw new TypeError(`${label} must be a boolean`); return raw === true; };
+const openCodeUnavailable = (label: string): Error => new Error(`tools.opencode.${label} is unavailable in this OpenCode host`);
+function scrubToolCallMetrics(source: { readonly durationMs?: unknown; readonly error?: unknown }, secrets: readonly string[]): { readonly durationMs?: number; readonly error?: string } {
+  const durationMs = isFiniteNum(source.durationMs) ? Math.max(0, Math.round(source.durationMs)) : undefined, error = typeof source.error === "string" && source.error ? formatError(source.error, secrets) : undefined;
+  return { ...(durationMs !== undefined ? { durationMs } : {}), ...(error ? { error } : {}) };
+}
+
 const normalizeToolInputSchema = (raw: unknown): Record<string, unknown> => {
-  const schema: Record<string, unknown> = isPlainObject(raw) && typeof raw.type === "string" ? { ...raw } : { type: "object", properties: {} };
+  const schema: Record<string, unknown> = isPlainRecord(raw) && (typeof raw.type === "string" || (raw.type === undefined && isPlainRecord(raw.properties))) ? { ...raw } : { type: "object", properties: {} };
+  if (schema.type === undefined) schema.type = "object";
   delete schema.$schema; return schema;
 };
 
@@ -223,7 +215,7 @@ function buildProxiedToolRecord(name: string, rawDesc: unknown, rawSchema: unkno
 }
 
 function validateAndCheckProxiedArgs(toolName: string, inputSchema: Record<string, unknown>, rawArgs: unknown): Record<string, unknown> {
-  if (rawArgs !== undefined && !isPlainObject(rawArgs)) throw new TypeError("Proxied MCP tool arguments must be an object");
+  if (rawArgs !== undefined && !isPlainRecord(rawArgs)) throw new TypeError("Proxied MCP tool arguments must be an object");
   const callArgs = (rawArgs ?? {}) as Record<string, unknown>;
   validateMcpToolArguments(inputSchema, callArgs, () => { const s = summarizeInputSchema(inputSchema); return Object.keys(s).length > 0 ? JSON.stringify(s) : ""; });
   if (isBlockedFirecrawlCall(toolName, callArgs)) throw new Error("firecrawl_scrape actions and profile options are disabled in read-only Code Mode");
@@ -262,8 +254,6 @@ function touchMapEntry<K, V>(map: Map<K, V>, key: K, value: V): V {
   map.delete(key); map.set(key, value);
   return value;
 }
-
-const firstScore = (...matches: Array<readonly [boolean, number]>): number => matches.find(([ok]) => ok)?.[1] ?? 0;
 
 function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal | undefined, message: string | (() => string), onAbort?: () => void): Promise<T> {
   if (!signal) return promise;
@@ -344,9 +334,9 @@ function walkSchemaType(d: any, depth: number, opts: SchemaWalkOptions): string 
     const inner = walkSchemaType(d.items, depth + 1, opts);
     return opts.signatureStyle ? (/[|&]/.test(inner) && !inner.startsWith("{") ? `(${inner})[]` : `${inner}[]`) : `array<${inner}>`;
   }
-  if (d.type === "object" || isPlainObject(d.properties)) {
-    if (withinDepth && isPlainObject(d.properties) && Object.keys(d.properties).length > 0) return formatSchemaObjectProps(d, depth, opts);
-    if (withinDepth && isPlainObject(d.additionalProperties)) return `Record<string, ${walkSchemaType(d.additionalProperties, depth + 1, opts)}>`;
+  if (d.type === "object" || isPlainRecord(d.properties)) {
+    if (withinDepth && isPlainRecord(d.properties) && Object.keys(d.properties).length > 0) return formatSchemaObjectProps(d, depth, opts);
+    if (withinDepth && isPlainRecord(d.additionalProperties)) return `Record<string, ${walkSchemaType(d.additionalProperties, depth + 1, opts)}>`;
     if (opts.signatureStyle && d.additionalProperties === true) return "Record<string, unknown>";
     return "object";
   }
@@ -354,13 +344,14 @@ function walkSchemaType(d: any, depth: number, opts: SchemaWalkOptions): string 
 }
 
 function summarizeInputSchema(schema: Record<string, unknown>): Record<string, string> {
-  if (!isPlainObject(schema)) return {};
+  if (!isPlainRecord(schema)) return {};
   const cached = inputSchemaSummaryCache.get(schema);
-  if (cached) return { ...cached };
+  if (cached) return cached;
   const props = schema.properties;
-  if (!isPlainObject(props)) {
-    inputSchemaSummaryCache.set(schema, {});
-    return {};
+  if (!isPlainRecord(props)) {
+    const empty = Object.freeze({});
+    inputSchemaSummaryCache.set(schema, empty);
+    return empty;
   }
   const MAX_SUMMARY_CHARS = 900, MAX_TYPE_ONLY_CHARS = 1_200;
   const req = schemaRequiredSet(schema);
@@ -373,28 +364,36 @@ function summarizeInputSchema(schema: Record<string, unknown>): Record<string, s
   let out = buildOut(true);
   if (JSON.stringify(out).length > MAX_SUMMARY_CHARS) {
     out = buildOut(false);
-    let json = JSON.stringify(out);
-    while (json.length > MAX_TYPE_ONLY_CHARS) {
-      const keys = Object.keys(out);
-      if (keys.length === 0) break;
-      const last = keys[keys.length - 1]!;
-      const excess = json.length - MAX_TYPE_ONLY_CHARS;
-      if (out[last]!.length <= excess) delete out[last];
-      else out[last] = out[last]!.slice(0, out[last]!.length - excess);
-      json = JSON.stringify(out);
+    const keys = Object.keys(out), keyLengths = new Map<string, number>(), valueLengths = new Map<string, number>();
+    let jsonLen = 2;
+    for (let i = 0; i < keys.length; i += 1) {
+      const k = keys[i]!, kLen = JSON.stringify(k).length, vLen = JSON.stringify(out[k]!).length;
+      keyLengths.set(k, kLen); valueLengths.set(k, vLen);
+      jsonLen += (i > 0 ? 1 : 0) + kLen + 1 + vLen;
+    }
+    while (jsonLen > MAX_TYPE_ONLY_CHARS && keys.length > 0) {
+      const last = keys[keys.length - 1]!, lastVal = out[last]!, excess = jsonLen - MAX_TYPE_ONLY_CHARS;
+      if (lastVal.length <= excess) {
+        delete out[last]; keys.pop();
+        jsonLen -= keyLengths.get(last)! + 1 + valueLengths.get(last)! + (keys.length > 0 ? 1 : 0);
+      } else {
+        const trimmed = lastVal.slice(0, lastVal.length - excess), vLen = JSON.stringify(trimmed).length;
+        out[last] = trimmed; jsonLen += vLen - valueLengths.get(last)!; valueLengths.set(last, vLen);
+      }
     }
   }
-  inputSchemaSummaryCache.set(schema, { ...out });
-  return out;
+  const frozen = Object.freeze({ ...out });
+  inputSchemaSummaryCache.set(schema, frozen);
+  return frozen;
 }
 
 function renderInputSignature(schema: unknown): string {
-  if (!isPlainObject(schema)) return "{}";
+  if (!isPlainRecord(schema)) return "{}";
   const cached = inputSchemaSignatureCache.get(schema);
   if (cached !== undefined) return cached;
   const MAX_SIGNATURE_CHARS = 800;
   const opts: SchemaWalkOptions = { maxDepth: 3, inclusiveDepth: false, maxProps: 12, includeDescriptions: false, signatureStyle: true };
-  let signature = isPlainObject(schema.properties) && Object.keys(schema.properties).length > 0 ? formatSchemaObjectProps(schema, 0, opts) : "{}";
+  let signature = isPlainRecord(schema.properties) && Object.keys(schema.properties).length > 0 ? formatSchemaObjectProps(schema, 0, opts) : "{}";
   if (signature.length > MAX_SIGNATURE_CHARS) signature = signature.slice(0, MAX_SIGNATURE_CHARS);
   inputSchemaSignatureCache.set(schema, signature);
   return signature;
@@ -414,7 +413,7 @@ function validateMcpToolArguments(inputSchema: Record<string, unknown>, callArgs
       if (typeof key === "string" && (!(key in callArgs) || callArgs[key] === undefined)) throw new TypeError(`Missing required argument: ${key}${suffix()}`);
     }
   }
-  if (!isPlainObject(inputSchema.properties)) return;
+  if (!isPlainRecord(inputSchema.properties)) return;
   const matchesType = (val: unknown, type: string): boolean => {
     switch (type) {
       case "string": return typeof val === "string";
@@ -422,7 +421,7 @@ function validateMcpToolArguments(inputSchema: Record<string, unknown>, callArgs
       case "integer": return typeof val === "number" && Number.isInteger(val);
       case "boolean": return typeof val === "boolean";
       case "array": return Array.isArray(val);
-      case "object": return isPlainObject(val);
+      case "object": return isPlainRecord(val);
       case "null": return val === null;
       default: return true;
     }
@@ -431,10 +430,10 @@ function validateMcpToolArguments(inputSchema: Record<string, unknown>, callArgs
   for (const [key, val] of Object.entries(callArgs)) {
     if (val === undefined) continue;
     const propRaw = properties[key];
-    if (!isPlainObject(propRaw)) continue;
+    if (!isPlainRecord(propRaw)) continue;
     const prop = propRaw as Record<string, unknown>;
     if (Array.isArray(prop.enum)) {
-      if (prop.enum.length === 0) throw new TypeError(`Invalid argument ${key}: expected never (empty enum)${suffix()}`);
+      if (prop.enum.length === 0) throw new TypeError(`Invalid argument ${key}: no values are allowed (empty enum)${suffix()}`);
       const matches = prop.enum.some((e) => (e !== null && typeof e === "object") || (val !== null && typeof val === "object") ? JSON.stringify(e) === JSON.stringify(val) : e === val);
       if (!matches) throw new TypeError(`Invalid argument ${key}: expected one of ${prop.enum.slice(0, 5).map((v) => JSON.stringify(v)).join(", ")}${prop.enum.length > 5 ? ", ..." : ""}${suffix()}`);
       continue;
@@ -446,7 +445,7 @@ function validateMcpToolArguments(inputSchema: Record<string, unknown>, callArgs
 
 const MCP_ANNOTATION_KEYS: readonly (keyof McpToolAnnotations)[] = ["readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"];
 function sanitizeMcpAnnotations(raw: unknown): McpToolAnnotations | undefined {
-  if (!isPlainObject(raw)) return undefined;
+  if (!isPlainRecord(raw)) return undefined;
   const out: { -readonly [key in keyof McpToolAnnotations]?: boolean } = {};
   for (const key of MCP_ANNOTATION_KEYS) { const value = raw[key]; if (typeof value === "boolean") out[key] = value; }
   return Object.keys(out).length > 0 ? out : undefined;
@@ -467,15 +466,16 @@ const MAX_TOOL_WORD_CACHE_ENTRIES = 2_048;
 const splitToolWordsCache = new Map<string, readonly string[]>();
 const stemToolWordCache = new Map<string, string>();
 
-function splitToolWords(text: string): readonly string[] {
+export function splitToolWords(text: string): readonly string[] {
   const cached = splitToolWordsCache.get(text);
   if (cached !== undefined) return touchMapEntry(splitToolWordsCache, text, cached);
   const normalized = text.normalize("NFC"), chunks: string[] = [];
   if (ASCII_ONLY_RE.test(normalized)) chunks.push(normalized);
   else {
     const segmenter = getWordSegmenter();
-    if (segmenter) for (const part of segmenter.segment(normalized)) if (part.isWordLike) chunks.push(part.segment);
-    else chunks.push(...normalized.split(/[^\p{L}\p{N}]+/u));
+    if (segmenter) {
+      for (const part of segmenter.segment(normalized)) if (part.isWordLike) chunks.push(part.segment);
+    } else chunks.push(...normalized.split(/[^\p{L}\p{N}]+/u));
   }
   const words = chunks.flatMap((chunk) => chunk.replace(/([\p{Lu}]+)([\p{Lu}][\p{Ll}])/gu, "$1 $2").replace(/([\p{Ll}\p{N}])([\p{Lu}])/gu, "$1 $2").toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean));
   const frozen = Object.freeze(words);
@@ -530,7 +530,7 @@ function extractMcpCallResultValue(rawResult: any, secrets?: Iterable<string>): 
 }
 
 function extractRegisteredMcpToolResult(rawResult: any, secrets?: Iterable<string>): unknown {
-  if (isPlainObject(rawResult) && "output" in rawResult && rawResult.output !== undefined) return scrubDeepValue(rawResult.output, secrets);
+  if (isPlainRecord(rawResult) && "output" in rawResult && rawResult.output !== undefined) return scrubDeepValue(rawResult.output, secrets);
   const content = rawResult?.content;
   if (typeof content === "string") return parseOrScrubText(content, secrets);
   if (Array.isArray(content)) {
@@ -541,7 +541,7 @@ function extractRegisteredMcpToolResult(rawResult: any, secrets?: Iterable<strin
 }
 
 const isBlockedFirecrawlCall = (name: string, args: unknown): boolean =>
-  name === "firecrawl_scrape" && isPlainObject(args) && (args.actions !== undefined || args.profile !== undefined);
+  name === "firecrawl_scrape" && isPlainRecord(args) && (args.actions !== undefined || args.profile !== undefined);
 
 async function resolveStdioSpawn(command: string, args: readonly string[], preResolvedNodeBinary?: string): Promise<{ readonly command: string; readonly args: readonly string[] }> {
   if (process.platform === "win32" && ["npx", "npx.cmd"].includes(path.basename(command).toLowerCase())) {
@@ -554,6 +554,7 @@ async function resolveStdioSpawn(command: string, args: readonly string[], preRe
 }
 
 const TRANSIENT_MCP_ERROR_CODES = new Set(["EPIPE", "ECONNRESET", "ECONNABORTED", "ETIMEDOUT", "EAI_AGAIN", "ECONNREFUSED", "ENETUNREACH", "ERR_STREAM_PREMATURE_CLOSE"]);
+const PERMANENT_MCP_ERROR_CODES = new Set(["ENOENT", "EACCES", "EPERM"]);
 
 export function isTransientMcpError(error: unknown): boolean {
   const record = error && typeof error === "object" ? (error as { readonly code?: unknown; readonly message?: unknown }) : undefined;
@@ -561,6 +562,8 @@ export function isTransientMcpError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : typeof error === "string" ? error : typeof record?.message === "string" ? record.message : "";
   const numericCode = typeof code === "number" && Number.isFinite(code) ? code : typeof code === "string" && /^\d+$/.test(code) ? Number(code) : undefined;
   if (numericCode !== undefined) return numericCode === 408 || numericCode === 429 || (numericCode >= 500 && numericCode <= 599 && numericCode !== 501);
+  if (typeof code === "string" && PERMANENT_MCP_ERROR_CODES.has(code.toUpperCase())) return false;
+  if (/\b(?:ENOENT|EACCES|EPERM)\b|command not found|not recognized as an internal or external command/i.test(message)) return false;
   if (typeof code === "string" && code && TRANSIENT_MCP_ERROR_CODES.has(code.toUpperCase())) return true;
   if (/was aborted|\baborted\b|cancelled|canceled/i.test(message)) return false;
   const httpStatus = /(?:\bHTTP(?:\/\d+(?:\.\d+)?)?[\s:]+)?(?<!\d)(408|429|5\d{2})(?!\d)/i.exec(message)?.[1];
@@ -575,8 +578,8 @@ export function isTransientMcpError(error: unknown): boolean {
 function collectSchemaPropertyNames(schema: unknown, depth = 0, out: string[] = []): string[] {
   if (!schema || typeof schema !== "object" || depth > 2) return out;
   const record = schema as Record<string, unknown>;
-  if (isPlainObject(record.properties)) for (const [name, sub] of Object.entries(record.properties)) { out.push(name); collectSchemaPropertyNames(sub, depth + 1, out); }
-  if (isPlainObject(record.items)) collectSchemaPropertyNames(record.items, depth + 1, out);
+  if (isPlainRecord(record.properties)) for (const [name, sub] of Object.entries(record.properties)) { out.push(name); collectSchemaPropertyNames(sub, depth + 1, out); }
+  if (isPlainRecord(record.items)) collectSchemaPropertyNames(record.items, depth + 1, out);
   for (const key of ["anyOf", "oneOf", "allOf"] as const) { const subs = record[key]; if (Array.isArray(subs)) for (const sub of subs) collectSchemaPropertyNames(sub, depth + 1, out); }
   return out;
 }
@@ -603,7 +606,7 @@ function registeredToolListSignature(tools: readonly RegisteredOpenCodeTool[]): 
       let cached = toolSignatureCache.get(tool as unknown as object);
       if (cached === undefined) {
         const record = tool as unknown as Record<string, unknown>;
-        const options = isPlainObject(record.options) ? record.options : {};
+        const options = isPlainRecord(record.options) ? record.options : {};
         cached = JSON.stringify([record.id ?? null, record.name ?? null, record.description ?? null, record.title ?? null, options.namespace ?? null, options.codemode ?? null, options.permission ?? null, options.annotations ?? null, record.input ?? null, record.annotations ?? null, toolExecuteIdentityId(record.execute)]);
         toolSignatureCache.set(tool as unknown as object, cached);
       }
@@ -621,11 +624,9 @@ function registeredToolListSignature(tools: readonly RegisteredOpenCodeTool[]): 
 const PROCESS_STDERR_ERROR_LINE_RE = /^(?:[A-Z][A-Za-z0-9_]*Error|Error|DOMException|AggregateError|AssertionError)\b(?:\s*\[[^\]]+\])?:/;
 const PROCESS_STDERR_NOISE_LINE_RE = /^(?:Node\.js v\d+|at\s+|\^+$|[{}]+$)/;
 const PROCESS_STDERR_MAX_CHARS = 500;
-const PROCESS_STDERR_ANSI_RE = /\u001b\][^\u0007]*(?:\u0007|\u001b\\)|\u001b\[[0-?]*[ -/]*[@-~]|\u001b[@-_]/g;
-const PROCESS_STDERR_CTRL_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g;
 
 export function summarizeProcessStderr(stderrTail: string, extraSecrets?: readonly string[]): string {
-  const cleaned = stderrTail.replace(PROCESS_STDERR_ANSI_RE, "").replace(PROCESS_STDERR_CTRL_RE, "");
+  const cleaned = stderrTail.replace(ANSI_ESCAPE_RE, "").replace(CONTROL_CHAR_RE, "");
   const lines = cleaned.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
   if (lines.length === 0) return "";
   const picked = lines.findLast((line) => PROCESS_STDERR_ERROR_LINE_RE.test(line)) ?? lines.findLast((line) => !PROCESS_STDERR_NOISE_LINE_RE.test(line)) ?? "";
@@ -649,7 +650,7 @@ class StdioMcpProxyClient {
   private readonly pending = new Map<number, { readonly resolve: (v: unknown) => void; readonly reject: (e: Error) => void; readonly timer: ReturnType<typeof setTimeout>; readonly cleanup?: () => void }>();
   private nextId = 1; private stderrTail = ""; private closed = false; private toolsStale = false; private toolsGeneration = 0; private toolsRefreshPromise?: Promise<void>;
   private readonly envSecrets: readonly string[];
-  lastUsedAt = Date.now(); tools: readonly McpToolRecord[] = []; allowedNames: ReadonlySet<string> = new Set(); allAnnotations: ReadonlyMap<string, McpToolAnnotations> = new Map();
+  lastUsedAt = Date.now(); signature = ""; tools: readonly McpToolRecord[] = []; allowedNames: ReadonlySet<string> = new Set(); allAnnotations: ReadonlyMap<string, McpToolAnnotations> = new Map();
 
   get busy(): boolean { return this.pending.size > 0; }
 
@@ -729,44 +730,39 @@ class StdioMcpProxyClient {
 
   invalidateTools(): void { this.toolsStale = true; this.toolsGeneration += 1; }
 
+  private requestError(method: string, detail: string): Error { return new Error(`MCP request ${this.target.name}.${method} ${detail}`); }
+
   private async delayWithSignal(ms: number, method: string, signal?: AbortSignal): Promise<void> {
-    if (ms <= 0) return;
-    if (signal?.aborted) throw new Error(`MCP request ${this.target.name}.${method} was aborted`);
+    if (ms <= 0) return; if (signal?.aborted) throw this.requestError(method, "was aborted");
     await new Promise<void>((resolve, reject) => {
       let timer: ReturnType<typeof setTimeout> | undefined;
-      const onAbort = () => { if (timer) clearTimeout(timer); reject(new Error(`MCP request ${this.target.name}.${method} was aborted`)); };
+      const onAbort = () => { if (timer) clearTimeout(timer); reject(this.requestError(method, "was aborted")); };
       timer = setTimeout(() => { signal?.removeEventListener("abort", onAbort); resolve(); }, ms);
       signal?.addEventListener("abort", onAbort, { once: true });
     });
   }
 
   private async requestReadOnlyWithRetry(method: "tools/list", params: unknown, timeoutMs: number, signal?: AbortSignal): Promise<unknown> {
-    const startedAt = Date.now();
-    let lastError: unknown;
+    const startedAt = Date.now(); let lastError: unknown;
     for (let attempt = 0; attempt < 3; attempt += 1) {
-      if (signal?.aborted) throw new Error(`MCP request ${this.target.name}.${method} was aborted`);
+      if (signal?.aborted) throw this.requestError(method, "was aborted");
       const remaining = timeoutMs - (Date.now() - startedAt);
-      if (remaining <= 0) throw lastError instanceof Error ? lastError : new Error(`MCP request ${this.target.name}.${method} timed out after ${timeoutMs}ms`);
-      try {
-        return await this.request(method, params, remaining, signal);
-      } catch (error) {
+      if (remaining <= 0) throw lastError instanceof Error ? lastError : this.requestError(method, `timed out after ${timeoutMs}ms`);
+      try { return await this.request(method, params, remaining, signal); } catch (error) {
         lastError = error;
         if (signal?.aborted || attempt >= 2 || !isTransientMcpError(error)) throw error;
-        const elapsed = Date.now() - startedAt;
-        const backoff = Math.min(250 * 2 ** attempt, Math.max(0, timeoutMs - elapsed));
+        const elapsed = Date.now() - startedAt, backoff = Math.min(250 * 2 ** attempt, Math.max(0, timeoutMs - elapsed));
         await this.delayWithSignal(backoff, method, signal);
       }
     }
-    throw lastError instanceof Error ? lastError : new Error(`MCP request ${this.target.name}.${method} failed`);
+    throw lastError instanceof Error ? lastError : this.requestError(method, "failed");
   }
 
   private async fetchAllTools(timeoutMs: number, signal?: AbortSignal): Promise<{ readonly tools: unknown[] }> {
-    const tools: unknown[] = [], seenCursors = new Set<string>(), deadline = Date.now() + timeoutMs;
-    let cursor: string | undefined;
+    const tools: unknown[] = [], seenCursors = new Set<string>(), deadline = Date.now() + timeoutMs; let cursor: string | undefined;
     for (let page = 0; page < 50; page += 1) {
-      if (signal?.aborted) throw new Error(`MCP request ${this.target.name}.tools/list was aborted`);
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) throw new Error(`MCP request ${this.target.name}.tools/list timed out after ${timeoutMs}ms`);
+      if (signal?.aborted) throw this.requestError("tools/list", "was aborted");
+      const remaining = deadline - Date.now(); if (remaining <= 0) throw this.requestError("tools/list", `timed out after ${timeoutMs}ms`);
       const res = (await this.requestReadOnlyWithRetry("tools/list", cursor === undefined ? {} : { cursor }, remaining, signal)) as { readonly tools?: unknown; readonly nextCursor?: unknown } | undefined;
       if (Array.isArray(res?.tools)) tools.push(...res.tools);
       const nextCursor = typeof res?.nextCursor === "string" && res.nextCursor.length > 0 ? res.nextCursor : undefined;
@@ -799,21 +795,13 @@ class StdioMcpProxyClient {
 
   private request(method: string, params: unknown, timeoutMs: number, signal?: AbortSignal): Promise<unknown> {
     if (this.closed || !this.proc.stdin.writable) return Promise.reject(new Error(`MCP server "${this.target.name}" is closed`));
-    if (signal?.aborted) return Promise.reject(new Error(`MCP request ${this.target.name}.${method} was aborted`));
+    if (signal?.aborted) return Promise.reject(this.requestError(method, "was aborted"));
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
-      const onAbort = () => {
-        const e = this.takePending(id);
-        if (!e) return;
-        this.writeJson({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: id, reason: "Request aborted" } });
-        e.reject(new Error(`MCP request ${this.target.name}.${method} was aborted`));
-      };
+      const onAbort = () => { const e = this.takePending(id); if (!e) return; this.writeJson({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: id, reason: "Request aborted" } }); e.reject(this.requestError(method, "was aborted")); };
       const cleanup = () => signal?.removeEventListener("abort", onAbort);
       const failWrite = (err: unknown) => this.takePending(id)?.reject(new Error(scrubSecrets(`${this.target.name} stdin write failed: ${err instanceof Error ? err.message : String(err)}`, this.envSecrets)));
-      const timer = setTimeout(() => {
-        const e = this.takePending(id);
-        if (e) reject(new Error(`MCP request ${this.target.name}.${method} timed out after ${timeoutMs}ms`));
-      }, timeoutMs);
+      const timer = setTimeout(() => { const e = this.takePending(id); if (e) reject(this.requestError(method, `timed out after ${timeoutMs}ms`)); }, timeoutMs);
       timer.unref?.(); this.pending.set(id, { resolve, reject, timer, cleanup });
       signal?.addEventListener("abort", onAbort, { once: true });
       try { this.proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`, (err) => { if (err) failWrite(err); }); } catch (err) { failWrite(err); }
@@ -872,7 +860,7 @@ class StdioMcpProxyClient {
 
 function sanitizeSummaryObject(raw: unknown, secrets: readonly string[], maxEntries: number, depth: number): Record<string, unknown> {
   const out: Record<string, unknown> = {};
-  if (!isPlainObject(raw)) return out;
+  if (!isPlainRecord(raw)) return out;
   let count = 0;
   for (const [key, value] of Object.entries(raw)) {
     if (count++ >= maxEntries) break;
@@ -885,7 +873,7 @@ function sanitizeSummaryValue(value: unknown, secrets: readonly string[], depth 
   if (typeof value === "string") return scrubSecrets(value, secrets).slice(0, 4_000);
   if (typeof value === "number" || typeof value === "boolean" || value === null || value === undefined) return value;
   if (Array.isArray(value)) return depth >= 2 ? "[array]" : value.slice(0, 20).map((item) => sanitizeSummaryValue(item, secrets, depth + 1));
-  if (isPlainObject(value)) return depth >= 2 ? "[object]" : sanitizeSummaryObject(value, secrets, 30, depth + 1);
+  if (isPlainRecord(value)) return depth >= 2 ? "[object]" : sanitizeSummaryObject(value, secrets, 30, depth + 1);
   return scrubSecrets(String(value), secrets).slice(0, 400);
 }
 
@@ -992,10 +980,8 @@ export class CodeModeHost {
   private reaperTimer?: ReturnType<typeof setInterval>; private lastResolvedNodeBinary?: string; private disposePromise?: Promise<void>;
   private websearchStateInitialized = false; private websearchEnabled = false; private websearchProviders: Array<{ readonly id: string; readonly name: string }> = []; private websearchRefreshSeq = 0; private websearchRefreshPromise?: Promise<boolean>;
   private readonly openCodeVirtualToolsCache = new LastKeyCache<McpToolRecord[]>();
-  private readonly toolDefinitionCache = new LastKeyCache<CodeModeToolDefinitionRecord>();
-  private waitToolDefinitionCache?: { readonly definition: CodeModeToolDefinitionRecord };
-  private cancelToolDefinitionCache?: { readonly definition: CodeModeToolDefinitionRecord };
-  private readonly instructionBlockCache = new LastKeyCache<string>();
+  private readonly toolDefinitionCache = new Map<"wait" | "cancel", CodeModeToolDefinitionRecord>();
+  private readonly derivedCatalogCache = new LastKeyCache<{ instructionBlock?: string; toolDefinition?: CodeModeToolDefinitionRecord }>();
   private readonly searchCatalogIdentityIds = new WeakMap<object, number>();
   private searchCatalogIdentitySeq = 0;
 
@@ -1026,11 +1012,12 @@ export class CodeModeHost {
     this.searchCatalogCache.clear();
     this.searchServerIndexCache.clear();
   }
-  private clearDerivedToolCaches(): void {
+  private clearDerivedToolCaches(clearProxiedCatalog = true): void {
     this.proxiedTargetsCache = undefined;
     this.registeredMcpToolsCache.clear();
+    if (clearProxiedCatalog) this.proxiedCatalogCache.clear();
     this.clearSearchCaches();
-    this.openCodeVirtualToolsCache.clear(); this.toolDefinitionCache.clear(); this.instructionBlockCache.clear();
+    this.openCodeVirtualToolsCache.clear(); this.derivedCatalogCache.clear();
   }
   updateOptions = (rawOptions: CodeModeOptions | undefined) => {
     this.limits = normalizeCodeModeOptions(rawOptions);
@@ -1172,11 +1159,15 @@ export class CodeModeHost {
     return [proxiedNames.join("\0"), openCodeNames.join("\0"), this.searchCatalogOptionsVersion, this.openCodeToolListVersion, this.isWebsearchEnabledNow() ? this.websearchProviders.map((p) => p.id).join(",") : ""].join("|");
   }
 
-  private getMemoizedInstructionBlock = (): string => {
+  private derivedCatalogEntry(key: string) {
+    return this.derivedCatalogCache.get(key) ?? this.derivedCatalogCache.set(key, {});
+  }
+
+  getMemoizedInstructionBlock = (): string => {
     const proxiedNames = this.getProxiedMcpNames(), openCodeNames = this.getOpenCodeToolNames();
-    const key = this.catalogCacheKey(proxiedNames, openCodeNames), cached = this.instructionBlockCache.get(key);
-    if (cached !== undefined) return cached;
-    return this.instructionBlockCache.set(key, buildCodeModeInstructionBlock(proxiedNames, openCodeNames));
+    const entry = this.derivedCatalogEntry(this.catalogCacheKey(proxiedNames, openCodeNames));
+    if (entry.instructionBlock === undefined) entry.instructionBlock = buildCodeModeInstructionBlock(proxiedNames, openCodeNames);
+    return entry.instructionBlock;
   };
 
   async buildMcpServer(sessionID: string, cwd: string): Promise<AcpHttpMcpServer | undefined> {
@@ -1187,7 +1178,8 @@ export class CodeModeHost {
     if (!isPathInsideRoot(resolvedRoot, resolvedCwd)) {
       throw new Error(`Code Mode working directory is outside the workspace root: ${cwd}`);
     }
-    const [canonicalRoot, canonicalCwd] = await Promise.all([canonicalizePathAsync(resolvedRoot), canonicalizePathAsync(resolvedCwd)]);
+    const canonicalRootPromise = canonicalizePathAsync(resolvedRoot);
+    const [canonicalRoot, canonicalCwd] = await Promise.all([canonicalRootPromise, resolvedRoot === resolvedCwd ? canonicalRootPromise : canonicalizePathAsync(resolvedCwd)]);
     if (!isPathInsideRoot(canonicalRoot, canonicalCwd)) {
       throw new Error(`Code Mode working directory is outside the workspace root: ${cwd}`);
     }
@@ -1264,12 +1256,12 @@ export class CodeModeHost {
   }
 
   private buildToolDefinition = (proxiedNames: readonly string[]): CodeModeToolDefinitionRecord => {
-    const openCodeNames = this.getOpenCodeToolNames(), cacheKey = this.catalogCacheKey(proxiedNames, openCodeNames), cachedDefinition = this.toolDefinitionCache.get(cacheKey);
-    if (cachedDefinition) return cachedDefinition;
+    const openCodeNames = this.getOpenCodeToolNames(), entry = this.derivedCatalogEntry(this.catalogCacheKey(proxiedNames, openCodeNames));
+    if (entry.toolDefinition) return entry.toolDefinition;
     const definition = {
     name: CODE_MODE_TOOL_NAME, title: "Code Mode", description:
       "Execute read-only JavaScript for batched exploration and lookup. Use `return` or a final expression for a compact JSON-serializable value. Send plain JavaScript without markdown code fences or JSON wrappers; erasable TypeScript syntax is accepted. `sessionID` is a read-only global. " +
-      "No timers (setTimeout), eval, or Node globals; use tool wait_for/timeout options. " +
+      "No timers (setTimeout), eval, or Node globals; use tool timeoutMs options. " +
       "await tools.read({ path, offset?, limit?, lineNumbers? }) -> { path, content, totalLines, truncated, next? } for files or { path, entries, totalEntries, truncated, next? } for directories (lineNumbers: true prefixes each selected line with its 1-based line number); " +
       "await tools.glob({ pattern, path?, includeStats?, sortBy?: \"path\" | \"mtime\" | \"none\", limit? }) -> { files, truncated }; " +
       "await tools.grep({ pattern, path?, include?, limit?, caseSensitive?, literal?, multiline?, filesOnly?, contextLines?, maxMatchesPerFile? }) -> { matches | files, truncated, skippedFiles }; " +
@@ -1287,23 +1279,19 @@ export class CodeModeHost {
     }, ["code"]) },
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
     };
-    return this.toolDefinitionCache.set(cacheKey, definition);
+    return (entry.toolDefinition = definition);
   };
 
-  private buildCancelToolDefinition = (): CodeModeToolDefinitionRecord => {
-    if (this.cancelToolDefinitionCache) return this.cancelToolDefinitionCache.definition;
-    const definition = {
+  private cachedToolDefinition(key: "wait" | "cancel", build: () => CodeModeToolDefinitionRecord): CodeModeToolDefinitionRecord { const cached = this.toolDefinitionCache.get(key); if (cached) return cached; const definition = build(); this.toolDefinitionCache.set(key, definition); return definition; }
+
+  private buildCancelToolDefinition = (): CodeModeToolDefinitionRecord => this.cachedToolDefinition("cancel", () => ({
     name: CODE_MODE_CANCEL_TOOL_NAME, title: "Cancel Code Mode Job",
     description: "Cancel an active background Code Mode job belonging to this session. Terminates the job and suppresses its background completion notice.",
     inputSchema: { $schema: "https://json-schema.org/draft/2020-12/schema", ...mcpObjectSchema({ jobId: strProp("Background Code Mode job ID returned by execute, for example cm-1.") }, ["jobId"]) },
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
-    };
-    return (this.cancelToolDefinitionCache = { definition }).definition;
-  };
+  }));
 
-  private buildWaitToolDefinition = (): CodeModeToolDefinitionRecord => {
-    if (this.waitToolDefinitionCache) return this.waitToolDefinitionCache.definition;
-    const definition = {
+  private buildWaitToolDefinition = (): CodeModeToolDefinitionRecord => this.cachedToolDefinition("wait", () => ({
     name: CODE_MODE_WAIT_TOOL_NAME, title: "Wait for Code Mode Job",
     description: "Wait for a background Code Mode job belonging to this session to finish and return its result in-turn without a duplicate <background-result> notification. Omit jobId to wait for the next active background Code Mode job in this session.",
     inputSchema: { $schema: "https://json-schema.org/draft/2020-12/schema", ...mcpObjectSchema({
@@ -1311,14 +1299,12 @@ export class CodeModeHost {
       timeoutMs: intProp(1, CODE_MODE_MAX_WAIT_MS, "Maximum wait time in milliseconds (default 120000, max 270000)."),
     }) },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: false },
-    };
-    return (this.waitToolDefinitionCache = { definition }).definition;
-  };
+  }));
 
   private formatCompletedJobResult(completed: CompletedCodeModeJob, cachedSecrets?: readonly string[]) {
-    if (completed.cancelled) return this.formatToolResult({ status: "cancelled", jobId: completed.jobId, message: "Code Mode background job was cancelled", ...(completed.notified ? { alreadyNotified: true } : {}) }, false, cachedSecrets);
-    if (completed.ok) return this.formatToolResult({ status: "completed", jobId: completed.jobId, output: completed.value, ...(completed.notified ? { alreadyNotified: true } : {}) }, false, cachedSecrets);
-    return this.formatToolResult({ status: "failed", jobId: completed.jobId, ...this.buildExecutionErrorPayload(completed.error, cachedSecrets), ...(completed.notified ? { alreadyNotified: true } : {}) }, true, cachedSecrets);
+    const { jobId } = completed, extra = completed.notified ? { alreadyNotified: true } : {}; if (completed.cancelled) return this.formatToolResult({ status: "cancelled", jobId, message: "Code Mode background job was cancelled", ...extra }, false, cachedSecrets);
+    if (completed.ok) return this.formatToolResult({ status: "completed", jobId, output: completed.value, ...extra }, false, cachedSecrets);
+    return this.formatToolResult({ status: "failed", jobId, ...this.buildExecutionErrorPayload(completed.error, cachedSecrets), ...extra }, true, cachedSecrets);
   }
 
   private waitForBackgroundJob(cap: SessionCapability, targetJobId: string | undefined, timeoutMs: number, abortSignal: AbortSignal): Promise<CompletedCodeModeJob | undefined> {
@@ -1337,16 +1323,16 @@ export class CodeModeHost {
   private formatToolResult(payload: unknown, isError = false, cachedSecrets?: readonly string[]) {
     const compact = JSON.stringify(payload);
     let text = compact;
-    if (compact.length * 3 > CODE_MODE_PRETTY_THRESHOLD_BYTES) {
-      const compactBytes = compact.length > CODE_MODE_MAX_OUTPUT_BYTES ? compact.length : Buffer.byteLength(compact, "utf8");
-      if (compactBytes > CODE_MODE_MAX_OUTPUT_BYTES) {
-        return mcpTextResult(JSON.stringify({ error: `Code Mode result exceeds the ${CODE_MODE_MAX_OUTPUT_BYTES}-byte output limit` }), true);
+    const compactLength = compact.length;
+    const exceedsPrettyThreshold = compactLength > CODE_MODE_PRETTY_THRESHOLD_BYTES ||
+      (compactLength * 3 > CODE_MODE_PRETTY_THRESHOLD_BYTES && !ASCII_ONLY_RE.test(compact) && Buffer.byteLength(compact, "utf8") > CODE_MODE_PRETTY_THRESHOLD_BYTES);
+    if (exceedsPrettyThreshold) {
+      if (!fitsUtf8Bytes(compact, CODE_MODE_MAX_OUTPUT_BYTES)) {
+        return mcpTextResult(JSON.stringify({ error: `Code Mode result exceeds the ${CODE_MODE_MAX_OUTPUT_BYTES}-byte output limit (filter or summarize in JS)` }), true);
       }
-      if (compactBytes > CODE_MODE_PRETTY_THRESHOLD_BYTES && payload !== null && typeof payload === "object") {
+      if (payload !== null && typeof payload === "object") {
         const pretty = JSON.stringify(payload, null, 2);
-        if (pretty.length <= CODE_MODE_MAX_OUTPUT_BYTES && (pretty.length * 3 <= CODE_MODE_MAX_OUTPUT_BYTES || Buffer.byteLength(pretty, "utf8") <= CODE_MODE_MAX_OUTPUT_BYTES)) {
-          text = pretty;
-        }
+        if (fitsUtf8Bytes(pretty, CODE_MODE_MAX_OUTPUT_BYTES)) text = pretty;
       }
     }
     return mcpTextResult(scrubSecrets(text, cachedSecrets ?? this.collectProxiedEnvSecrets()), isError);
@@ -1402,7 +1388,7 @@ export class CodeModeHost {
     this.openCodeToolListInFlight = undefined;
     this.openCodeToolListVersion += 1;
     this.openCodeToolListSignature = undefined;
-    this.clearDerivedToolCaches();
+    this.clearDerivedToolCaches(false);
   }
 
   private getOpenCodeRegisteredTools(): Promise<readonly RegisteredOpenCodeTool[]> {
@@ -1428,7 +1414,7 @@ export class CodeModeHost {
           this.openCodeToolListSignature = signature;
           this.openCodeToolListCache = { expiresAt: Date.now() + OPENCODE_MCP_TOOL_LIST_TTL_MS, tools };
           this.lastRegisteredNamespaces = extractRegisteredNamespaces(tools);
-          this.clearDerivedToolCaches();
+          this.clearDerivedToolCaches(false);
           this.clearOpenCodeListCaches();
         }
         return tools;
@@ -1507,14 +1493,14 @@ export class CodeModeHost {
       if (isPluginToolTarget) {
         if (toolNs) return false;
         const codemodeOpt = tool?.options?.codemode;
-        return codemodeOpt === true || isPlainObject(codemodeOpt);
+        return codemodeOpt === true || isPlainRecord(codemodeOpt);
       }
       if (!toolNs) return false;
       return toolNs === namespace || (matchSubNamespaces && toolNs.startsWith(`${namespace}.`));
     });
     const seen = new Set<string>(), readOnlyNames = new Set<string>(), unannotatedNonReadOnlyNames = new Set<string>(), tools: McpToolRecord[] = [], handlers = new Map<string, RegisteredOpenCodeTool>();
     for (const tool of rawMatched) {
-      const cmOpts = isPlainObject(tool.options?.codemode) ? tool.options.codemode : undefined;
+      const cmOpts = isPlainRecord(tool.options?.codemode) ? tool.options.codemode : undefined;
       const cmRecord = cmOpts as Record<string, unknown> | undefined;
       const titleRaw = typeof cmRecord?.title === "string" ? cmRecord.title : typeof (tool as any).title === "string" ? (tool as any).title : undefined;
       const toolAnnotations = sanitizeMcpAnnotations(cmRecord?.annotations ?? (tool as any).annotations ?? (tool.options as any)?.annotations);
@@ -1523,7 +1509,7 @@ export class CodeModeHost {
       if (/[\x00-\x1f\x7f]/.test(rawToolName)) continue;
       const baseName = rawToolName.trim();
       if (!baseName || !isSafeMcpIdentifier(baseName)) continue;
-      if (isPluginToolTarget && isBlockedBarePluginToolName(baseName)) continue;
+      if (isPluginToolTarget && isReservedOrBuiltinMcpNameVariant(baseName)) continue;
       const annotations = toolAnnotations ?? cachedAnnotations?.get(baseName);
       const readOnly = isReadOnlyMcpTool({ name: tool.name, annotations });
       const toolNs = typeof tool.options?.namespace === "string" ? tool.options.namespace.trim() : "";
@@ -1537,8 +1523,8 @@ export class CodeModeHost {
       if (!isSafeMcpIdentifier(name) || seen.has(name)) continue;
       seen.add(name); handlers.set(name, tool);
       if (readOnly) readOnlyNames.add(name);
-      else if (toolAnnotations === undefined && !isReadOnlyMcpTool({ name: tool.name, annotations: undefined })) unannotatedNonReadOnlyNames.add(name);
-      const rawInput = cmOpts && isPlainObject(cmOpts.input) ? cmOpts.input : tool.input;
+      else if (toolAnnotations === undefined) unannotatedNonReadOnlyNames.add(name);
+      const rawInput = cmOpts && isPlainRecord(cmOpts.input) ? cmOpts.input : tool.input;
       const description = cmOpts && typeof cmOpts.description === "string" ? cmOpts.description : tool.description;
       tools.push(buildProxiedToolRecord(name, description, rawInput, titleRaw, annotations, resolvedSecrets));
     }
@@ -1572,15 +1558,15 @@ export class CodeModeHost {
   }
 
   private async getOrConnectProxiedClient(target: CodeModeStdioMcpTarget): Promise<StdioMcpProxyClient> {
-    if (this.server.disposed) throw new Error("CodeModeHost disposed");
+    if (this.server.disposed) throw new Error("Code Mode server has been shut down");
     const sig = proxiedTargetSignature(target), staleError = () => new Error(`MCP server "${target.name}" was reconfigured or removed`);
     if (!this.isCurrentStdioTarget(target, sig)) throw staleError();
     for (;;) {
       const existing = this.proxiedClients.get(target.name);
       if (!existing) break;
-      if (proxiedTargetSignature(existing.target) === sig) { existing.lastUsedAt = Date.now(); return existing; }
+      if (existing.signature === sig) { existing.lastUsedAt = Date.now(); return existing; }
       this.proxiedClients.delete(target.name); await this.trackTermination(existing.close());
-      if (this.server.disposed) throw new Error("CodeModeHost disposed");
+      if (this.server.disposed) throw new Error("Code Mode server has been shut down");
       if (!this.isCurrentStdioTarget(target, sig)) throw staleError();
     }
     const inflight = this.proxiedConnectLocks.get(target.name);
@@ -1592,15 +1578,15 @@ export class CodeModeHost {
     const connectPromise = (async () => {
       if (!this.isCurrentStdioTarget(target, sig)) throw staleError();
       const client = await StdioMcpProxyClient.connect(target, Math.max(CODE_MODE_MAX_FILE_BYTES * 2, 4 * 1024 * 1024), (exited) => { if (this.proxiedClients.get(target.name) === exited) this.proxiedClients.delete(target.name); }, this.defaultCwd, lock.controller.signal, this.lastResolvedNodeBinary);
-      if (this.server.disposed) { await client.close(); throw new Error("CodeModeHost disposed"); }
+      if (this.server.disposed) { await client.close(); throw new Error("Code Mode server has been shut down"); }
       if (lock.stale || !this.isCurrentStdioTarget(target, sig)) { await client.close(); throw staleError(); }
       const superseded = this.proxiedClients.get(target.name);
       if (superseded) {
         await this.trackTermination(superseded.close());
-        if (this.server.disposed) { await client.close(); throw new Error("CodeModeHost disposed"); }
+        if (this.server.disposed) { await client.close(); throw new Error("Code Mode server has been shut down"); }
         if (lock.stale || !this.isCurrentStdioTarget(target, sig)) { await client.close(); throw staleError(); }
       }
-      this.proxiedClients.set(target.name, client); this.cacheProxiedCatalog(target, client.tools); return client;
+      client.signature = sig; this.proxiedClients.set(target.name, client); this.cacheProxiedCatalog(target, client.tools); return client;
     })().finally(() => { if (this.proxiedConnectLocks.get(target.name) === lock) this.proxiedConnectLocks.delete(target.name); });
     lock.promise = connectPromise; this.proxiedConnectLocks.set(target.name, lock);
     return connectPromise;
@@ -1610,27 +1596,34 @@ export class CodeModeHost {
     if (!Array.isArray(rawCost)) return [];
     const tiers: Array<Record<string, unknown>> = [];
     for (const rec of rawCost) {
-      if (!isPlainObject(rec) || !isFiniteNum(rec.input) || !isFiniteNum(rec.output)) continue;
+      if (!isPlainRecord(rec) || !isFiniteNum(rec.input) || !isFiniteNum(rec.output)) continue;
       tiers.push({ input: rec.input, output: rec.output,
-        ...(isPlainObject(rec.tier) && rec.tier.type === "context" && isFiniteNum(rec.tier.size) ? { tier: { type: "context", size: Math.trunc(rec.tier.size) } } : {}),
-        ...(isPlainObject(rec.cache) ? { cache: { read: isFiniteNum(rec.cache.read) ? rec.cache.read : 0, write: isFiniteNum(rec.cache.write) ? rec.cache.write : 0 } } : {}) });
+        ...(isPlainRecord(rec.tier) && rec.tier.type === "context" && isFiniteNum(rec.tier.size) ? { tier: { type: "context", size: Math.trunc(rec.tier.size) } } : {}),
+        ...(isPlainRecord(rec.cache) ? { cache: { read: isFiniteNum(rec.cache.read) ? rec.cache.read : 0, write: isFiniteNum(rec.cache.write) ? rec.cache.write : 0 } } : {}) });
     }
     return tiers;
   }
 
+  private async listOpenCodeCached(label: string, api: { readonly list?: (input: any) => any } | undefined, cache: Map<string, { expiresAt: number; promise: Promise<unknown> }>, cwd: string, rawArgs: unknown, keys: readonly string[] = []): Promise<{ readonly data: unknown; readonly args: Record<string, unknown> }> {
+    if (typeof api?.list !== "function") throw openCodeUnavailable(label);
+    const args = assertObjectWithKeys(rawArgs, label, keys);
+    return { data: await this.getCachedOpenCodeList(cache, cwd, async () => unwrapOpenCodeApiData(await api!.list!({ location: { directory: cwd } }))), args };
+  }
+
+  private openCodeScrub(): { readonly secrets: readonly string[]; readonly text: (value: unknown) => string } {
+    const secrets = this.collectProxiedEnvSecrets(), text = (value: unknown) => scrubSecrets(typeof value === "string" ? value : "", secrets);
+    return { secrets, text };
+  }
+
   private async executeOpenCodeModels(cwd: string, rawArgs: unknown): Promise<Record<string, unknown>> {
-    const modelApi = this.openCodeCtx?.model;
-    if (typeof modelApi?.list !== "function") throw new Error("tools.opencode.models is unavailable in this OpenCode host");
+    const modelApi = this.openCodeCtx?.model; if (typeof modelApi?.list !== "function") throw openCodeUnavailable("models");
     const args = assertObjectWithKeys(rawArgs, "models", ["query", "provider", "type", "all", "limit", "offset"]);
     const optStr = (k: string) => { if (args[k] !== undefined && typeof args[k] !== "string") throw new TypeError(`${k} must be a string`); return typeof args[k] === "string" ? args[k].trim().toLowerCase() : ""; };
     const query = optStr("query"), providerFilter = optStr("provider");
     if (args.type !== undefined && (typeof args.type !== "string" || !(ALLOWED_MODEL_TYPES as readonly string[]).includes(args.type))) throw new TypeError(`type must be one of ${ALLOWED_MODEL_TYPES.map((t) => `"${t}"`).join(", ")}`);
-    if (args.all !== undefined && typeof args.all !== "boolean") throw new TypeError("all must be a boolean");
-    const modelType = (args.type as string | undefined) ?? "chat", includeAll = args.all === true, limit = optIntArg(args.limit, "limit", 20, 1, 100, true);
-    if (args.offset !== undefined && (typeof args.offset !== "number" || !Number.isInteger(args.offset) || args.offset < 0)) throw new TypeError("offset must be a non-negative integer");
-    const offset = (args.offset as number | undefined) ?? 0;
-    const providerApi = this.openCodeCtx?.provider;
-    const { modelsData, providersData } = await this.getCachedOpenCodeList(this.openCodeModelsListCache, `${cwd}\0${modelType}`, async () => {
+    const modelType = (args.type as string | undefined) ?? "chat", includeAll = optBoolArg(args.all, "all"), limit = optIntArg(args.limit, "limit", 20, 1, 100, true);
+    if (args.offset !== undefined && (typeof args.offset !== "number" || !Number.isInteger(args.offset) || args.offset < 0)) throw new TypeError("offset must be a non-negative integer"); const offset = (args.offset as number | undefined) ?? 0;
+    const providerApi = this.openCodeCtx?.provider, { modelsData, providersData } = await this.getCachedOpenCodeList(this.openCodeModelsListCache, `${cwd}\0${modelType}`, async () => {
       const [modelsRes, providersRes] = await Promise.all([
         modelApi.list({ location: { directory: cwd }, types: [modelType] }),
         typeof providerApi?.list === "function" ? Promise.resolve(providerApi.list({ location: { directory: cwd } })).catch(() => undefined) : undefined,
@@ -1643,24 +1636,21 @@ export class CodeModeHost {
     const queryTokens = query ? query.split(/\s+/).filter(Boolean) : [], normalized: Item[] = [];
     for (const e of modelsData as any[]) {
       if (!e || typeof e !== "object" || e.enabled === false || (typeof e.type === "string" ? e.type : "chat") !== modelType) continue;
-      const providerID = nonEmptyStr(e.providerID), modelID = nonEmptyStr(e.id) ?? nonEmptyStr(e.modelID);
-      if (!providerID || !modelID) continue;
-      const status: Item["status"] = MODEL_STATUSES.includes(e.status) ? e.status : "active";
-      if (!includeAll && queryTokens.length === 0 && status === "deprecated") continue;
-      const providerName = providerNames.get(providerID) ?? providerID, fullId = `${providerID}/${modelID}`, name = nonEmptyStr(e.name) ?? modelID;
-      if (providerFilter && !providerID.toLowerCase().includes(providerFilter) && !providerName.toLowerCase().includes(providerFilter)) continue;
-      if (queryTokens.length > 0 && !queryTokens.every((t) => `${fullId} ${name} ${providerID} ${providerName}`.toLowerCase().includes(t))) continue;
+      const providerID = nonEmptyStr(e.providerID), modelID = nonEmptyStr(e.id) ?? nonEmptyStr(e.modelID); if (!providerID || !modelID) continue;
+      const status: Item["status"] = MODEL_STATUSES.includes(e.status) ? e.status : "active"; if (!includeAll && queryTokens.length === 0 && status === "deprecated") continue;
+      const providerName = providerNames.get(providerID) ?? providerID, fullId = `${providerID}/${modelID}`, name = nonEmptyStr(e.name) ?? modelID, providerIdLc = providerID.toLowerCase(), providerNameLc = providerName.toLowerCase();
+      if (providerFilter && !providerIdLc.includes(providerFilter) && !providerNameLc.includes(providerFilter)) continue;
+      if (queryTokens.length > 0) {
+        const searchText = `${fullId.toLowerCase()} ${name.toLowerCase()} ${providerIdLc} ${providerNameLc}`;
+        if (!queryTokens.every((t) => searchText.includes(t))) continue;
+      }
       normalized.push({ providerID, providerName, ...(nonEmptyStr(e.family) ? { family: nonEmptyStr(e.family) } : {}), id: fullId, modelID, name, released: isFiniteNum(e.time?.released) ? e.time.released : 0,
         variants: Array.isArray(e.variants) ? e.variants.map((v: any) => (typeof v === "string" ? v.trim() : nonEmptyStr(v?.id) ?? "")).filter(Boolean) : [], cost: this.sanitizePublicModelCost(e.cost), status });
     }
     let candidates = normalized;
     if (!includeAll && queryTokens.length === 0) {
       const newest = new Map<string, number>();
-      for (const item of normalized) {
-        if (!item.family) continue;
-        const k = `${item.providerID}\0${item.family}`;
-        newest.set(k, Math.max(newest.get(k) ?? item.released, item.released));
-      }
+      for (const item of normalized) if (item.family) { const k = `${item.providerID}\0${item.family}`; newest.set(k, Math.max(newest.get(k) ?? item.released, item.released)); }
       candidates = normalized.filter((item) => !item.family || item.released === newest.get(`${item.providerID}\0${item.family}`));
     }
     const groupProviders = <T>(items: Item[], mapModel: (m: Item) => T) => {
@@ -1678,17 +1668,15 @@ export class CodeModeHost {
 
   private async executeOpenCodeWorktreeList(rawArgs: unknown): Promise<Record<string, unknown>> {
     const projectID = nonEmptyStr(this.openCodeCtx?.projectID), worktree = this.openCodeCtx?.worktree;
-    if (typeof worktree?.list !== "function" || !projectID) throw new Error("tools.opencode.worktree_list is unavailable in this OpenCode host");
-    assertObjectWithKeys(rawArgs, "worktree_list", []);
-    if (typeof worktree.refresh === "function") await Promise.resolve(worktree.refresh({ projectID })).catch(() => {});
+    if (typeof worktree?.list !== "function" || !projectID) throw openCodeUnavailable("worktree_list");
+    assertObjectWithKeys(rawArgs, "worktree_list", []); if (typeof worktree.refresh === "function") await Promise.resolve(worktree.refresh({ projectID })).catch(() => {});
     return { worktrees: normalizeRecordedWorktrees(await worktree.list({ projectID })) };
   }
 
   private async executeOpenCodeModelDefault(cwd: string, rawArgs: unknown): Promise<Record<string, unknown>> {
-    if (typeof this.openCodeCtx?.model?.default !== "function") throw new Error("tools.opencode.model_default is unavailable in this OpenCode host");
-    assertObjectWithKeys(rawArgs, "model_default", []);
+    if (typeof this.openCodeCtx?.model?.default !== "function") throw openCodeUnavailable("model_default"); assertObjectWithKeys(rawArgs, "model_default", []);
     const raw = unwrapOpenCodeApiData(await this.openCodeCtx.model.default({ location: { directory: cwd } }));
-    if (!isPlainObject(raw)) return { model: null };
+    if (!isPlainRecord(raw)) return { model: null };
     const providerID = nonEmptyStr(raw.providerID), modelID = nonEmptyStr(raw.modelID) ?? nonEmptyStr(raw.id);
     if (!providerID || !modelID) return { model: null };
     const family = nonEmptyStr(raw.family), status = typeof raw.status === "string" && MODEL_STATUSES.includes(raw.status) ? raw.status : "active";
@@ -1697,108 +1685,83 @@ export class CodeModeHost {
   }
 
   private async executeOpenCodeVcs(cwd: string, rawArgs: unknown): Promise<Record<string, unknown>> {
-    if (!isPlainObject(rawArgs)) throw new TypeError("vcs input must be an object");
-    const action = rawArgs.action, available = this.getVcsActions(), vcs = this.openCodeCtx?.vcs;
+    if (!isPlainRecord(rawArgs)) throw new TypeError("vcs input must be an object"); const action = rawArgs.action, available = this.getVcsActions(), vcs = this.openCodeCtx?.vcs;
     if (typeof action !== "string" || !available.includes(action as VcsAction)) throw new TypeError(available.length > 0 ? `action must be one of ${available.map((a) => `"${a}"`).join(", ")}` : "tools.opencode.vcs is unavailable in this OpenCode host");
-    if (!vcs) throw new Error("tools.opencode.vcs is unavailable in this OpenCode host");
+    if (!vcs) throw openCodeUnavailable("vcs");
     const allowed = action === "branches" ? ["action", "search", "limit"] : action === "diff" ? ["action", "mode", "base", "context", "untracked"] : ["action"];
-    const args = assertObjectWithKeys(rawArgs, "vcs", allowed), secrets = this.collectProxiedEnvSecrets(), text = (value: unknown) => scrubSecrets(typeof value === "string" ? value : "", secrets);
+    const args = assertObjectWithKeys(rawArgs, "vcs", allowed), { secrets, text } = this.openCodeScrub();
     const unavailable = (): never => { throw new Error(`tools.opencode.vcs action "${action}" is unavailable in this OpenCode host`); };
     if (action === "get") {
       if (typeof vcs.get !== "function") unavailable();
-      const data = unwrapOpenCodeApiData(await vcs.get({ location: { directory: cwd } })), info = isPlainObject(data) ? data : {};
-      const provider = nonEmptyStr(info.provider), branch = isPlainObject(info.branch) ? info.branch : {};
-      const current = nonEmptyStr(branch.current), defaultBranch = nonEmptyStr(branch.default);
-      return { ...(provider ? { provider: scrubSecrets(provider, secrets) } : {}), branch: { ...(current ? { current: scrubSecrets(current, secrets) } : {}), ...(defaultBranch ? { default: scrubSecrets(defaultBranch, secrets) } : {}) } };
+      const data = unwrapOpenCodeApiData(await vcs.get({ location: { directory: cwd } })), info = isPlainRecord(data) ? data : {}, provider = nonEmptyStr(info.provider), branch = isPlainRecord(info.branch) ? info.branch : {}, current = nonEmptyStr(branch.current), defaultBranch = nonEmptyStr(branch.default);
+      return { ...(provider ? { provider: text(provider) } : {}), branch: { ...(current ? { current: text(current) } : {}), ...(defaultBranch ? { default: text(defaultBranch) } : {}) } };
     }
     if (action === "base") {
-      if (typeof vcs.base !== "function") unavailable();
-      const data = unwrapOpenCodeApiData(await vcs.base({ location: { directory: cwd } }));
-      return isPlainObject(data) ? { base: { name: text(data.name), ref: text(data.ref), source: text(data.source) } } : { base: null };
+      if (typeof vcs.base !== "function") unavailable(); const data = unwrapOpenCodeApiData(await vcs.base({ location: { directory: cwd } }));
+      return isPlainRecord(data) ? { base: { name: text(data.name), ref: text(data.ref), source: text(data.source) } } : { base: null };
     }
     if (action === "status") {
-      if (typeof vcs.status !== "function") unavailable();
-      const data = unwrapOpenCodeApiData(await vcs.status({ location: { directory: cwd } })), files: Array<Record<string, unknown>> = [];
-      for (const item of Array.isArray(data) ? data : []) if (isPlainObject(item)) files.push({ file: text(item.file), additions: isFiniteNum(item.additions) ? item.additions : 0, deletions: isFiniteNum(item.deletions) ? item.deletions : 0, status: text(item.status) });
+      if (typeof vcs.status !== "function") unavailable(); const data = unwrapOpenCodeApiData(await vcs.status({ location: { directory: cwd } })), files: Array<Record<string, unknown>> = [];
+      for (const item of Array.isArray(data) ? data : []) if (isPlainRecord(item)) files.push({ file: text(item.file), additions: isFiniteNum(item.additions) ? item.additions : 0, deletions: isFiniteNum(item.deletions) ? item.deletions : 0, status: text(item.status) });
       return { files };
     }
     if (action === "branches") {
       const branchApi = vcs.branch;
-      if (!branchApi || typeof branchApi.list !== "function") unavailable();
-      if (args.search !== undefined && typeof args.search !== "string") throw new TypeError("search must be a string");
-      const search = typeof args.search === "string" ? args.search.trim() : "", limit = optIntArg(args.limit, "limit", 100, 1, 500, true);
-      const data = unwrapOpenCodeApiData(await branchApi.list({ location: { directory: cwd }, ...(search ? { search } : {}), limit }));
-      return { branches: (Array.isArray(data) ? data : []).filter((branch): branch is string => typeof branch === "string").map((branch) => scrubSecrets(branch, secrets)).slice(0, limit) };
+      if (!branchApi || typeof branchApi.list !== "function") unavailable(); if (args.search !== undefined && typeof args.search !== "string") throw new TypeError("search must be a string");
+      const search = typeof args.search === "string" ? args.search.trim() : "", limit = optIntArg(args.limit, "limit", 100, 1, 500, true), data = unwrapOpenCodeApiData(await branchApi.list({ location: { directory: cwd }, ...(search ? { search } : {}), limit }));
+      return { branches: (Array.isArray(data) ? data : []).filter((branch): branch is string => typeof branch === "string").map((branch) => text(branch)).slice(0, limit) };
     }
     if (action === "diff") {
-      if (typeof vcs.diff !== "function") unavailable();
-      const mode = args.mode === undefined ? "working" : args.mode;
+      if (typeof vcs.diff !== "function") unavailable(); const mode = args.mode === undefined ? "working" : args.mode;
       if (mode !== "working" && mode !== "branch" && mode !== "committed") throw new TypeError('mode must be one of "working", "branch", or "committed"');
-      if (args.base !== undefined && typeof args.base !== "string") throw new TypeError("base must be a string");
-      const base = typeof args.base === "string" ? args.base.trim() : "", rawContext = args.context;
+      if (args.base !== undefined && typeof args.base !== "string") throw new TypeError("base must be a string"); const base = typeof args.base === "string" ? args.base.trim() : "", rawContext = args.context;
       if (rawContext !== undefined && (typeof rawContext !== "number" || !Number.isInteger(rawContext) || rawContext < 0 || rawContext > 20)) throw new TypeError("context must be an integer between 0 and 20");
-      if (args.untracked !== undefined && args.untracked !== "files" && args.untracked !== "folders") throw new TypeError('untracked must be "files" or "folders"');
-      const context = rawContext !== undefined ? optIntArg(rawContext, "context", 0, 0, 20, true) : undefined, untracked = args.untracked as "files" | "folders" | undefined;
+      if (args.untracked !== undefined && args.untracked !== "files" && args.untracked !== "folders") throw new TypeError('untracked must be "files" or "folders"'); const context = rawContext !== undefined ? optIntArg(rawContext, "context", 0, 0, 20, true) : undefined, untracked = args.untracked as "files" | "folders" | undefined;
       const data = unwrapOpenCodeApiData(await vcs.diff({ location: { directory: cwd }, mode, ...(base ? { base } : {}), ...(context !== undefined ? { context } : {}), ...(untracked ? { untracked } : {}) }));
       return { mode, diffs: scrubDeepValue(Array.isArray(data) ? data : [], secrets) };
     }
   }
 
   private async executeOpenCodeReferences(cwd: string, rawArgs: unknown): Promise<Record<string, unknown>> {
-    const referenceApi = this.openCodeCtx?.reference;
-    if (typeof referenceApi?.list !== "function") throw new Error("tools.opencode.references is unavailable in this OpenCode host");
-    const args = assertObjectWithKeys(rawArgs, "references", ["includeHidden"]);
-    if (args.includeHidden !== undefined && typeof args.includeHidden !== "boolean") throw new TypeError("includeHidden must be a boolean");
-    const includeHidden = args.includeHidden === true, secrets = this.collectProxiedEnvSecrets();
-    const data = await this.getCachedOpenCodeList(this.openCodeReferencesListCache, `${cwd}\0${includeHidden}`, async () => unwrapOpenCodeApiData(await referenceApi.list!({ location: { directory: cwd } })));
+    const { data, args } = await this.listOpenCodeCached("references", this.openCodeCtx?.reference, this.openCodeReferencesListCache, cwd, rawArgs, ["includeHidden"]);
+    const includeHidden = optBoolArg(args.includeHidden, "includeHidden"), { secrets, text } = this.openCodeScrub();
     const references: Array<Record<string, unknown>> = [];
     for (const item of Array.isArray(data) ? data : []) {
-      if (!isPlainObject(item) || (item.hidden === true && !includeHidden)) continue;
+      if (!isPlainRecord(item) || (item.hidden === true && !includeHidden)) continue;
       const description = nonEmptyStr(item.description), source = item.source !== undefined ? scrubDeepValue(item.source, secrets) : undefined;
-      references.push({ name: scrubSecrets(typeof item.name === "string" ? item.name : "", secrets), path: scrubSecrets(typeof item.path === "string" ? item.path : "", secrets),
-        ...(description ? { description: scrubSecrets(description, secrets) } : {}), ...(source !== undefined ? { source } : {}) });
+      references.push({ name: text(item.name), path: text(item.path), ...(description ? { description: text(description) } : {}), ...(source !== undefined ? { source } : {}) });
     }
     return { references };
   }
 
   private async executeOpenCodeSkills(cwd: string, rawArgs: unknown): Promise<Record<string, unknown>> {
-    const skillApi = this.openCodeCtx?.skill;
-    if (typeof skillApi?.list !== "function") throw new Error("tools.opencode.skills is unavailable in this OpenCode host");
-    assertObjectWithKeys(rawArgs, "skills", []);
-    const secrets = this.collectProxiedEnvSecrets();
-    const data = await this.getCachedOpenCodeList(this.openCodeSkillsListCache, cwd, async () => unwrapOpenCodeApiData(await skillApi.list!({ location: { directory: cwd } })));
+    const { data } = await this.listOpenCodeCached("skills", this.openCodeCtx?.skill, this.openCodeSkillsListCache, cwd, rawArgs), { text } = this.openCodeScrub();
     const skills: Array<Record<string, unknown>> = [];
     for (const item of Array.isArray(data) ? data : []) {
-      if (!isPlainObject(item) || item.autoinvoke === false) continue;
+      if (!isPlainRecord(item) || item.autoinvoke === false) continue;
       if (isVirtualSkillPath(item.path) && !(typeof item.content === "string" && item.content.trim())) continue;
       const id = nonEmptyStr(item.id), name = nonEmptyStr(item.name);
       if (!id || !name) continue;
       const description = nonEmptyStr(item.description);
-      skills.push({ id: scrubSecrets(id, secrets), name: scrubSecrets(name, secrets), ...(description ? { description: scrubSecrets(description, secrets) } : {}) });
+      skills.push({ id: text(id), name: text(name), ...(description ? { description: text(description) } : {}) });
     }
     return { skills };
   }
 
   private async executeOpenCodeAgents(cwd: string, rawArgs: unknown): Promise<Record<string, unknown>> {
-    const agentApi = this.openCodeCtx?.agent;
-    if (typeof agentApi?.list !== "function") throw new Error("tools.opencode.agents is unavailable in this OpenCode host");
-    const args = assertObjectWithKeys(rawArgs, "agents", ["includeHidden"]);
-    if (args.includeHidden !== undefined && typeof args.includeHidden !== "boolean") throw new TypeError("includeHidden must be a boolean");
-    const includeHidden = args.includeHidden === true, secrets = this.collectProxiedEnvSecrets();
-    const data = await this.getCachedOpenCodeList(this.openCodeAgentsListCache, `${cwd}\0${includeHidden}`, async () => unwrapOpenCodeApiData(await agentApi.list!({ location: { directory: cwd } })));
+    const { data, args } = await this.listOpenCodeCached("agents", this.openCodeCtx?.agent, this.openCodeAgentsListCache, cwd, rawArgs, ["includeHidden"]);
+    const includeHidden = optBoolArg(args.includeHidden, "includeHidden"), { text } = this.openCodeScrub();
     const agents: Array<Record<string, unknown>> = [];
     for (const item of Array.isArray(data) ? data : []) {
-      if (!isPlainObject(item) || (item.hidden === true && !includeHidden)) continue;
-      const id = nonEmptyStr(item.id);
-      if (!id) continue;
+      if (!isPlainRecord(item) || (item.hidden === true && !includeHidden)) continue;
+      const id = nonEmptyStr(item.id); if (!id) continue;
       const name = nonEmptyStr(item.name) ?? id, description = nonEmptyStr(item.description);
       let model: Record<string, unknown> | undefined;
-      if (isPlainObject(item.model)) {
+      if (isPlainRecord(item.model)) {
         const providerID = nonEmptyStr(item.model.providerID), modelId = nonEmptyStr(item.model.id), variant = nonEmptyStr(item.model.variant);
-        if (providerID && modelId) model = { providerID: scrubSecrets(providerID, secrets), id: scrubSecrets(modelId, secrets), ...(variant ? { variant: scrubSecrets(variant, secrets) } : {}) };
+        if (providerID && modelId) model = { providerID: text(providerID), id: text(modelId), ...(variant ? { variant: text(variant) } : {}) };
       }
-      agents.push({ id: scrubSecrets(id, secrets), name: scrubSecrets(name, secrets), mode: scrubSecrets(typeof item.mode === "string" ? item.mode : "", secrets),
-        ...(description ? { description: scrubSecrets(description, secrets) } : {}), ...(model ? { model } : {}) });
+      agents.push({ id: text(id), name: text(name), mode: text(item.mode), ...(description ? { description: text(description) } : {}), ...(model ? { model } : {}) });
     }
     return { agents };
   }
@@ -1847,7 +1810,7 @@ export class CodeModeHost {
 
   private async executeOpenCodeWebsearch(cap: SessionCapability, rawArgs: unknown, deadlineMs: number, abortSignal?: AbortSignal): Promise<Record<string, unknown>> {
     if (!this.isWebsearchEnabledNow()) throw new Error("tools.opencode.websearch is unavailable in this OpenCode host");
-    if (!isPlainObject(rawArgs)) throw new TypeError("websearch input must be an object");
+    if (!isPlainRecord(rawArgs)) throw new TypeError("websearch input must be an object");
     const args = assertObjectWithKeys(rawArgs, "websearch", ["query", "providerID", "limit", "maxContentChars"]);
     const query = nonEmptyStr(args.query) ?? "";
     if (!query) throw new TypeError("websearch requires a non-empty string query");
@@ -1863,7 +1826,7 @@ export class CodeModeHost {
     finally { requestAbort.dispose(); }
     const payload = unwrapOpenCodeApiData(raw) as any, results: Array<Record<string, unknown>> = [];
     for (const rec of (Array.isArray(payload?.results) ? payload.results : []).slice(0, limit)) {
-      if (!isPlainObject(rec)) continue;
+      if (!isPlainRecord(rec)) continue;
       const url = typeof rec.url === "string" ? scrubSecrets(rec.url.trim()) : "";
       if (!url) continue;
       const entry: Record<string, unknown> = { url };
@@ -1873,10 +1836,26 @@ export class CodeModeHost {
         if (content.length > maxContentChars) { content = content.slice(0, maxContentChars); entry.truncated = true; }
         entry.content = content;
       }
-      if (isPlainObject(rec.time) && isFiniteNum(rec.time.published)) entry.published = rec.time.published;
+      if (isPlainRecord(rec.time) && isFiniteNum(rec.time.published)) entry.published = rec.time.published;
       results.push(entry);
     }
     return { providerID: nonEmptyStr(payload?.providerID) ?? providerID ?? "", results };
+  }
+
+  private unknownOrDisallowedMcpServerError(serverName: string): Error {
+    const rootName = getRootMcpNamespace(serverName);
+    const matchesName = (candidate: string) => candidate === serverName || candidate === rootName;
+    const isKnownServer = (this.lastRegisteredNamespaces ?? []).some((ns) => matchesName(ns.trim()) || matchesName(getRootMcpNamespace(ns))) ||
+      this.getOpenCodeMcpServers().some(([entryName]) => {
+        if (typeof entryName !== "string") return false;
+        const trimmed = entryName.trim();
+        return matchesName(trimmed) || matchesName(normalizeMcpNamespace(trimmed)) || matchesName(getRootMcpNamespace(trimmed));
+      });
+    const isDenied = this.limits.mcpDeny.some(matchesName);
+    if (isReservedOrBuiltinMcpNameVariant(serverName) || isDenied || isKnownServer) {
+      return new Error(`MCP server "${serverName}" is not allowed by Code Mode policy`);
+    }
+    return new Error(`Unknown MCP server "${serverName}" (call search() to list available servers)`);
   }
 
   private async handleProxiedSearch(input: { readonly query?: unknown; readonly server?: unknown; readonly namespace?: unknown; readonly tool?: unknown; readonly includeSchema?: unknown; readonly limit?: unknown; readonly offset?: unknown }, deadlineMs: number, cachedTargets?: readonly CodeModeProxiedMcpTarget[], cachedSecrets?: readonly string[], readOnlyOnly = false, abortSignal?: AbortSignal) {
@@ -1901,38 +1880,40 @@ export class CodeModeHost {
         toolSubPrefix = serverFilter.slice(rootFilter.length + 1) + ".";
       }
     }
-    if (serverFilter && !includeBuiltin && !includeOpenCode && selected.length === 0) throw new Error("Unknown or disallowed MCP server: " + serverFilter);
-    const resolved: Array<{ readonly server: string; readonly tools: readonly McpToolRecord[]; readonly identity: object }> = [
+    if (serverFilter && !includeBuiltin && !includeOpenCode && selected.length === 0) throw this.unknownOrDisallowedMcpServerError(serverFilter);
+    const filterSubPrefix = (tools: readonly McpToolRecord[]): readonly McpToolRecord[] => (!toolSubPrefix ? tools : tools.filter((tool) => tool.name.startsWith(toolSubPrefix)));
+    const resolved: Array<{ readonly server: string; readonly tools: readonly McpToolRecord[]; readonly identity: object; readonly stale?: true }> = [
       ...(includeBuiltin ? [{ server: BUILTIN_NAMESPACE, tools: CodeModeHost.BUILTIN_TOOL_RECORDS, identity: CodeModeHost.BUILTIN_TOOL_RECORDS }] : []), ...(includeOpenCode ? [{ server: OPENCODE_NAMESPACE, tools: openCodeTools, identity: openCodeTools }] : []),
     ];
     const searchSettledPromise = Promise.allSettled(selected.map(async (t) => {
       const match = await searchStep(() => this.getRegisteredMcpToolsForTarget(t, secrets));
       if (match?.hasRegisteredTools) {
         let effectiveMatch = match;
-        if (readOnlyOnly && t.type === "stdio" && effectiveMatch.unannotatedNonReadOnlyNames.size > 0) {
+        if (readOnlyOnly && t.type === "stdio" && [...effectiveMatch.unannotatedNonReadOnlyNames].some((name) =>
+          name.startsWith(toolSubPrefix) && (!toolFilter || name.toLowerCase().includes(toolFilter)))) {
           const refreshed = await searchStep(() => this.ensureStdioToolAnnotations(t, deadlineMs));
           if (refreshed) effectiveMatch = (await searchStep(() => this.getRegisteredMcpToolsForTarget(t, secrets))) ?? effectiveMatch;
         }
-        const filtered = effectiveMatch.tools.filter((tool) => (!readOnlyOnly || effectiveMatch.readOnlyNames.has(tool.name)) && (!toolSubPrefix || tool.name.startsWith(toolSubPrefix)));
+        const filtered = filterSubPrefix(effectiveMatch.tools.filter((tool) => !readOnlyOnly || effectiveMatch.readOnlyNames.has(tool.name)));
         return { server: t.name, tools: filtered, identity: effectiveMatch };
       }
-      if (t.type === "registered") throw new Error(`Registered MCP server "${t.name}" is not connected or has no registered tools in OpenCode`);
-      if (t.type === "remote") throw new Error(`Remote MCP server "${t.name}" is not connected or has no registered tools in OpenCode`);
+      if (t.type === "registered") throw new Error(`Registered MCP server "${t.name}" is not connected or exposes no tools in OpenCode`);
+      if (t.type === "remote") throw new Error(`Remote MCP server "${t.name}" is not connected or exposes no tools in OpenCode`);
       try {
         const existing = this.proxiedClients.get(t.name), cachedCatalog = this.proxiedCatalogCache.get(t.name);
-        if (!existing && !serverFilter && cachedCatalog && cachedCatalog.tools.length > 0) return { server: t.name, tools: cachedCatalog.tools, identity: cachedCatalog.tools };
+        if (!existing && !serverFilter && cachedCatalog && cachedCatalog.tools.length > 0) return { server: t.name, tools: filterSubPrefix(cachedCatalog.tools), identity: cachedCatalog.tools };
         throwIfSearchAborted();
         const c = existing ?? (await searchStep(() => this.proxiedSearchConnectLimit(() => { throwIfSearchAborted(); return this.getOrConnectProxiedClient(t); })));
         await searchStep(() => c.ensureToolsFresh(Math.max(1_000, deadlineMs - Date.now())));
         this.cacheProxiedCatalog(t, c.tools);
-        return { server: t.name, tools: c.tools, identity: c.tools };
+        return { server: t.name, tools: filterSubPrefix(c.tools), identity: c.tools };
       } catch (error) {
         throwIfSearchAborted();
         const cached = this.proxiedCatalogCache.get(t.name);
         const cachedTools = cached?.tools;
         const clientTools = this.proxiedClients.get(t.name)?.tools;
         const fallback = cachedTools && cachedTools.length > 0 ? cachedTools : clientTools && clientTools.length > 0 ? clientTools : undefined;
-        if (fallback) return { server: t.name, tools: fallback, identity: fallback };
+        if (fallback) return { server: t.name, tools: filterSubPrefix(fallback), identity: fallback, stale: true as const };
         throw error;
       }
     }));
@@ -1949,15 +1930,15 @@ export class CodeModeHost {
       this.websearchProviders.map((p) => p.id).join(","),
       String(this.searchCatalogOptionsVersion),
       String(toolSubPrefix),
-      ...resolved.map(({ server, tools, identity }) => `${server}:${this.catalogIdentityId(identity)}:${tools.length}`),
+      ...resolved.map(({ server, tools, identity, stale }) => `${server}:${this.catalogIdentityId(identity)}:${tools.length}${stale ? ":stale" : ""}`),
     ].join("|");
     let indexedCatalog = this.searchCatalogCache.get(catalogSignature);
     if (indexedCatalog) touchMapEntry(this.searchCatalogCache, catalogSignature, indexedCatalog);
     if (!indexedCatalog) {
       const built: IndexedSearchTool[] = [];
-      for (const { server, tools, identity } of resolved) {
+      for (const { server, tools, identity, stale } of resolved) {
         const isFixedNs = server === BUILTIN_NAMESPACE || server === OPENCODE_NAMESPACE;
-        const serverCacheKey = `${server}:${this.catalogIdentityId(identity)}:${isFixedNs ? 0 : (readOnlyOnly ? 1 : 0)}:${isFixedNs ? "" : toolSubPrefix}:${tools.length}`;
+        const serverCacheKey = `${server}:${this.catalogIdentityId(identity)}:${isFixedNs ? 0 : (readOnlyOnly ? 1 : 0)}:${isFixedNs ? "" : toolSubPrefix}:${tools.length}${stale ? ":stale" : ""}`;
         let serverEntries = this.searchServerIndexCache.get(serverCacheKey);
         if (serverEntries) touchMapEntry(this.searchServerIndexCache, serverCacheKey, serverEntries);
         else {
@@ -1971,8 +1952,8 @@ export class CodeModeHost {
             slice.push({
               server, serverLc, serverSegments, serverStems, tool, nameLc, nameSegments, nameSegmentSet, nameStems,
               descLc, descSegmentSet, descStems, paramSegmentSet, paramStems, paramLc,
-              compactItem: { server, tool: tool.name, description: tool.description.slice(0, 240), params: summarizeInputSchema(tool.inputSchema), signature: renderInputSignature(tool.inputSchema) },
-              fullItem: { server, tool: tool.name, description: tool.description, inputSchema: tool.inputSchema },
+              compactItem: { server, tool: tool.name, description: tool.description.slice(0, 240), params: summarizeInputSchema(tool.inputSchema), signature: renderInputSignature(tool.inputSchema), ...(stale ? { stale: true } : {}) },
+              fullItem: { server, tool: tool.name, description: tool.description, inputSchema: tool.inputSchema, ...(stale ? { stale: true } : {}) },
             });
           }
           setBoundedMapEntry(this.searchServerIndexCache, serverCacheKey, slice, MAX_SEARCH_CATALOG_CACHE_ENTRIES);
@@ -1989,12 +1970,12 @@ export class CodeModeHost {
       const pathSegments = hasToolsPrefix ? rawSegments.slice(1) : rawSegments;
       if (hasToolsPrefix && pathSegments.length === 1) {
         for (const entry of indexedCatalog) {
-          if (entry.nameLc === pathSegments[0] && (!toolFilter || entry.nameLc.includes(toolFilter))) return [wantFullSchema ? entry.fullItem : copyCompactSearchItem(entry.compactItem)];
+          if (entry.nameLc === pathSegments[0] && (!toolFilter || entry.nameLc.includes(toolFilter))) return offset === 0 ? [wantFullSchema ? entry.fullItem : copyCompactSearchItem(entry.compactItem)] : [];
         }
       } else if (pathSegments.length >= 2 && pathSegments.length <= 4) {
         const targetTool = pathSegments.slice(1).join(".");
         for (const entry of indexedCatalog) {
-          if (entry.serverLc === pathSegments[0] && entry.nameLc === targetTool && (!toolFilter || entry.nameLc.includes(toolFilter))) return [wantFullSchema ? entry.fullItem : copyCompactSearchItem(entry.compactItem)];
+          if (entry.serverLc === pathSegments[0] && entry.nameLc === targetTool && (!toolFilter || entry.nameLc.includes(toolFilter))) return offset === 0 ? [wantFullSchema ? entry.fullItem : copyCompactSearchItem(entry.compactItem)] : [];
         }
       }
     }
@@ -2010,10 +1991,20 @@ export class CodeModeHost {
         if (entry.nameLc === queryFilter) score += 100;
         if (entry.nameLc.startsWith(queryFilter)) score += 40;
         for (const { subword, stem } of querySubwords) {
-          score += firstScore([entry.nameSegmentSet.has(subword), 25], [entry.nameStems.has(stem), 20], [subword.length >= 4 && entry.nameSegments.some((segment) => segment.startsWith(subword)), 12], [entry.nameLc.includes(subword), 8]);
-          score += firstScore([entry.serverSegments.has(subword), 12], [entry.serverStems.has(stem), 9], [entry.serverLc === subword, 12], [entry.serverLc.includes(subword), 8]);
-          score += firstScore([entry.descSegmentSet.has(subword), 3], [entry.descStems.has(stem), 2], [entry.descLc.includes(subword), 1]);
-          score += firstScore([entry.paramSegmentSet.has(subword), 2], [entry.paramStems.has(stem), 1], [subword.length >= 3 && entry.paramLc.includes(subword), 1]);
+          if (entry.nameSegmentSet.has(subword)) score += 25;
+          else if (entry.nameStems.has(stem)) score += 20;
+          else if (subword.length >= 4 && entry.nameSegments.some((segment) => segment.startsWith(subword))) score += 12;
+          else if (entry.nameLc.includes(subword)) score += 8;
+          if (entry.serverSegments.has(subword)) score += 12;
+          else if (entry.serverStems.has(stem)) score += 9;
+          else if (entry.serverLc === subword) score += 12;
+          else if (entry.serverLc.includes(subword)) score += 8;
+          if (entry.descSegmentSet.has(subword)) score += 3;
+          else if (entry.descStems.has(stem)) score += 2;
+          else if (entry.descLc.includes(subword)) score += 1;
+          if (entry.paramSegmentSet.has(subword)) score += 2;
+          else if (entry.paramStems.has(stem)) score += 1;
+          else if (subword.length >= 3 && entry.paramLc.includes(subword)) score += 1;
         }
         if (entry.descLc.includes(queryFilter)) score += 10;
         score *= 1 + 0.5 / Math.max(1, entry.tool.name.length);
@@ -2032,7 +2023,7 @@ export class CodeModeHost {
 
   private buildWorkerDiagnostic(msg: any, cachedSecrets?: readonly string[]): CodeModeDiagnosticError {
     const secrets = cachedSecrets ?? this.collectProxiedEnvSecrets(), d = msg.diagnostic;
-    const loc = isPlainObject(d.location) && isFiniteNum(d.location.line) && isFiniteNum(d.location.column) ? { line: Math.trunc(d.location.line), column: Math.trunc(d.location.column) } : undefined;
+    const loc = isPlainRecord(d.location) && isFiniteNum(d.location.line) && isFiniteNum(d.location.column) ? { line: Math.trunc(d.location.line), column: Math.trunc(d.location.column) } : undefined;
     const suggestions = Array.isArray(d.suggestions) ? d.suggestions.filter((s: unknown): s is string => typeof s === "string").map((s: string) => formatError(s, secrets)).filter(Boolean) : undefined;
     const logs = Array.isArray(msg.logs) ? msg.logs.filter((e: unknown): e is string => typeof e === "string").map((e: string) => formatError(e, secrets)) : undefined;
     const diagnostic = { kind: d.kind, message: formatError(typeof d.message === "string" ? d.message : String(d.message ?? msg.error ?? "Code Mode execution failed"), secrets), ...(loc ? { location: loc } : {}), ...(suggestions?.length ? { suggestions } : {}) };
@@ -2043,8 +2034,8 @@ export class CodeModeHost {
     if (abortSignal?.aborted) throw new Error("Code Mode execution was cancelled");
     const readOnlySession = Boolean(this.isReadOnlySession?.(cap.sessionID));
     if (!isReadOnlyTool && readOnlySession) throw new Error(`Tool "${tool.name}" on "${target.name}" is blocked in read-only subagent sessions`);
-    const cmOpts = isPlainObject(tool.options?.codemode) ? tool.options.codemode : undefined;
-    const rawInput = cmOpts && isPlainObject(cmOpts.input) ? cmOpts.input : tool.input;
+    const cmOpts = isPlainRecord(tool.options?.codemode) ? tool.options.codemode : undefined;
+    const rawInput = cmOpts && isPlainRecord(cmOpts.input) ? cmOpts.input : tool.input;
     const callArgs = validateAndCheckProxiedArgs(tool.name, normalizeToolInputSchema(rawInput), rawArgs);
     this.assertSessionCapabilityActive(cap);
     if (!isReadOnlyTool) {
@@ -2110,7 +2101,7 @@ export class CodeModeHost {
     }
     const targetPath = typeof msg.targetPath === "string" ? msg.targetPath : "";
     const boundaryDir = typeof msg.boundaryDir === "string" ? msg.boundaryDir : "";
-    for (const [value, label] of [[targetPath, "targetPath"], [boundaryDir, "boundaryDir"]] as const) {
+    for (const [value, label] of [[targetPath, "target path"], [boundaryDir, "approved directory"]] as const) {
       if (!value || !path.isAbsolute(value) || value.includes("\0") || hasNonDriveColon(value)) throw new TypeError(`External path permission requires a valid absolute ${label}`);
     }
     let pattern: string | undefined;
@@ -2126,7 +2117,7 @@ export class CodeModeHost {
       return { canonical, stat: await fs.promises.stat(canonical) };
     });
     ensureActive();
-    if (!boundaryStat.isDirectory()) throw new TypeError("External path permission boundaryDir must be a directory");
+    if (!boundaryStat.isDirectory()) throw new TypeError("External path permission approved directory must be a directory");
     const canonicalTarget = await cachedPromise(fsCache.targets, normalizePathKey(targetPath), async () => {
       try { return await realpathCanonical(targetPath); }
       catch (error) {
@@ -2136,10 +2127,10 @@ export class CodeModeHost {
     });
     ensureActive();
     if (!isPathInsideRoot(canonicalBoundaryDir, canonicalTarget)) {
-      throw new Error("External path target resolves outside its boundary directory");
+      throw new Error("External path target resolves outside its approved directory");
     }
     if (isSensitiveExternalPath(canonicalBoundaryDir) || isSensitiveExternalPath(canonicalTarget)) {
-      throw new Error("Refusing to read a sensitive file");
+      throw new Error("Refusing to access a sensitive path");
     }
     const boundaryPosix = toPosixPath(canonicalBoundaryDir);
     const dirResource = boundaryPosix.endsWith("/") ? `${boundaryPosix}*` : `${boundaryPosix}/*`;
@@ -2175,7 +2166,7 @@ export class CodeModeHost {
     this.assertSessionCapabilityActive(cap);
     const serverName = nonEmptyStr(input.server) ?? "", toolName = nonEmptyStr(input.tool) ?? "";
     if (!serverName || !toolName) throw new TypeError("Proxied MCP call requires non-empty server and tool names");
-    const unavailableErr = (kind: string, label: string, avail: readonly string[], readOnlyOnly = true) => {
+    const unavailableErr = (kind: string, label: string, avail: readonly string[], readOnlyOnly = false) => {
       const ranked = suggestNames(toolName, avail, 3);
       const shown = ranked.length > 0 ? ranked : [...avail].slice(0, 3);
       const remaining = Math.max(0, avail.length - shown.length);
@@ -2195,10 +2186,10 @@ export class CodeModeHost {
       throw unavailableErr("namespace", OPENCODE_NAMESPACE, this.getOpenCodeToolNames());
     }
     const target = (cachedTargets ?? this.resolveMcpTargets()).find((t) => t.name === serverName);
-    if (!target) throw new Error(`Unknown or disallowed MCP server: ${serverName}`);
+    if (!target) throw this.unknownOrDisallowedMcpServerError(serverName);
     const match = await this.getRegisteredMcpToolsForTarget(target, cachedSecrets);
-    if (target.type === "registered" && !match?.hasRegisteredTools) throw new Error(`Registered MCP server "${target.name}" is not connected or has no registered tools in OpenCode`);
-    if (target.type === "remote" && !match?.hasRegisteredTools) throw new Error(`Remote MCP server "${target.name}" is not connected or has no registered tools in OpenCode`);
+    if (target.type === "registered" && !match?.hasRegisteredTools) throw new Error(`Registered MCP server "${target.name}" is not connected or exposes no tools in OpenCode`);
+    if (target.type === "remote" && !match?.hasRegisteredTools) throw new Error(`Remote MCP server "${target.name}" is not connected or exposes no tools in OpenCode`);
     if (target.type === "registered" || target.type === "remote" || match?.hasRegisteredTools) {
       const readOnlySession = Boolean(this.isReadOnlySession?.(cap.sessionID));
       let effectiveMatch = match;
@@ -2235,7 +2226,7 @@ export class CodeModeHost {
       const onAbort = () => { removeWaiter(); entry.reject(new Error("Code Mode execution was cancelled")); };
       const cleanup = () => { if (timer) clearTimeout(timer); abortSignal?.removeEventListener("abort", onAbort); };
       entry.cleanup = cleanup;
-      timer = setTimeout(() => { removeWaiter(); entry.reject(new Error(`Code Mode execution queue timed out after ${CODE_MODE_BACKGROUND_TIMEOUT_MS}ms`)); }, CODE_MODE_BACKGROUND_TIMEOUT_MS);
+      timer = setTimeout(() => { removeWaiter(); entry.reject(new Error(`Code Mode execution queue timed out after ${Math.round(CODE_MODE_BACKGROUND_TIMEOUT_MS / 1000)}s (max ${MAX_CONCURRENT_EXECUTIONS} active runs). Wait for active jobs to finish or cancel an unused job.`)); }, CODE_MODE_BACKGROUND_TIMEOUT_MS);
       timer.unref?.();
       this.executionWaiters.push(entry);
       abortSignal?.addEventListener("abort", onAbort, { once: true });
@@ -2248,12 +2239,10 @@ export class CodeModeHost {
     if (!Array.isArray(raw)) return [];
     const out: CodeModeToolCallRecord[] = [];
     for (const item of raw.slice(0, 64)) {
-      if (!isPlainObject(item)) continue;
-      const toolName = nonEmptyStr(item.tool);
-      if (!toolName) continue;
+      if (!isPlainRecord(item)) continue;
+      const toolName = nonEmptyStr(item.tool); if (!toolName) continue;
       const status: CodeModeToolCallRecord["status"] = item.status === "running" || item.status === "completed" || item.status === "error" || item.status === "aborted" ? item.status : "completed";
-      const durationMs = isFiniteNum(item.durationMs) ? Math.max(0, Math.round(item.durationMs)) : undefined, errorText = typeof item.error === "string" && item.error ? formatError(item.error, secrets) : undefined;
-      out.push({ tool: scrubSecrets(toolName, secrets).slice(0, 200), status, input: sanitizeSummaryObject(item.input, secrets, 50, 0), ...(durationMs !== undefined ? { durationMs } : {}), ...(errorText ? { error: errorText } : {}) });
+      out.push({ tool: scrubSecrets(toolName, secrets).slice(0, 200), status, input: sanitizeSummaryObject(item.input, secrets, 50, 0), ...scrubToolCallMetrics(item, secrets) });
     }
     return out;
   }
@@ -2263,20 +2252,11 @@ export class CodeModeHost {
     if (!callId) return undefined;
     const secrets = cachedSecrets ?? this.collectProxiedEnvSecrets(), previous = executionCalls.get(callId);
     const rawTool = typeof msg.tool === "string" && msg.tool.trim() ? msg.tool : previous?.tool ?? "unknown", toolName = scrubSecrets(rawTool, secrets).slice(0, 200);
-    const input = isPlainObject(msg.input) ? sanitizeSummaryObject(msg.input, secrets, 50, 0) : previous?.input ?? {};
-    if (msg.event === "start") {
-      const record: CodeModeLiveToolCallRecord = { tool: toolName, status: "running", input };
-      executionCalls.set(callId, record);
-      return record;
-    }
-    if (msg.event === "end") {
-      const status: "running" | "completed" | "error" = msg.status === "error" ? "error" : msg.status === "running" ? "running" : "completed";
-      const durationMs = isFiniteNum(msg.durationMs) ? Math.max(0, Math.round(msg.durationMs)) : undefined, errorText = typeof msg.error === "string" && msg.error ? formatError(msg.error, secrets) : undefined;
-      const record: CodeModeLiveToolCallRecord = { tool: toolName, status, input, ...(durationMs !== undefined ? { durationMs } : {}), ...(errorText ? { error: errorText } : {}) };
-      executionCalls.set(callId, record);
-      return record;
-    }
-    return undefined;
+    const input = isPlainRecord(msg.input) ? sanitizeSummaryObject(msg.input, secrets, 50, 0) : previous?.input ?? {};
+    if (msg.event !== "start" && msg.event !== "end") return undefined;
+    const status: CodeModeLiveToolCallRecord["status"] = msg.event === "start" ? "running" : msg.status === "error" ? "error" : msg.status === "running" ? "running" : "completed";
+    const record: CodeModeLiveToolCallRecord = { tool: toolName, status, input, ...(msg.event === "end" ? scrubToolCallMetrics(msg, secrets) : {}) };
+    executionCalls.set(callId, record); return record;
   }
 
   private buildExecutionErrorPayload(error: unknown, cachedSecrets?: readonly string[]): Record<string, unknown> {
@@ -2297,7 +2277,7 @@ export class CodeModeHost {
     const close = "</background-result>";
     const full = `${open}\n${body}\n${close}`;
     if (Buffer.byteLength(full, "utf8") <= CODE_MODE_MAX_OUTPUT_BYTES) return full;
-    const marker = `\n...[truncated: background result exceeds the ${CODE_MODE_MAX_OUTPUT_BYTES}-byte output limit]...\n`;
+    const marker = `\n...[truncated: background result exceeds the ${CODE_MODE_MAX_OUTPUT_BYTES}-byte output limit; filter or summarize in JS]...\n`;
     const budget = Math.max(0, CODE_MODE_MAX_OUTPUT_BYTES - Buffer.byteLength(`${open}\n`, "utf8") - Buffer.byteLength(`\n${close}`, "utf8"));
     return `${open}\n${truncateUtf8(body, budget, marker)}\n${close}`;
   }
@@ -2306,7 +2286,7 @@ export class CodeModeHost {
     const secrets = cachedSecrets ?? this.collectProxiedEnvSecrets();
     const payload = err ? this.buildExecutionErrorPayload(err, secrets) : (value ?? null);
     let body: string;
-    try { body = JSON.stringify(payload) ?? "null"; } catch { body = JSON.stringify({ error: "Code Mode background result is not JSON-serializable" }); }
+    try { body = JSON.stringify(payload) ?? "null"; } catch { body = JSON.stringify({ error: "Code Mode background result is not JSON-serializable (avoid BigInt, functions, or circular references)" }); }
     const text = this.buildBackgroundResultText(jobId, scrubSecrets(body, secrets));
     const sessionApi = this.openCodeCtx?.session;
     if (typeof sessionApi?.synthetic !== "function") return false;
@@ -2328,28 +2308,20 @@ export class CodeModeHost {
     });
   }
 
-  private disposeWarmSlot(slot: WarmWorkerSlot): ChildProcessWithoutNullStreams {
-    clearTimeout(slot.timer); slot.detach();
-    return slot.child;
-  }
+  private disposeWarmSlot(slot: WarmWorkerSlot): ChildProcessWithoutNullStreams { clearTimeout(slot.timer); slot.detach(); return slot.child; }
+  private canUseWarmPool(key: string): boolean { return !this.server.disposed && this.limits.enabled && this.hasActiveCapabilityForWorkspace(key); }
+  private isWarmChildHealthy(child: ChildProcessWithoutNullStreams, requireWritable = false): boolean { return !child.killed && child.exitCode === null && child.signalCode === null && !child.stdin.destroyed && (!requireWritable || child.stdin.writable); }
+  private discardWarmSlot(slot: WarmWorkerSlot): void { void this.terminateWorker(this.disposeWarmSlot(slot)); }
 
   private raiseWarmDepth(key: string, depth: number): void {
     const pool = this.warmWorkers.get(key);
     if (pool) pool.targetDepth = Math.min(MAX_BURST_WARM_DEPTH, Math.max(pool.targetDepth, depth));
-    else if (!this.server.disposed && this.limits.enabled && this.hasActiveCapabilityForWorkspace(key)) this.ensureWarmPool(key, depth);
+    else if (this.canUseWarmPool(key)) this.ensureWarmPool(key, depth);
   }
 
-  private touchWarmWorkerPool(key: string, pool: WarmWorkspacePool): void {
-    if (this.warmWorkers.get(key) === pool) {
-      this.warmWorkers.delete(key);
-      this.warmWorkers.set(key, pool);
-    }
-  }
+  private touchWarmWorkerPool(key: string, pool: WarmWorkspacePool): void { if (this.warmWorkers.get(key) === pool) { this.warmWorkers.delete(key); this.warmWorkers.set(key, pool); } }
 
-  private armWarmWorkerTimer(key: string, slot: WarmWorkerSlot): void {
-    clearTimeout(slot.timer);
-    slot.timer = this.createWarmWorkerTimer(key, slot.child);
-  }
+  private armWarmWorkerTimer(key: string, slot: WarmWorkerSlot): void { clearTimeout(slot.timer); slot.timer = this.createWarmWorkerTimer(key, slot.child); }
 
   private refreshWarmWorkerPool(key: string, pool: WarmWorkspacePool): void {
     this.touchWarmWorkerPool(key, pool);
@@ -2357,47 +2329,35 @@ export class CodeModeHost {
   }
 
   private refreshActiveWarmWorkerPools(): void {
-    for (const [key, pool] of [...this.warmWorkers]) {
-      if (pool.slots.length > 0 && this.hasActiveCapabilityForWorkspace(key)) this.refreshWarmWorkerPool(key, pool);
-    }
+    for (const [key, pool] of [...this.warmWorkers]) if (pool.slots.length > 0 && this.hasActiveCapabilityForWorkspace(key)) this.refreshWarmWorkerPool(key, pool);
   }
 
   private createWarmWorkerTimer(key: string, child: ChildProcessWithoutNullStreams): ReturnType<typeof setTimeout> {
     const timer = setTimeout(() => {
       const pool = this.warmWorkers.get(key), target = pool?.slots.find((s) => s.child === child);
-      if (!pool || !target) return;
-      this.removeWarmSlot(key, target); void this.terminateWorker(child);
+      if (pool && target) { this.removeWarmSlot(key, target); void this.terminateWorker(child); }
     }, WARM_WORKER_IDLE_MS);
-    timer.unref?.();
-    return timer;
+    timer.unref?.(); return timer;
   }
 
   private removeWarmSlot(key: string, slot: WarmWorkerSlot): void {
-    const pool = this.warmWorkers.get(key);
-    if (!pool) return;
+    const pool = this.warmWorkers.get(key); if (!pool) return;
     const idx = pool.slots.indexOf(slot); if (idx !== -1) pool.slots.splice(idx, 1);
     this.disposeWarmSlot(slot);
-    if (pool.slots.length === 0 && (this.activeWorkspaceExecutions.get(key) ?? 0) === 0) { pool.targetDepth = 1; this.warmWorkers.delete(key); }
+    if (pool.slots.length === 0 && (this.activeWorkspaceExecutions.get(key) ?? 0) === 0) this.warmWorkers.delete(key);
   }
 
   private evictWarmWorker(key: string): ChildProcessWithoutNullStreams[] {
-    const pool = this.warmWorkers.get(key);
-    if (!pool) return [];
-    this.warmWorkers.delete(key);
-    return pool.slots.splice(0).map((slot) => this.disposeWarmSlot(slot));
+    const pool = this.warmWorkers.get(key); if (!pool) return [];
+    this.warmWorkers.delete(key); return pool.slots.splice(0).map((slot) => this.disposeWarmSlot(slot));
   }
 
-  private evictAllWarmWorkers(): ChildProcessWithoutNullStreams[] {
-    return [...this.warmWorkers.keys()].flatMap((key) => this.evictWarmWorker(key));
-  }
+  private evictAllWarmWorkers(): ChildProcessWithoutNullStreams[] { return [...this.warmWorkers.keys()].flatMap((key) => this.evictWarmWorker(key)); }
 
   private ensureWarmPool(key: string, targetDepth: number): WarmWorkspacePool {
     let pool = this.warmWorkers.get(key);
     if (!pool) {
-      if (this.warmWorkers.size >= MAX_WARM_WORKERS) {
-        const oldest = this.warmWorkers.keys().next().value as string | undefined;
-        if (oldest !== undefined) this.terminateWorkers(this.evictWarmWorker(oldest));
-      }
+      if (this.warmWorkers.size >= MAX_WARM_WORKERS) { const oldest = this.warmWorkers.keys().next().value as string | undefined; if (oldest !== undefined) this.terminateWorkers(this.evictWarmWorker(oldest)); }
       pool = { slots: [], targetDepth }; this.warmWorkers.set(key, pool);
     }
     return pool;
@@ -2416,20 +2376,14 @@ export class CodeModeHost {
     void this.trackTermination(new Promise<void>((resolve) => {
       let settled = false;
       const onExit = () => { if (settled) return; settled = true; clearTimeout(graceTimer); child.off("exit", onExit); resolve(); };
-      const graceTimer = setTimeout(() => {
-        if (settled) return;
-        settled = true; child.off("exit", onExit);
-        void terminateProcessTree(child, 0).catch(() => {}).finally(resolve);
-      }, graceMs);
+      const graceTimer = setTimeout(() => { if (settled) return; settled = true; child.off("exit", onExit); void terminateProcessTree(child, 0).catch(() => {}).finally(resolve); }, graceMs);
       graceTimer.unref?.();
       if (child.exitCode !== null || child.signalCode !== null) onExit(); else child.once("exit", onExit);
     }));
   }
 
   private hasActiveCapabilityForWorkspace(workspaceKey: string): boolean {
-    for (const c of this.server.capabilities.values()) {
-      if (normalizePathKey(path.resolve(c.cwd)) === workspaceKey) return true;
-    }
+    for (const c of this.server.capabilities.values()) if (normalizePathKey(path.resolve(c.cwd)) === workspaceKey) return true;
     return false;
   }
 
@@ -2441,13 +2395,12 @@ export class CodeModeHost {
       if (active > 0) pool.targetDepth = Math.min(MAX_BURST_WARM_DEPTH, Math.max(pool.targetDepth, burstTarget));
       for (let i = pool.slots.length - 1; i >= 0; i -= 1) {
         const slot = pool.slots[i]!;
-        if (slot.nodeBinary === nodeBinary && !slot.child.killed && slot.child.exitCode === null && slot.child.signalCode === null && !slot.child.stdin.destroyed) continue;
-        pool.slots.splice(i, 1); void this.terminateWorker(this.disposeWarmSlot(slot));
+        if (slot.nodeBinary === nodeBinary && this.isWarmChildHealthy(slot.child)) continue;
+        pool.slots.splice(i, 1); this.discardWarmSlot(slot);
       }
       if (pool.slots.length > 0) {
         const chosen = pool.slots.reduce((a, b) => b.spawnedAt < a.spawnedAt || (b.spawnedAt === a.spawnedAt && b.spawnSeq < a.spawnSeq) ? b : a);
-        pool.slots.splice(pool.slots.indexOf(chosen), 1); this.disposeWarmSlot(chosen);
-        return { child: chosen.child, spawnedAt: chosen.spawnedAt, spawnSeq: chosen.spawnSeq };
+        pool.slots.splice(pool.slots.indexOf(chosen), 1); this.disposeWarmSlot(chosen); return { child: chosen.child, spawnedAt: chosen.spawnedAt, spawnSeq: chosen.spawnSeq };
       }
     }
     if (active > 0 && !pool) this.raiseWarmDepth(key, burstTarget);
@@ -2455,9 +2408,7 @@ export class CodeModeHost {
   }
 
   private returnWarmWorker(workspaceRoot: string, nodeBinary: string, child: ChildProcessWithoutNullStreams, spawnedAt: number, spawnSeq = ++this.warmWorkerSpawnSeq): boolean {
-    const key = normalizePathKey(workspaceRoot);
-    if (this.server.disposed || !this.limits.enabled || !this.hasActiveCapabilityForWorkspace(key)) return false;
-    if (child.killed || child.exitCode !== null || child.signalCode !== null || child.stdin.destroyed || !child.stdin.writable) return false;
+    const key = normalizePathKey(workspaceRoot); if (!this.canUseWarmPool(key) || !this.isWarmChildHealthy(child, true)) return false;
     const pool = this.ensureWarmPool(key, 1);
     if (pool.slots.length >= pool.targetDepth) return false;
     this.registerWarmSlot(key, pool, child, nodeBinary, spawnedAt, spawnSeq); this.touchWarmWorkerPool(key, pool);
@@ -2465,12 +2416,10 @@ export class CodeModeHost {
   }
 
   private scheduleWarmWorker(workspaceRoot: string, nodeBinary: string, targetDepth?: number): void {
-    const key = normalizePathKey(workspaceRoot);
-    if (this.server.disposed || !this.limits.enabled || !this.hasActiveCapabilityForWorkspace(key)) return;
+    const key = normalizePathKey(workspaceRoot); if (!this.canUseWarmPool(key)) return;
     const existed = this.warmWorkers.has(key), pool = this.ensureWarmPool(key, Math.min(MAX_BURST_WARM_DEPTH, targetDepth ?? 1));
     if (existed) { if (targetDepth !== undefined) pool.targetDepth = Math.min(MAX_BURST_WARM_DEPTH, Math.max(pool.targetDepth, targetDepth)); if (pool.slots.length > 0) this.refreshWarmWorkerPool(key, pool); }
-    const inFlight = this.activeWorkspaceExecutions.get(key) ?? 0;
-    if (inFlight > 1) return;
+    const inFlight = this.activeWorkspaceExecutions.get(key) ?? 0; if (inFlight > 1) return;
     while (pool.slots.length + inFlight < pool.targetDepth) {
       let child: ChildProcessWithoutNullStreams;
       try { child = this.spawnWorkerProcess(nodeBinary, workspaceRoot); } catch { break; }
@@ -2479,11 +2428,10 @@ export class CodeModeHost {
   }
 
   private shrinkWarmPool(key: string): void {
-    const pool = this.warmWorkers.get(key);
-    if (!pool) return;
-    if (!this.server.disposed && this.limits.enabled && this.hasActiveCapabilityForWorkspace(key)) {
+    const pool = this.warmWorkers.get(key); if (!pool) return;
+    if (this.canUseWarmPool(key)) {
       pool.targetDepth = Math.min(MAX_WARM_DEPTH, Math.max(1, pool.targetDepth));
-      while (pool.slots.length > pool.targetDepth) void this.terminateWorker(this.disposeWarmSlot(pool.slots.pop()!));
+      while (pool.slots.length > pool.targetDepth) this.discardWarmSlot(pool.slots.pop()!);
     } else if (pool.slots.length === 0) { pool.targetDepth = 1; this.warmWorkers.delete(key); }
   }
 
@@ -2537,7 +2485,7 @@ export class CodeModeHost {
         const activeRunTargetNames = new Set(cachedRunTargets.map((target) => target.name));
         bareMcpToolNames = (sentinelMatch?.tools ?? [])
           .map((tool) => tool.name)
-          .filter((name) => isSafeMcpIdentifier(name) && !isBlockedBarePluginToolName(name) && !activeRunTargetNames.has(name))
+          .filter((name) => isSafeMcpIdentifier(name) && !isReservedOrBuiltinMcpNameVariant(name) && !activeRunTargetNames.has(name))
           .sort((a, b) => a.localeCompare(b));
       }
       workspaceRoot = path.resolve(cap.cwd); workspaceKey = normalizePathKey(workspaceRoot);
@@ -2637,7 +2585,7 @@ export class CodeModeHost {
         emitToolEvent({ event: "detach" });
         if (foregroundTimer) { clearTimeout(foregroundTimer); foregroundTimer = undefined; }
         abortSignal.removeEventListener("abort", onAbort);
-        backgroundTimer = setTimeout(() => finish(new Error("Code Mode background execution timed out after " + CODE_MODE_BACKGROUND_TIMEOUT_MS + "ms")), Math.max(1_000, deadlineMs - Date.now()));
+        backgroundTimer = setTimeout(() => finish(new Error(`Code Mode background execution timed out after ${Math.round(CODE_MODE_BACKGROUND_TIMEOUT_MS / 1000)}s. Narrow the script or split work into smaller runs.`)), Math.max(1_000, deadlineMs - Date.now()));
         backgroundTimer.unref?.();
         resolveCall({ status: "running", jobId, elapsedMs: Math.max(0, Date.now() - startedAt), message: `Code Mode script is running in the background (jobId: ${jobId}). Call wait({ jobId }) if you have no other work, or wait for the <background-result kind="codemode"> notification when it finishes. Do not poll, sleep, or re-run it.` });
       };
@@ -2648,7 +2596,7 @@ export class CodeModeHost {
       const sendMcpValue = (id: number, value: unknown) => {
         try {
           const line = JSON.stringify({ type: "mcp_response", id, ok: true, value });
-          if (line.length * 3 > CODE_MODE_MAX_FILE_BYTES && Buffer.byteLength(line, "utf8") > CODE_MODE_MAX_FILE_BYTES) writeLine({ type: "mcp_response", id, ok: false, error: "Proxied MCP tool result exceeded " + CODE_MODE_MAX_FILE_BYTES + "-byte intermediate limit" });
+          if (!fitsUtf8Bytes(line, CODE_MODE_MAX_FILE_BYTES)) writeLine({ type: "mcp_response", id, ok: false, error: `Proxied MCP tool result exceeded the ${CODE_MODE_MAX_FILE_BYTES}-byte per-call limit (request a smaller range or limit)` });
           else if (!workerSettled && child.stdin.writable) child.stdin.write(line + "\n");
         } catch (err) { writeLine({ type: "mcp_response", id, ok: false, error: formatError(err, getRunTargetsAndSecrets().secrets) }); }
       };
@@ -2676,7 +2624,7 @@ export class CodeModeHost {
           }
           if (msg.type === "done") {
             if (msg.ok) return finish(undefined, msg.output, msg.toolCalls, true, msg.reusable === true);
-            const failure = isPlainObject(msg.diagnostic) && typeof msg.diagnostic.kind === "string" ? this.buildWorkerDiagnostic(msg, getRunTargetsAndSecrets().secrets) : new Error(typeof msg.error === "string" ? msg.error : "Code Mode execution failed");
+            const failure = isPlainRecord(msg.diagnostic) && typeof msg.diagnostic.kind === "string" ? this.buildWorkerDiagnostic(msg, getRunTargetsAndSecrets().secrets) : new Error(typeof msg.error === "string" ? msg.error : "Code Mode execution failed");
             return finish(failure, undefined, msg.toolCalls, true, msg.reusable === true);
           }
           const runEnv = msg.type === "mcp_search" || msg.type === "mcp_call" ? getRunTargetsAndSecrets() : undefined;
@@ -2689,13 +2637,13 @@ export class CodeModeHost {
                 : undefined;
           if (rpcCall && typeof msg.id === "number") void rpcCall.then((val) => sendMcpValue(msg.id, val), (err) => writeLine({ type: "mcp_response", id: msg.id, ok: false, ...(err instanceof TypeError ? { kind: "InvalidToolInput" } : {}), error: formatError(err, getRunTargetsAndSecrets().secrets) }));
         },
-        { maxBytes: maxLineBytes, onOverflow: () => finish(new Error("Code Mode worker output exceeded the " + maxLineBytes + "-byte line limit")) },
+        { maxBytes: maxLineBytes, onOverflow: () => finish(new Error(`Code Mode worker output exceeded the ${maxLineBytes}-byte message limit (filter or summarize in JS)`)) },
       );
       const onStdinError = () => {};
       const onStderrData = (c: Buffer) => { stderrTail = (stderrTail + c.toString("utf8")).slice(-4_000); };
       const onStdoutData = (c: Buffer) => stdoutParser.push(c);
-      const onChildError = (err: Error) => finish(new Error("Code Mode worker error: " + formatError(err)));
-      const onChildExit = (code: number | null, signal: NodeJS.Signals | null) => { const tail = summarizeProcessStderr(stderrTail); finish(new Error("Code Mode worker exited without a result (code=" + code + ", signal=" + signal + ")" + (tail ? ": " + tail : ""))); };
+      const onChildError = (err: Error) => finish(new Error("Code Mode worker error: " + formatError(err, getRunTargetsAndSecrets().secrets)));
+      const onChildExit = (code: number | null, signal: NodeJS.Signals | null) => { const tail = summarizeProcessStderr(stderrTail, getRunTargetsAndSecrets().secrets); finish(new Error("Code Mode worker exited without a result (code=" + code + ", signal=" + signal + ")" + (tail ? ": " + tail : ""))); };
       child.stdin.on("error", onStdinError);
       child.stderr.on("data", onStderrData);
       child.stdout.on("data", onStdoutData);
@@ -2726,17 +2674,17 @@ export class CodeModeHost {
         let cachedSecrets: readonly string[] | undefined;
         const getSecrets = () => (cachedSecrets ??= this.collectProxiedEnvSecrets());
         if (toolName === CODE_MODE_CANCEL_TOOL_NAME) {
-          if (!isPlainObject(args)) throw new RpcError(-32602, "tool arguments must be an object");
+          if (!isPlainRecord(args)) throw new RpcError(-32602, "tool arguments must be an object");
           const jobId = nonEmptyStr(args.jobId);
           if (!jobId) throw new RpcError(-32602, "jobId must be a non-empty string");
           const job = this.activeJobs.get(jobId);
-          if (!job || job.sessionID !== cap.sessionID) throw new RpcError(-32602, `Code Mode background job not found: ${jobId}`);
+          if (!job || job.sessionID !== cap.sessionID) throw new RpcError(-32602, `Code Mode background job not found: ${jobId} (unknown, expired, already claimed, or from another session)`);
           if (!job.backgrounded) throw new RpcError(-32602, `Code Mode job is still running in the foreground: ${jobId}`);
           job.cancel();
           return this.formatToolResult({ jobId, cancelled: true }, false, getSecrets());
         }
         if (toolName === CODE_MODE_WAIT_TOOL_NAME) {
-          if (!isPlainObject(args)) throw new RpcError(-32602, "tool arguments must be an object");
+          if (!isPlainRecord(args)) throw new RpcError(-32602, "tool arguments must be an object");
           let jobId: string | undefined;
           if (args.jobId !== undefined) {
             jobId = nonEmptyStr(args.jobId);
@@ -2756,7 +2704,7 @@ export class CodeModeHost {
                 this.completedJobs.delete(jobId);
                 return this.formatCompletedJobResult(completed, getSecrets());
               }
-              throw new RpcError(-32602, `Code Mode background job not found: ${jobId}`);
+              throw new RpcError(-32602, `Code Mode background job not found: ${jobId} (unknown, expired, already claimed, or from another session)`);
             }
             if (!job.backgrounded) throw new RpcError(-32602, `Code Mode job is still running in the foreground: ${jobId}`);
           } else {
@@ -2766,11 +2714,17 @@ export class CodeModeHost {
           let completed: CompletedCodeModeJob | undefined;
           try { completed = await this.waitForBackgroundJob(cap, jobId, timeoutMs, abortSignal); }
           catch (error) { return this.formatToolResult(this.buildExecutionErrorPayload(error, getSecrets()), true, getSecrets()); }
-          if (!completed) return this.formatToolResult({ status: "running", timedOut: true, ...(jobId ? { jobId } : {}), activeJobIds: [...this.activeJobs].filter(([, j]) => j.sessionID === cap.sessionID && j.backgrounded).map(([id]) => id), message: "Background Code Mode job is still running. It will notify via <background-result kind=\"codemode\"> when it finishes." }, false, getSecrets());
+          if (!completed) {
+            const activeJobIds = [...this.activeJobs].filter(([, j]) => j.sessionID === cap.sessionID && j.backgrounded).map(([id]) => id);
+            const message = activeJobIds.length === 1
+              ? "Background Code Mode job is still running. It will notify via <background-result kind=\"codemode\"> when it finishes."
+              : "Background Code Mode jobs are still running. They will notify via <background-result kind=\"codemode\"> when they finish.";
+            return this.formatToolResult({ status: "running", timedOut: true, ...(jobId ? { jobId } : {}), activeJobIds, message }, false, getSecrets());
+          }
           return this.formatCompletedJobResult(completed, getSecrets());
         }
         if (toolName !== CODE_MODE_TOOL_NAME) throw new RpcError(-32602, `Unknown tool: ${toolName}`);
-        if (!isPlainObject(args)) throw new RpcError(-32602, "tool arguments must be an object");
+        if (!isPlainRecord(args)) throw new RpcError(-32602, "tool arguments must be an object");
         if (typeof args.code !== "string") throw new RpcError(-32602, "code must be a string");
         let foregroundTimeoutMs = CODE_MODE_TIMEOUT_MS;
         if (args.timeout !== undefined) {

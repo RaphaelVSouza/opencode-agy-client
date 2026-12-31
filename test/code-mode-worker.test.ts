@@ -343,7 +343,7 @@ const fetchValidationCase = gen.oneOf(
     .map((value) => ({ rawUrl: "http://127.0.0.1:9/", init: { headers: { "X-Test": value } }, typeError: true, contains: "must be a string" })),
   gen
     .constantFrom("a\r\nb", "a\nb", "a\rb")
-    .map((value) => ({ rawUrl: "http://127.0.0.1:9/", init: { headers: { "X-Test": value } }, typeError: true, contains: "invalid character" })),
+    .map((value) => ({ rawUrl: "http://127.0.0.1:9/", init: { headers: { "X-Test": value } }, typeError: true, contains: "invalid CR or LF character" })),
   gen.constantFrom("string", 5, null, []).map((headers) => ({ rawUrl: "http://127.0.0.1:9/", init: { headers }, typeError: true, contains: "plain object" })),
   gen
     .constantFrom("http://127.0.0.1:9/", "http://[::1]:9/", "http://10.0.0.1:9/", "https://192.168.1.1/")
@@ -1230,9 +1230,9 @@ describe("glob sortBy none early-stop and sandbox diagnostics", () => {
   test("timer, eval, and Node-global references attach concrete sandbox suggestions", () =>
     withWorkspaceFixture(async (root) => {
       const cases: Array<{ readonly code: string; readonly suggestion: string }> = [
-        { code: "setTimeout(() => {}, 1); return 1;", suggestion: "No timers (setTimeout/setInterval) exist in Code Mode; use tool wait_for/timeout options or return immediately." },
+        { code: "setTimeout(() => {}, 1); return 1;", suggestion: "No timers (setTimeout/setInterval/setImmediate/clearTimeout/clearInterval) exist in Code Mode; use tool timeoutMs options or return immediately." },
         { code: 'return eval("1 + 1");', suggestion: "Dynamic eval/Function is unavailable in Code Mode; run static JS directly." },
-        { code: 'return require("node:fs");', suggestion: "Node globals (require/process/Buffer) are unavailable in Code Mode; use tools.* and standard JS." },
+        { code: 'return require("node:fs");', suggestion: "Node globals (require/process/Buffer) and module imports are unavailable in Code Mode; use tools.* and standard JS." },
       ];
       for (const { code, suggestion } of cases) {
         const err = await runScript(root, code).catch((e: unknown) => e);
@@ -1286,7 +1286,7 @@ describe("code-mode-mcp worker subprocess", () => {
       expect(result.multi.matches[0].before).toEqual(["begin"]);
       expect(result.multi.matches[0].after).toEqual(["end"]);
       expect(typeof result.envErr).toBe("string");
-      expect(result.envErr).toContain("sensitive file");
+      expect(result.envErr).toContain("sensitive path");
       expect(result.envErr).toContain(".env");
       expect(
         worker.messages.some(
@@ -1453,7 +1453,7 @@ describe("code-mode-mcp worker subprocess", () => {
       const done = await nextMessage(worker, "done");
       expect(done.ok).toBe(false);
       expect(typeof done.error).toBe("string");
-      expect(done.error).toContain("exceeded limit");
+      expect(done.error).toContain("exceeded the 4 MB limit");
       expectExit(await worker.exited, 1);
     });
   }, WORKER_TEST_TIMEOUT_MS);
@@ -2105,17 +2105,21 @@ describe("code-mode-mcp polish: search shorthand, read/glob/grep, and warnings",
   );
 
   workerTest(
-    "tools.read lists directories without sensitive entries, pages with next, and adds next for truncated files",
+    "tools.read lists directories without sensitive entries, pages with next, clamps offset 0, and adds next for truncated files",
     [
       'const first = await tools.read({ path: "sub", limit: 2 });',
+      'const firstOffset0 = await tools.read({ path: "sub", offset: 0, limit: 2 });',
+      'const emptyDirOffset0 = await tools.read({ path: "empty-sub", offset: 0, limit: 2 });',
       'const second = await tools.read({ path: "sub", offset: first.next, limit: 2 });',
       'const file = await tools.read({ path: "notes.txt", offset: 1, limit: 2 });',
-      "return { first, second, file };",
+      "return { first, firstOffset0, emptyDirOffset0, second, file };",
     ].join("\n"),
     ({ done }) => {
-      const { first, second, file } = done.output.result;
+      const { first, firstOffset0, emptyDirOffset0, second, file } = done.output.result;
       expect(first.path).toBe("sub");
       expect(first.entries).toEqual(["a.txt", "b.txt"]);
+      expect(firstOffset0).toEqual(first);
+      expect(emptyDirOffset0).toEqual({ path: "empty-sub", entries: [], totalEntries: 0, truncated: false });
       expect(first.totalEntries).toBe(3);
       expect(first.truncated).toBe(true);
       expect(first.next).toBe(3);
@@ -2131,6 +2135,7 @@ describe("code-mode-mcp polish: search shorthand, read/glob/grep, and warnings",
     {
       prepare: (root) => {
         fs.mkdirSync(path.join(root, "sub", "nested"), { recursive: true });
+        fs.mkdirSync(path.join(root, "empty-sub"), { recursive: true });
         writeWorkspaceFile(root, "sub/a.txt", "a");
         writeWorkspaceFile(root, "sub/b.txt", "b");
         writeWorkspaceFile(root, "sub/.env", "SECRET=1");
@@ -3140,6 +3145,7 @@ describe("tools.read index-window slicing parity with split", () => {
         'out.lf = await tools.read({ path: "lf.txt" });',
         'out.lfSlice = await tools.read({ path: "lf.txt", offset: 2, limit: 1 });',
         'out.lfOffset0 = await tools.read({ path: "lf.txt", offset: 0, limit: 2 });',
+        'out.lfOffset05 = await tools.read({ path: "lf.txt", offset: 0.5, limit: 2 });',
         'out.lfPastEof = await tools.read({ path: "lf.txt", offset: 999, limit: 2 });',
         'out.lfNegative = await tools.read({ path: "lf.txt", offset: -2 });',
         'out.limit0 = await tools.read({ path: "lf.txt", limit: 0 });',
@@ -3163,9 +3169,10 @@ describe("tools.read index-window slicing parity with split", () => {
             const rawLines = text.split(/\r?\n/);
             const totalLines = rawLines.length;
             const limit = Math.min(20_000, Math.max(1, Math.floor(rawLimit)));
-            let startOffset = offset, tail = false;
-            if (offset < 0) { startOffset = Math.max(1, totalLines + offset + 1); tail = true; }
-            else if (offset > totalLines && totalLines > 0) { startOffset = Math.max(1, totalLines - limit + 1); tail = true; }
+            const normalizedOffset = offset === 0 ? 1 : offset;
+            let startOffset = normalizedOffset, tail = false;
+            if (normalizedOffset < 0) { startOffset = Math.max(1, totalLines + normalizedOffset + 1); tail = true; }
+            else if (normalizedOffset > totalLines && totalLines > 0) { startOffset = Math.max(1, totalLines - limit + 1); tail = true; }
             const startIdx = startOffset - 1, endIdx = Math.min(totalLines, startIdx + limit);
             const selected = rawLines.slice(startIdx, endIdx);
             const truncated = startIdx + selected.length < totalLines;
@@ -3190,6 +3197,7 @@ describe("tools.read index-window slicing parity with split", () => {
             ["lf", texts["lf.txt"]!, 1, 2_000],
             ["lfSlice", texts["lf.txt"]!, 2, 1],
             ["lfOffset0", texts["lf.txt"]!, 0, 2],
+            ["lfOffset05", texts["lf.txt"]!, 0, 2],
             ["lfPastEof", texts["lf.txt"]!, 999, 2],
             ["lfNegative", texts["lf.txt"]!, -2, 2_000],
             ["limit0", texts["lf.txt"]!, 1, 0],
@@ -3209,6 +3217,7 @@ describe("tools.read index-window slicing parity with split", () => {
             expect(typeof result[key].content).toBe("string");
             expect(result[key].totalLines).toBe(expectedRead(text, offset, limit).totalLines);
           }
+          expect(result.lfOffset05).toEqual(result.lfOffset0);
           expect(result.lineNumbers.content).toBe("2: beta\n3: gamma");
           expect(result.lineNumbers.totalLines).toBe(4);
           expect(result.lineNumbers.truncated).toBe(true);
@@ -3453,7 +3462,7 @@ describe("Code Mode v2 worker DX, fetch, search, and telemetry", () => {
     for (const header of ["Host", "Authorization", "Proxy-Authorization", "Cookie", "Connection", "Content-Length", "Transfer-Encoding", "Upgrade", "TE"]) {
       const headerError = await fetchError("https://example.com", { headers: { [header]: "blocked" } });
       expect(headerError).toBeInstanceOf(TypeError);
-      expect(headerError?.message).toBe(`fetch does not allow the "${header.toLowerCase()}" request header`);
+      expect(headerError?.message).toBe(`fetch does not allow the "${header.toLowerCase()}" request header for security reasons`);
       expect(headerError?.message).toContain(header.toLowerCase());
     }
     const headerValueError = await fetchError("https://example.com", { headers: { "X-Number": 5 } });
@@ -3462,9 +3471,11 @@ describe("Code Mode v2 worker DX, fetch, search, and telemetry", () => {
     expect(redirectError).toBeInstanceOf(TypeError);
     expect(redirectError?.message).toBe("fetch redirect must be 'follow', 'manual', or 'error'");
     const privateError = await fetchError("http://127.0.0.1:9/", undefined);
-    expect(privateError?.message).toContain("blocked a private address");
+    expect(privateError?.message).toContain("fetch blocked a private address");
+    expect(privateError?.message).not.toContain("webfetch");
     const localError = await fetchError("http://localhost:9/", undefined);
-    expect(localError?.message).toContain("blocked a local or private host");
+    expect(localError?.message).toContain("fetch blocked a local or private host");
+    expect(localError?.message).not.toContain("webfetch");
   });
 });
 
@@ -3983,8 +3994,8 @@ describe("external path permissions (OpenCode V2)", () => {
           fs.writeFileSync(swapFile, "benign payload\n", "utf8");
         };
         const targets = [
-          { dir: sshDir, secret: "SSH_SECRET_PAYLOAD", expectedRe: /Refusing to read a sensitive file/ },
-          { dir: awsDir, secret: "AWS_SECRET_PAYLOAD", expectedRe: /outside the approved directory|Refusing to read a sensitive file/ },
+          { dir: sshDir, secret: "SSH_SECRET_PAYLOAD", expectedRe: /Refusing to access a sensitive path/ },
+          { dir: awsDir, secret: "AWS_SECRET_PAYLOAD", expectedRe: /outside the approved directory|Refusing to access a sensitive path/ },
         ];
         try {
           for (const target of targets) {
@@ -4035,7 +4046,7 @@ describe("external path permissions (OpenCode V2)", () => {
                 search: async () => [],
                 call: async () => ({}),
                 checkExternalPath: async () => ({ boundary: sensitiveBoundaryLink }),
-              })).rejects.toThrow("Refusing to read a sensitive file");
+              })).rejects.toThrow("Refusing to access a sensitive path");
             } finally {
               removeLink(safeBoundaryLink);
               removeLink(sensitiveBoundaryLink);
@@ -4083,8 +4094,8 @@ return out;`,
               expect(permissionCalls).toHaveLength(0);
               for (const row of blockedRes.payload.result as Array<{ target: string; read: string; glob: string; grep: string }>) {
                 const expectedSubstr = row.target.endsWith(":ads")
-                  ? "colon or Alternate Data Stream"
-                  : "Refusing to read a sensitive file";
+                  ? "colon or NTFS Alternate Data Stream"
+                  : "Refusing to access a sensitive path";
                 expect(row.read).toContain(expectedSubstr);
                 expect(row.glob).toContain(expectedSubstr);
                 expect(row.grep).toContain(expectedSubstr);
@@ -4357,9 +4368,10 @@ describe("code-mode-mcp Round 1 regressions", () => {
       const newlines: number[] = [];
       for (let pos = text.indexOf("\n"); pos !== -1; pos = text.indexOf("\n", pos + 1)) newlines.push(pos);
       const totalLines = newlines.length + 1;
-      let startOffset = offset, tail = false;
-      if (offset < 0) { startOffset = Math.max(1, totalLines + offset + 1); tail = true; }
-      else if (offset > totalLines && totalLines > 0) { startOffset = Math.max(1, totalLines - limit + 1); tail = true; }
+      const normalizedOffset = offset === 0 ? 1 : offset;
+      let startOffset = normalizedOffset, tail = false;
+      if (normalizedOffset < 0) { startOffset = Math.max(1, totalLines + normalizedOffset + 1); tail = true; }
+      else if (normalizedOffset > totalLines && totalLines > 0) { startOffset = Math.max(1, totalLines - limit + 1); tail = true; }
       const startIdx = startOffset - 1, endIdx = Math.min(totalLines, startIdx + limit);
       const windowed = totalLines > limit + 128;
       const winStart = windowed ? Math.max(0, startIdx - 64) : 0;
@@ -4392,6 +4404,11 @@ describe("code-mode-mcp Round 1 regressions", () => {
       expect(actual.totalLines).toBeGreaterThan(0);
       expect(typeof actual.rawText).toBe("string");
     }
+    const zeroWindow = scanReadLineWindow(crlfLarge, 0, 10);
+    expect(zeroWindow.windowed).toBe(true);
+    expect(zeroWindow.startOffset).toBe(1);
+    expect(zeroWindow.startIdx).toBe(0);
+    expect(zeroWindow.rawText.length).toBeLessThan(crlfLarge.length);
   });
 });
 
@@ -4434,6 +4451,17 @@ describe("namespace-less bare MCP plugin tools", () => {
       expect(done.error).toContain("is an MCP namespace");
     },
     { extra: { mcpServerNames: ["mcp"], bareMcpToolNames: [] }, ok: false },
+  );
+
+  workerTest(
+    "MCP server names take precedence over bare plugin tools on collision",
+    "return await tools.mcp({});",
+    ({ worker, done }) => {
+      expect(typeof done.error).toBe("string");
+      expect(done.error).toContain("is an MCP namespace");
+      expect(worker.messages.some((message) => message.type === "mcp_call")).toBe(false);
+    },
+    { extra: { mcpServerNames: ["mcp"], bareMcpToolNames: ["mcp"] }, ok: false },
   );
 });
 
@@ -4531,10 +4559,10 @@ describe("Bugs 46-48: code-mode fetch, webfetch, cache, BOM, globstar, and surro
     const body = JSON.stringify({ data: "a".repeat(200) });
     await withWebfetchFixture(body, "application/json", async (url, limits) => {
       await expect(webfetchTool({ url, format: "json", maxChars: 100 }, limits)).rejects.toThrow(
-        "webfetch JSON response exceeded 100-char maxChars limit",
+        "webfetch JSON response exceeded the 100-character limit (increase maxChars or use format: \"text\")",
       );
       await expect(webfetchTool({ url, format: "json" }, { ...limits, maxOutputBytes: 120 })).rejects.toThrow(
-        "webfetch JSON response exceeded 120-byte output limit",
+        "webfetch JSON response exceeded the 120-byte output limit (filter or summarize in JS)",
       );
     });
   });
@@ -4771,6 +4799,25 @@ describe("Bugs 32-33: grep window/PEM redaction and htmlToMarkdown nesting", () 
           expect(grep.matches[0].text).toBe("token=[REDACTED]");
         }
         expect(JSON.stringify(result)).not.toContain("LEAKME");
+      },
+    },
+    {
+      name: "keeps long-line grep windows centered on the match after secret scrubbing shrinks the line",
+      files: {
+        "shifted-secret.txt": "token=" + "a".repeat(800) + " " + "x".repeat(1200) + "needle" + "y".repeat(1200) + "\n",
+      },
+      code: [
+        'const line = await tools.grep({ pattern: "needle", path: "shifted-secret.txt" });',
+        'const multi = await tools.grep({ pattern: "needle", path: "shifted-secret.txt", multiline: true });',
+        "return { line, multi };",
+      ].join("\n"),
+      check: (result) => {
+        for (const grep of [result.line, result.multi]) {
+          expect(grep.matches).toHaveLength(1);
+          expect(grep.matches[0].text).toContain("needle");
+          expect(grep.matches[0].text).not.toContain("aaaa");
+          expect(grep.matches[0].text.length).toBeLessThanOrEqual(1006);
+        }
       },
     },
     {

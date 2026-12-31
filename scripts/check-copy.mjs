@@ -8,8 +8,9 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import ts from "typescript";
+import { isMainEntry } from "./lib/walk-src.mjs";
 
 const PRIMARY_COPY_FILES = ["src/tui-helpers.ts", "src/gui-helpers.ts", "src/rune-helpers-entry.ts", "src/tui.tsx", "src/rune/init.js", "src/rune/plugin.toml"];
 const SECONDARY_COPY_FILES = ["src/index.ts", "src/session-status.ts", "src/binary.ts", "src/session-bridge.ts", "src/settings-store.ts"];
@@ -877,8 +878,7 @@ async function main(argv = process.argv.slice(2)) {
 }
 
 export function runCliMain(mainFn, label, metaUrl) {
-  const isMain = process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === metaUrl;
-  if (!isMain) return;
+  if (!isMainEntry(metaUrl)) return;
   mainFn()
     .then((code) => process.exit(code))
     .catch((err) => {

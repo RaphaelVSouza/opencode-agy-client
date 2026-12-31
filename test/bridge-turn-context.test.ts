@@ -912,7 +912,7 @@ describe("native /btw generate support", () => {
       expect(apiErr.statusCode).toBe(400);
       expect(apiErr.isRetryable).toBe(false);
       expect(apiErr.responseBody).toContain("invalid_request_error");
-      expect(apiErr.message).toContain("Stateless and unhooked background requests are not supported");
+      expect(apiErr.message).toBe("Antigravity supports interactive OpenCode sessions and side questions only. Stateless background requests are not supported.");
       expect(apiErr.message).not.toMatch(/tool[_ ]?choice/i);
 
       // SAFETY: test passes minimal OpenCode stream options accepted by doStream.
@@ -2650,7 +2650,7 @@ describe("agy 1.5.31 compatibility", () => {
         };
         const beforeCompact = harness.promptCalls.length;
         const result = await harness.bridge.compactSession(sessionID);
-        expect(result).toEqual({ compacted: false, summary: "", reason: "Previous Antigravity session could not be resumed for native compaction." });
+        expect(result).toEqual({ compacted: false, summary: "", reason: "Could not resume the previous Antigravity session for compaction. Send a message or run /agy-refresh." });
         expect(harness.promptCalls.length).toBe(beforeCompact);
         expect(promptText(harness.promptCalls.slice(beforeCompact))).not.toContain("/compact");
         expect((harness.storage.data.get(historyKey) as any)?.checkpoints?.length).toBeGreaterThan(0);
@@ -4810,7 +4810,7 @@ describe("core turn trim consistency", () => {
         expect(outText).not.toContain(secret);
         expect(outText).toContain("[REDACTED]");
         expect(outText.length).toBe(TOOL_OUTPUT_MAX_CHARS);
-        expect(outText).toMatch(/\n\.\.\.\[truncated \d+ chars by agy-client at 65536 chars\]\.\.\.\n/);
+        expect(outText).toMatch(/\n\.\.\.\[truncated \d+ chars at 65536-char limit\]\.\.\.\n/);
     });
   });
 
@@ -4836,7 +4836,7 @@ describe("core turn trim consistency", () => {
         expect(outText).not.toContain(secret);
         expect(outText).toContain("[REDACTED]");
         expect(outText.length).toBe(TOOL_OUTPUT_MAX_CHARS);
-        expect(outText).toMatch(/\n\.\.\.\[truncated \d+ chars by agy-client at 65536 chars\]\.\.\.\n/);
+        expect(outText).toMatch(/\n\.\.\.\[truncated \d+ chars at 65536-char limit\]\.\.\.\n/);
     });
   });
 
@@ -5165,7 +5165,7 @@ describe("summarized history checkpoint reuse in doStream", () => {
       expect(direct.content).not.toContain(tailSecret);
       expect(direct.content.startsWith("[REDACTED] ")).toBe(true);
       expect(direct.content.endsWith(" [REDACTED]")).toBe(true);
-      expect(direct.content).toMatch(/\n\.\.\.\[truncated \d+ chars by agy-client at 65536 chars\]\.\.\.\n/);
+      expect(direct.content).toMatch(/\n\.\.\.\[truncated \d+ chars at 65536-char limit\]\.\.\.\n/);
       expect(direct.nested).toEqual({ list: [1, true, null, "ok"] });
 
       const asserted = await runPermissionAssertPrompt(directory, {
@@ -5610,7 +5610,7 @@ describe("summarized history checkpoint reuse in doStream", () => {
           return await drainStream(stream);
       };
 
-      const notice = "Antigravity stopped before producing a response.";
+      const notice = "Antigravity stopped before producing a response. Send your message again.";
 
       const emptyCancelled = await runCase({});
       expect(emptyCancelled.find((p) => p.type === "finish")?.finishReason).toEqual({ unified: "stop", raw: "cancelled" });
@@ -7533,7 +7533,7 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
         const emptyStartPart = emptyParts.find((p: any) => p.type === "stream-start");
         expect(emptyRes.counts()).toEqual({ resumeCalls: 2, newSessionCalls: 1 });
         expect(emptyRes.bridge.getAcpSessionId("ses_empty_res")).toBe("acp-fresh-1");
-        expect(emptyStartPart?.warnings).toEqual([{ type: "other", message: "Could not resume the previous Antigravity session. Started a new session." }]);
+        expect(emptyStartPart?.warnings).toEqual([{ type: "other", message: "Could not resume the previous Antigravity session. Started a fresh session with your chat history." }]);
     });
   });
 
@@ -8084,7 +8084,7 @@ process.stdin.on("data", (chunk) => {
       await proc.initialize();
       expect(proc.protocolVersion).toBe(1);
       expect(proc.authMethods).toEqual([{ id: "oauth-personal" }, { id: "gemini-api-key" }]);
-      await expect(proc.authenticate("oauth-business")).rejects.toThrow('ACP auth method "oauth-business" is unavailable');
+      await expect(proc.authenticate("oauth-business")).rejects.toThrow('Sign-in method "oauth-business" is unavailable');
       const ok = await proc.authenticate("oauth-personal");
       expect(ok).toMatchObject({ methodId: "oauth-personal", seenProtocol: 1, authCalls: 1 });
     } finally {
@@ -8326,6 +8326,55 @@ process.stdin.on("data", (chunk) => {
         await bridge2.resumeInterruptedTurns({ settleTimeoutMs: 20, retryDelaysMs: [], jitterMaxMs: 0 });
         expect(syntheticCalls2).toEqual(["ses_h2", "ses_h3"]);
         expect(storage.data.has(key)).toBe(false);
+    });
+  });
+
+  test("resumeInterruptedTurns writes each resumed deletion once and skips writes on location mismatch", async () => {
+    await withTempDir("agy-resume-persist-once-", async (directory) => {
+      const storage = createStorage();
+      const syntheticCalls: string[] = [];
+      const bridge = minimalTrackedBridge(directory, storage, {}, {
+        session: {
+          get: async ({ sessionID }: any) => ({ id: sessionID, model: { providerID: "agy-client", id: "gemini-4-neon" }, location: { directory } }),
+          synthetic: async ({ sessionID }: any) => { syntheticCalls.push(sessionID); },
+          wait: async () => {},
+          context: async () => [],
+        },
+      });
+      // SAFETY: test inspects the private interrupted-turns storage key.
+      const key = (bridge as any).interruptedTurnsStorageKey();
+      await storage.set(key, { savedAt: Date.now(), reason: "reload", sessions: ["ses_w1", "ses_w2"] });
+      const setSpy = spyOn(storage, "set");
+      const removeSpy = spyOn(storage, "remove");
+
+      await bridge.resumeInterruptedTurns({ settleTimeoutMs: 20, retryDelaysMs: [], jitterMaxMs: 0 });
+      expect(syntheticCalls).toEqual(["ses_w1", "ses_w2"]);
+      const keySets = setSpy.mock.calls.filter(([k]) => k === key);
+      expect(keySets).toHaveLength(1);
+      expect((keySets[0]![1] as { sessions?: string[] }).sessions).toEqual(["ses_w2"]);
+      expect(removeSpy.mock.calls.filter(([k]) => k === key)).toHaveLength(1);
+      expect(storage.data.has(key)).toBe(false);
+      setSpy.mockRestore();
+      removeSpy.mockRestore();
+
+      const legacyKey = "opencode-agy-client:interrupted-turns";
+      await storage.set(legacyKey, { savedAt: Date.now(), reason: "reload", sessions: ["ses_m1", "ses_m2"] });
+      const mismatchSetSpy = spyOn(storage, "set");
+      const mismatchRemoveSpy = spyOn(storage, "remove");
+
+      // SAFETY: test exercises legacy interrupted-turn claims through the private helper.
+      await (bridge as any).resumeInterruptedTurnsFrom(legacyKey, {
+        settleTimeoutMs: 20,
+        retryDelaysMs: [],
+        jitterMaxMs: 0,
+        claimLocationKey: path.join(directory, "other-location"),
+      });
+      expect(syntheticCalls).toEqual(["ses_w1", "ses_w2"]);
+      expect(mismatchSetSpy).not.toHaveBeenCalled();
+      expect(mismatchRemoveSpy).not.toHaveBeenCalled();
+      expect((await storage.get(legacyKey) as { sessions?: string[] } | undefined)?.sessions).toEqual(["ses_m1", "ses_m2"]);
+      mismatchSetSpy.mockRestore();
+      mismatchRemoveSpy.mockRestore();
     });
   });
 });
@@ -8794,7 +8843,7 @@ describe("cancellation hardening regressions", () => {
         timeoutCompact = true;
         const timedOut = await bridge.compactSession(sid);
         expect(timedOut.compacted).toBe(false);
-        expect(timedOut.reason).toBe("Antigravity /compact timed out");
+        expect(timedOut.reason).toBe("Antigravity compaction timed out. Try again or run /agy-refresh.");
         expect(cancelCalls).toBe(1);
         expect(failSpy).not.toHaveBeenCalled();
 
@@ -8805,7 +8854,7 @@ describe("cancellation hardening regressions", () => {
         };
         const aborted = await bridge.compactSession(sid);
         expect(aborted.compacted).toBe(false);
-        expect(aborted.reason).toBe("Antigravity /compact aborted");
+        expect(aborted.reason).toBe("Antigravity compaction was cancelled.");
         expect(cancelCalls).toBe(2);
         expect(disposeCalls).toBe(1);
         const s = (bridge as unknown as { sessions: Map<string, { proc?: unknown; acpSessionId?: string }> }).sessions.get(sid);
@@ -8829,6 +8878,166 @@ describe("cancellation hardening regressions", () => {
         expect(bridge.getActiveCooldowns()).toEqual([]);
         ensureSpy.mockRestore();
         failSpy.mockRestore();
+    });
+  });
+
+  test("handleInterrupt and disposeSessionProcess cancel in-flight compactSession and restore state", async () => {
+    type InspectSession = {
+      proc?: unknown;
+      acpSessionId?: string;
+      authIdentity?: string;
+      compactAbort?: AbortController;
+      sessionOpLock?: Promise<void>;
+      lastContextUsed?: number;
+    };
+    const getSession = (bridge: AgySessionBridge, sid: string): InspectSession | undefined =>
+      (bridge as unknown as { sessions: Map<string, InspectSession> }).sessions.get(sid);
+
+    const runCompactInterruptScenario = async (
+      prefix: string,
+      interrupt: (bridge: AgySessionBridge, sid: string) => Promise<void>,
+      expectCancelCall: boolean,
+    ) => {
+      await withTempDir(prefix, async (directory) => {
+        const harness = createLifecycleHarness(directory);
+        let cancelCalls = 0;
+        let disposeCalls = 0;
+        let onCompactStart: (() => void) | undefined;
+        const bridge = harness.makeBridge({
+          cancelSettleTimeoutMs: 25,
+          createProc: (procOptions: { readonly onUpdate?: (sid: string, u: unknown) => void; readonly onExit?: (code: number | null, sig: NodeJS.Signals | null, tail: string) => void }) => {
+            const p = makeFakeAcpProc({
+              disposed: false,
+              initialize: async () => ({ agentInfo: { version: "1.6.0" } }),
+              newSession: async () => ({ sessionId: "acp-compact-int", models: { currentModelId: "gemini-4-neon" } }),
+              resumeSession: async (id: string) => ({ sessionId: id, models: { currentModelId: "gemini-4-neon" } }),
+              prompt: async (_sid: string, blocks?: ReadonlyArray<{ readonly text?: string }>) => {
+                if (blocks?.[0]?.text === "/compact") {
+                  onCompactStart?.();
+                  return new Promise<never>(() => {});
+                }
+                procOptions.onUpdate?.("acp-compact-int", {
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: "ok" },
+                });
+                return { stopReason: "end_turn" };
+              },
+              notifyCancel: () => { cancelCalls += 1; },
+              dispose: async () => {
+                disposeCalls += 1;
+                p.disposed = true;
+                p.isClosed = true;
+                procOptions.onExit?.(0, null, "");
+              },
+            });
+            return p;
+          },
+        });
+        const failSpy = spyOn(bridge as unknown as { recordUpstreamFailure: (...args: unknown[]) => void }, "recordUpstreamFailure");
+        const sid = "ses_compact_int";
+        expect((await runLifecycleTurn(bridge, sid, "warm")).rawFinish).toBe("end_turn");
+        const before = getSession(bridge, sid)!;
+        before.lastContextUsed = 1234;
+        onCompactStart = () => {
+          queueMicrotask(() => { void interrupt(bridge, sid); });
+        };
+        const res = await bridge.compactSession(sid);
+        expect(res.compacted).toBe(false);
+        expect(res.reason).toBe("Antigravity compaction was cancelled.");
+        if (expectCancelCall) expect(cancelCalls).toBe(1);
+        expect(disposeCalls).toBe(1);
+        const after = getSession(bridge, sid);
+        expect(after?.proc).toBeUndefined();
+        expect(after?.acpSessionId).toBeUndefined();
+        expect(after?.compactAbort).toBeUndefined();
+        expect(after?.sessionOpLock).toBeUndefined();
+        expect(after?.lastContextUsed).toBe(1234);
+        expect(failSpy).not.toHaveBeenCalled();
+        failSpy.mockRestore();
+      });
+    };
+
+    await runCompactInterruptScenario("agy-compact-int-user-", (bridge, sid) => bridge.handleInterrupt(sid, "Interrupted by user"), true);
+    await runCompactInterruptScenario("agy-compact-int-timeout-", (bridge, sid) => bridge.handleInterrupt(sid, "Interrupted (timeout)"), true);
+    await runCompactInterruptScenario("agy-compact-int-dispose-", (bridge, sid) => bridge.disposeSessionProcess(sid), false);
+
+    await withTempDir("agy-compact-int-ensure-", async (directory) => {
+      const harness = createLifecycleHarness(directory);
+      let promptCalls = 0;
+      const sid = "ses_compact_int_ensure";
+      const bridge = harness.makeBridge({
+        createProc: (procOptions: { readonly onExit?: (code: number | null, sig: NodeJS.Signals | null, tail: string) => void }) => {
+          const p = makeFakeAcpProc({
+            disposed: false,
+            initialize: async () => {
+              queueMicrotask(() => { void bridge.handleInterrupt(sid, "Interrupted by user"); });
+              return new Promise<never>(() => {});
+            },
+            newSession: async () => ({ sessionId: "acp-unused", models: { currentModelId: "gemini-4-neon" } }),
+            resumeSession: async (id: string) => ({ sessionId: id, models: { currentModelId: "gemini-4-neon" } }),
+            prompt: async () => {
+              promptCalls += 1;
+              return { stopReason: "end_turn" };
+            },
+            dispose: async () => {
+              p.disposed = true;
+              p.isClosed = true;
+              procOptions.onExit?.(0, null, "");
+            },
+          });
+          return p;
+        },
+      });
+      const failSpy = spyOn(bridge as unknown as { recordUpstreamFailure: (...args: unknown[]) => void }, "recordUpstreamFailure");
+      harness.storage.data.set(`opencode-agy-client:session:${sid}`, "acp-stored-ensure");
+      const s = (bridge as unknown as { getOrCreateSession: (id: string) => InspectSession }).getOrCreateSession(sid);
+      s.lastContextUsed = 4321;
+      const res = await bridge.compactSession(sid);
+      expect(res.compacted).toBe(false);
+      expect(res.reason).toBe("Antigravity compaction was cancelled.");
+      expect(promptCalls).toBe(0);
+      expect(s.compactAbort).toBeUndefined();
+      expect(s.sessionOpLock).toBeUndefined();
+      expect(s.lastContextUsed).toBe(4321);
+      expect(failSpy).not.toHaveBeenCalled();
+      failSpy.mockRestore();
+    });
+
+    await withTempDir("agy-compact-stale-proc-", async (directory) => {
+      const harness = createLifecycleHarness(directory);
+      const bridge = harness.makeBridge({
+        createProc: (procOptions: { readonly onUpdate?: (sid: string, u: unknown) => void; readonly onExit?: (code: number | null, sig: NodeJS.Signals | null, tail: string) => void }) => {
+          const p = makeFakeAcpProc({
+            disposed: false,
+            initialize: async () => ({ agentInfo: { version: "1.6.0" } }),
+            newSession: async () => ({ sessionId: "acp-stale-compact", models: { currentModelId: "gemini-4-neon" } }),
+            resumeSession: async (id: string) => ({ sessionId: id, models: { currentModelId: "gemini-4-neon" } }),
+            prompt: async (_sid: string, blocks?: ReadonlyArray<{ readonly text?: string }>) => {
+              const text = blocks?.[0]?.text === "/compact" ? "Compacted summary" : "ok";
+              procOptions.onUpdate?.("acp-stale-compact", {
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text },
+              });
+              return { stopReason: "end_turn" };
+            },
+            dispose: async () => {
+              p.disposed = true;
+              p.isClosed = true;
+              procOptions.onExit?.(0, null, "");
+            },
+          });
+          return p;
+        },
+      });
+      const sid = "ses_compact_stale_proc";
+      expect((await runLifecycleTurn(bridge, sid, "warm")).rawFinish).toBe("end_turn");
+      const s = getSession(bridge, sid)!;
+      s.authIdentity = "stale-auth-identity";
+      const res = await bridge.compactSession(sid);
+      expect(res.compacted).toBe(true);
+      expect(res.summary).toBe("Compacted summary");
+      expect(s.compactAbort).toBeUndefined();
+      expect(s.sessionOpLock).toBeUndefined();
     });
   });
 
@@ -9004,7 +9213,7 @@ describe("session bridge regression fixes (#5 #20 #21)", () => {
           } else {
             const internal = bridge as unknown as { disposed: boolean; disposeAbort: AbortController };
             internal.disposed = true;
-            internal.disposeAbort.abort(new Error("opencode-agy-client plugin was disposed"));
+            internal.disposeAbort.abort(new Error("Antigravity plugin was disposed."));
           }
           const summary = await draining;
           expect(summary.error).toBeUndefined();
@@ -10387,6 +10596,124 @@ describe("Issue #9 fresh handoff byte budget, revival, compaction checkpoint, an
       const compactBlocks = harness.promptCalls[1].blocks;
       expect(compactBlocks.some((b: any) => typeof b?.text === "string" && b.text.includes("BTW-COMPACT-CANARY-99"))).toBe(true);
       expect(String(compactBlocks[compactBlocks.length - 1]?.text ?? "")).toContain("Quick side question");
+    });
+  });
+});
+
+describe("session bridge performance dedupe regressions", () => {
+  test("concurrent resolveAuth cache-miss calls share one single-flight connection lookup", async () => {
+    await withTempDir("agy-perf-auth-singleflight-", async (directory) => {
+      const gate = makeGate("auth-active");
+      let activeCalls = 0;
+      let resolveCalls = 0;
+      const bridge = minimalTrackedBridge(directory, createStorage(), {}, {
+        integration: {
+          connection: {
+            active: async () => {
+              activeCalls += 1;
+              gate.markEntered();
+              await gate.releasePromise;
+              return { id: "conn_singleflight", label: "Shared" };
+            },
+            resolve: async () => {
+              resolveCalls += 1;
+              return { credential: { type: "external", methodID: "oauth-personal" } };
+            },
+          },
+        },
+      });
+      const first = bridge.resolveAuth();
+      await gate.enteredPromise;
+      const second = bridge.resolveAuth();
+      expect(activeCalls).toBe(1);
+      gate.release();
+      const [a, b] = await Promise.all([first, second]);
+      expect(resolveCalls).toBe(1);
+      expect(a.identity).toBe(b.identity);
+      expect(a.method).toBe("oauth-personal");
+    });
+  });
+
+  test("runDefaultCatalogAndHealthProbe reuses a matching parked warm proc instead of spawning a second process", async () => {
+    await withHarness("agy-perf-probe-warm-reuse-", (directory) => createBridgeHarness(directory), async (_directory, harness) => {
+      // SAFETY: test instruments private proc factory and warm-slot state for probe reuse verification.
+      const anyBridge = harness.bridge as any;
+      const originalCreate = anyBridge.createProcFn.bind(anyBridge);
+      const procs: any[] = [];
+      let initCalls = 0;
+      anyBridge.createProcFn = (opts: any) => {
+        const proc = originalCreate(opts);
+        procs.push(proc);
+        const origInit = proc.initialize.bind(proc);
+        proc.initialize = async (...args: any[]) => { initCalls += 1; return origInit(...args); };
+        return proc;
+      };
+      anyBridge.bridgeOptions = {
+        ...(anyBridge.bridgeOptions ?? {}),
+        resolveBinaryDiagnostic: () => ({ path: "C:\\tools\\agy.exe", error: null }),
+      };
+      anyBridge.cachedBinaryDiagnostic = undefined;
+      anyBridge.binaryDiagnosticPromise = undefined;
+
+      expect(await harness.bridge.probeCatalogAndHealth({ force: true })).toEqual({ status: "ok" });
+      expect(procs).toHaveLength(1);
+      expect(initCalls).toBe(1);
+      expect(anyBridge.warmProc?.proc).toBe(procs[0]);
+
+      expect(await harness.bridge.probeCatalogAndHealth({ force: true })).toEqual({ status: "ok" });
+      expect(procs).toHaveLength(1);
+      expect(initCalls).toBe(1);
+      expect(anyBridge.warmProc?.proc).toBe(procs[0]);
+    });
+  });
+
+  test("claimWarmProc returns undefined without calling fs.promises.realpath when the warm slot is empty", async () => {
+    await withTempDir("agy-perf-claim-empty-warm-", async (directory) => {
+      const bridge = minimalTrackedBridge(directory, createStorage());
+      const realpathSpy = spyOn(fs.promises, "realpath");
+      try {
+        // SAFETY: test invokes private warm-proc claim path to verify the empty-slot fast return.
+        const claimed = await (bridge as any).claimWarmProc({ identity: "opt:test", source: "option" }, directory, "C:\\tools\\agy.exe");
+        expect(claimed).toBeUndefined();
+        expect(realpathSpy).not.toHaveBeenCalled();
+      } finally {
+        realpathSpy.mockRestore();
+      }
+    });
+  });
+
+  test("recordModelContextLimit resolves variant acpModelId via the base-id index and updates context limit", async () => {
+    await withTempDir("agy-context-limit-variant-", async (directory) => {
+      const bridge = minimalTrackedBridge(directory, createStorage());
+      const catalog = buildModelCatalog({
+        models: { currentModelId: "gemini-4-neon-high", availableModels: ["low", "high"].map((level) => ({ modelId: `gemini-4-neon-${level}`, name: "gemini-4-neon" })) },
+        configOptions: [
+          { id: "model", currentValue: "gemini-4-neon", options: [{ value: "gemini-4-neon", name: "gemini-4-neon" }] },
+          { id: "thought_level", currentValue: "high", options: ["low", "high"].map((value) => ({ value, name: value })) },
+        ],
+      });
+      // SAFETY: test drives private catalog index and context-limit map directly.
+      const anyBridge = bridge as any;
+      anyBridge.replaceCatalog(catalog);
+      anyBridge.recordModelContextLimit("gemini-4-neon-high", 1_000_000);
+      expect([anyBridge.contextLimitsByModel.get("gemini-4-neon"), bridge.getModels().find((m) => m.id === "gemini-4-neon")?.contextLimit]).toEqual([1_000_000, 1_000_000]);
+    });
+  });
+
+  test("invalidateManualSkillsCache forces a fresh skill.list query on the next session check", async () => {
+    await withTempDir("agy-manual-skills-reinvalidate-", async (root) => {
+      let calls = 0;
+      const bridge = minimalTrackedBridge(root, createStorage(), { skills: true }, {
+        skill: { list: async () => (++calls, { data: [{ id: "manual-only", description: "Manual skill", autoinvoke: false, path: path.join(root, "SKILL.md") }] }) },
+      });
+      // SAFETY: test exercises the private manual-skills cache check directly.
+      const anyBridge = bridge as any;
+      expect(await anyBridge.hasManualOpenCodeSkillsCached(root)).toBe(true);
+      expect(await anyBridge.hasManualOpenCodeSkillsCached(root)).toBe(true);
+      expect(calls).toBe(1);
+      bridge.invalidateManualSkillsCache();
+      expect(await anyBridge.hasManualOpenCodeSkillsCached(root)).toBe(true);
+      expect(calls).toBe(2);
     });
   });
 });

@@ -39,6 +39,15 @@ export function createReloadTestStorage(options?: {
   };
 }
 
+const DISABLED_BRIDGE_OPTIONS = { disableHandover: true, codeMode: { enabled: false }, skills: false, worktrees: false };
+
+function createBridgeOptions(overrides: Record<string, unknown> = {}) {
+  return {
+    ...DISABLED_BRIDGE_OPTIONS,
+    ...overrides,
+  } as unknown as ConstructorParameters<typeof AgySessionBridge>[2];
+}
+
 export function createReloadTestBridge(options: {
   readonly directory: string;
   readonly storage: ReloadTestStorage;
@@ -53,14 +62,14 @@ export function createReloadTestBridge(options: {
     provider: { reload: async () => {} },
     session: options.session,
   } as any;
-  return new AgySessionBridge(ctx, options.directory, {
-    disableHandover: true,
-    codeMode: { enabled: false },
-    skills: false,
-    worktrees: false,
-    ...(options.resolveSessionProviderID ? { resolveSessionProviderID: options.resolveSessionProviderID } : {}),
-    ...(options.deferredShutdownCloseMs !== undefined ? { deferredShutdownCloseMs: options.deferredShutdownCloseMs } : {}),
-  } as any);
+  return new AgySessionBridge(
+    ctx,
+    options.directory,
+    createBridgeOptions({
+      ...(options.resolveSessionProviderID ? { resolveSessionProviderID: options.resolveSessionProviderID } : {}),
+      ...(options.deferredShutdownCloseMs !== undefined ? { deferredShutdownCloseMs: options.deferredShutdownCloseMs } : {}),
+    }),
+  );
 }
 
 /**
@@ -213,11 +222,8 @@ export function createFakeAcpCapabilities() {
   };
 }
 
-export function makeFakeAcpProc(overrides: Record<string, any> = {}) {
-  const proc: Record<string, any> = {
-    isClosed: false,
-    agentVersion: "1.6.0",
-    ...createFakeAcpCapabilities(),
+function createSharedAcpProcMethods() {
+  return {
     initialize: async () => ({ agentInfo: { version: "1.6.0" } }),
     authenticateIfConfigured: async () => false,
     withAuthRetry: async <T,>(fn: () => Promise<T>) => await fn(),
@@ -227,6 +233,15 @@ export function makeFakeAcpProc(overrides: Record<string, any> = {}) {
     closeSession: async () => {},
     rebindHandlers: () => {},
     setMcpServers: () => {},
+  };
+}
+
+export function makeFakeAcpProc(overrides: Record<string, any> = {}) {
+  const proc: Record<string, any> = {
+    isClosed: false,
+    agentVersion: "1.6.0",
+    ...createFakeAcpCapabilities(),
+    ...createSharedAcpProcMethods(),
     dispose: async () => { proc.isClosed = true; },
     ...overrides,
   };
@@ -247,8 +262,6 @@ export function makeTestActiveTurn(overrides: Record<string, unknown> = {}) {
     ...overrides,
   };
 }
-
-const DISABLED_BRIDGE_OPTIONS = { disableHandover: true, codeMode: { enabled: false }, skills: false, worktrees: false };
 
 function createHarnessBridge(
   directory: string,
@@ -272,10 +285,7 @@ function createHarnessBridge(
     ...(options.integration ? { integration: options.integration } : {}),
     ...(options.ctx ?? {}),
   } as unknown as BridgeContext;
-  return new AgySessionBridge(ctx, directory, {
-    ...DISABLED_BRIDGE_OPTIONS,
-    ...(options.bridgeOptions ?? {}),
-  } as unknown as ConstructorParameters<typeof AgySessionBridge>[2]);
+  return new AgySessionBridge(ctx, directory, createBridgeOptions(options.bridgeOptions));
 }
 
 export async function withBridgeHarness<T>(
@@ -324,12 +334,7 @@ export function fakeAcpProcFactory(options: FakeAcpProcFactoryOptions = {}) {
   let seq = 0;
   const createProc = (procOptions: Record<string, any> = {}) => {
     const index = ++seq;
-    const handlers = {
-      onUpdate: procOptions.onUpdate,
-      onPermissionRequest: procOptions.onPermissionRequest,
-      onElicitationRequest: procOptions.onElicitationRequest,
-      onExit: procOptions.onExit,
-    };
+    const handlers = createFakeAcpHandlers(procOptions);
     const modelId = options.modelId ?? "gemini-4-neon";
     const context: FakeAcpProcFactoryContext = { index, procOptions, handlers };
     const custom = typeof options.overrides === "function" ? options.overrides(context) : options.overrides ?? {};
@@ -366,15 +371,7 @@ export function makeStubAcpProc(overrides: Record<string, any> = {}) {
     alive: true,
     isClosed: false,
     supportsCloseSession: () => false,
-    initialize: async () => ({ agentInfo: { version: "1.6.0" } }),
-    authenticateIfConfigured: async () => false,
-    withAuthRetry: async <T,>(fn: () => Promise<T>) => await fn(),
-    setModel: async () => ({}),
-    setConfigOption: async () => ({ configOptions: [] }),
-    notifyCancel: () => {},
-    closeSession: async () => {},
-    rebindHandlers: () => {},
-    setMcpServers: () => {},
+    ...createSharedAcpProcMethods(),
     stop: async () => {},
     dispose: async () => {
       proc.isClosed = true;

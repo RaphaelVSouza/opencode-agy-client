@@ -20,6 +20,7 @@ interface App {
   readonly staleTokens: Map<SessionID, string[]>;
   readonly revokedSessions: Set<SessionID>;
   readonly revokeEpochs: Map<SessionID, number>;
+  readonly issueEpochs: Map<SessionID, number>;
   readonly heldRpcs: Map<number, HeldRpc>;
   readonly heldReady: Map<number, () => void>;
   holdSeq: number;
@@ -112,7 +113,10 @@ type Reply =
       readonly targetAborted: boolean;
       readonly siblingAborted: boolean;
       readonly cancelStatus: number | "err" | null;
+      readonly capActiveImmediatelyAfter: boolean;
+      readonly targetTokenStillActive: boolean;
       readonly capActiveAfter: boolean;
+      readonly issueUnchanged: boolean;
       readonly disposedDuringCall: boolean;
       readonly siblingUnchanged: boolean;
     }
@@ -288,6 +292,7 @@ const mcpHttpHost = host<App, Act, Reply, Snap>({
       staleTokens: new Map(),
       revokedSessions: new Set(),
       revokeEpochs: new Map(),
+      issueEpochs: new Map(),
       heldRpcs: new Map(),
       heldReady: new Map(),
       holdSeq: 0,
@@ -322,7 +327,11 @@ const mcpHttpHost = host<App, Act, Reply, Snap>({
             onBeforeRotate: async () => {
               await runTrackedRotation(app, a.sid, () => new Promise<void>((resolve) => setTimeout(resolve, 2)));
             },
-            create: (base) => base,
+            create: (base) => {
+              app.issueEpochs.set(a.sid, (app.issueEpochs.get(a.sid) ?? 0) + 1);
+              app.revokedSessions.delete(a.sid);
+              return base;
+            },
           }).then((cap) => cap.token, () => null),
         ),
       );
@@ -333,8 +342,8 @@ const mcpHttpHost = host<App, Act, Reply, Snap>({
         const current = app.server.capabilities.get(a.sid);
         if (current) {
           try { app.lastIssued.set(a.sid, { url: app.server.urlForSession(a.sid), token: current.token }); } catch {}
+          app.revokedSessions.delete(a.sid);
         }
-        app.revokedSessions.delete(a.sid);
       }
       return { op: "concurrentRotate", sid: a.sid, allOk: tokens.length === results.length, distinctTokens, disposedDuringCall: disposedNow };
     }
@@ -351,7 +360,11 @@ const mcpHttpHost = host<App, Act, Reply, Snap>({
                 await runTrackedRotation(app, a.sid, () => new Promise<void>((resolve) => setImmediate(resolve)));
               }
             : undefined,
-          create: (base) => base,
+          create: (base) => {
+            app.issueEpochs.set(a.sid, (app.issueEpochs.get(a.sid) ?? 0) + 1);
+            app.revokedSessions.delete(a.sid);
+            return base;
+          },
         });
         const disposedAfter = app.server.disposed;
         if (!issued) {
@@ -381,7 +394,7 @@ const mcpHttpHost = host<App, Act, Reply, Snap>({
           if (oldTokenStatus === 401) app.sawStale401 = true;
         }
         app.lastIssued.set(a.sid, { url: issued.url, token });
-        app.revokedSessions.delete(a.sid);
+        if (app.server.capabilities.has(a.sid)) app.revokedSessions.delete(a.sid);
         return {
           op: "register",
           sid: a.sid,
@@ -422,15 +435,18 @@ const mcpHttpHost = host<App, Act, Reply, Snap>({
           targetAborted: false,
           siblingAborted: false,
           cancelStatus: null,
+          capActiveImmediatelyAfter: app.server.capabilities.has(a.sid),
+          targetTokenStillActive: false,
           capActiveAfter: app.server.capabilities.has(a.sid),
+          issueUnchanged: false,
           disposedDuringCall: app.server.disposed,
           siblingUnchanged: false,
         };
       }
-      const targetId: string | number = a.idKind === "num" ? 1 : "1";
-      const siblingId: string | number = a.mode === "notify" ? (a.idKind === "num" ? "1" : 1) : 1;
       const targetKey = ++app.holdSeq;
       const siblingKey = ++app.holdSeq;
+      const targetId: string | number = a.idKind === "num" ? targetKey : String(targetKey);
+      const siblingId: string | number = a.mode === "notify" ? (a.idKind === "num" ? String(targetKey) : targetKey) : targetKey;
       const siblingEpochBefore = app.revokeEpochs.get(siblingSid) ?? 0;
       const targetStartedP = new Promise<void>((resolve) => app.heldReady.set(targetKey, resolve));
       const siblingStartedP = new Promise<void>((resolve) => app.heldReady.set(siblingKey, resolve));
@@ -446,6 +462,8 @@ const mcpHttpHost = host<App, Act, Reply, Snap>({
       await Promise.race([siblingStartedP, siblingFetch]);
       const targetHeld = app.heldRpcs.get(targetKey);
       const siblingHeld = app.heldRpcs.get(siblingKey);
+      const issueEpochBefore = app.issueEpochs.get(a.sid) ?? 0;
+      let capActiveImmediatelyAfter = app.server.capabilities.has(a.sid);
       let cancelStatus: number | "err" | null = null;
       if (targetHeld) {
         if (a.mode === "notify") {
@@ -462,7 +480,6 @@ const mcpHttpHost = host<App, Act, Reply, Snap>({
           }
         } else if (a.mode === "delete") {
           app.revokeEpochs.set(a.sid, (app.revokeEpochs.get(a.sid) ?? 0) + 1);
-          app.revokedSessions.add(a.sid);
           try {
             const res = await fetch(targetInfo.url, {
               method: "DELETE",
@@ -473,9 +490,16 @@ const mcpHttpHost = host<App, Act, Reply, Snap>({
           } catch {
             cancelStatus = "err";
           }
+          if (
+            cancelStatus === 200 &&
+            ((app.issueEpochs.get(a.sid) ?? 0) === issueEpochBefore || !app.server.capabilities.has(a.sid))
+          ) {
+            app.revokedSessions.add(a.sid);
+          }
         } else {
           app.revokeEpochs.set(a.sid, (app.revokeEpochs.get(a.sid) ?? 0) + 1);
           revokeSessionCapability(app.server, a.sid);
+          capActiveImmediatelyAfter = app.server.capabilities.has(a.sid);
           app.revokedSessions.add(a.sid);
         }
       }
@@ -497,6 +521,7 @@ const mcpHttpHost = host<App, Act, Reply, Snap>({
         if (a.mode === "delete" && cancelStatus === 200 && targetAborted && !siblingAborted) app.sawCancelDelete200 = true;
         if (a.mode === "revoke" && targetAborted && !siblingAborted) app.sawCancelRevokeAborted = true;
       }
+      const currentCap = app.server.capabilities.get(a.sid);
       return {
         op: "inFlightCancel",
         sid: a.sid,
@@ -506,7 +531,10 @@ const mcpHttpHost = host<App, Act, Reply, Snap>({
         targetAborted,
         siblingAborted,
         cancelStatus,
-        capActiveAfter: app.server.capabilities.has(a.sid),
+        capActiveImmediatelyAfter,
+        targetTokenStillActive: currentCap?.token === targetInfo.token,
+        capActiveAfter: currentCap !== undefined,
+        issueUnchanged: (app.issueEpochs.get(a.sid) ?? 0) === issueEpochBefore,
         disposedDuringCall: disposedBefore || disposedAfter,
         siblingUnchanged,
       };
@@ -658,11 +686,30 @@ export default test<Act, Record<string, never>, { mcpHttp: typeof mcpHttpHost }>
       if (reply.targetStarted && !reply.disposedDuringCall) {
         if (reply.mode === "revoke") {
           assert(reply.targetAborted, "revoke-aborts-in-flight", `revoke(${reply.sid}) did not abort matching in-flight request`);
-          assert(!reply.capActiveAfter, "revoke-removes-capability", `revoke(${reply.sid}) left the capability registered`);
+          assert(
+            !reply.capActiveImmediatelyAfter,
+            "revoke-removes-capability",
+            `revoke(${reply.sid}) left the capability registered immediately after revocation`,
+          );
+          assert(
+            !reply.targetTokenStillActive,
+            "revoke-removes-target-token",
+            `revoke(${reply.sid}) left the revoked token active`,
+          );
+          if (reply.issueUnchanged) {
+            assert(!reply.capActiveAfter, "revoke-capability-not-reinstated", `revoke(${reply.sid}) left the capability registered`);
+          }
         }
         if (reply.mode === "delete" && reply.cancelStatus === 200) {
           assert(reply.targetAborted, "delete-aborts-in-flight", `DELETE(${reply.sid}) did not abort matching in-flight request`);
-          assert(!reply.capActiveAfter, "delete-removes-capability", `DELETE(${reply.sid}) left the capability registered`);
+          assert(
+            !reply.targetTokenStillActive,
+            "delete-removes-target-token",
+            `DELETE(${reply.sid}) left the deleted token active`,
+          );
+          if (reply.issueUnchanged) {
+            assert(!reply.capActiveAfter, "delete-removes-capability", `DELETE(${reply.sid}) left the capability registered`);
+          }
         }
         if (reply.mode === "notify" && reply.cancelStatus === 202) {
           assert(reply.targetAborted, "notify-aborts-matching-id", `notifications/cancelled(${reply.sid}) did not abort matching request`);

@@ -4,12 +4,17 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { AUTH_METHODS } from "./rpc.js";
+import { QUOTA_BRIDGE_TOKEN_ENV } from "./rpc-events.js";
 import { scrubSecrets as scrubSecretsImpl } from "./security.mjs";
 import { setBoundedMapEntry } from "./mcp-http.js";
 
 export class AgyNotFoundError extends Error {
   constructor(binary: string) {
-    super(`Antigravity CLI ("${binary}") was not found. Install it, sign in with "agy", and add "agy" to PATH, set AGY_BIN, or run "opencode service set env AGY_BIN <path>".`);
+    super(
+      binary === "agy"
+        ? 'Antigravity CLI ("agy") was not found. Install "agy" and add it to PATH (or set AGY_BIN, or run "opencode service set env AGY_BIN <path>"), then sign in with "agy".'
+        : `Antigravity CLI ("${binary}") was not found. Update AGY_BIN to a valid "agy" executable path, or unset AGY_BIN and add "agy" to PATH.`,
+    );
     this.name = "AgyNotFoundError";
   }
 }
@@ -114,25 +119,22 @@ function checkFreshBinaryCache(cacheKey: string): AgyBinaryDiagnostic | undefine
 
 const invalidOverrideDiagnostic = (override: string): AgyBinaryDiagnostic => ({
   path: null,
-  error: `AGY_BIN is not an executable file: ${override}. Set AGY_BIN to the agy program path or remove it.`,
+  error: `AGY_BIN is not an executable file: ${override || "(empty)"}. Set AGY_BIN to the "agy" executable path or unset it.`,
 });
 const shimDiagnostic = (shimPath: string): AgyBinaryDiagnostic => ({
   path: null,
   error: `Found an agy shim at ${shimPath}, but Antigravity requires the native agy.exe file. Add agy.exe to PATH or set AGY_BIN to it.`,
 });
-const binaryErrorDiagnostic = (err: unknown): AgyBinaryDiagnostic => ({ path: null, error: err instanceof Error ? err.message : String(err) });
+const binaryErrorDiagnostic = (err: unknown): AgyBinaryDiagnostic => ({ path: null, error: scrubSecrets(err instanceof Error ? err.message : String(err)) });
+
+const pathDirs = (env: NodeJS.ProcessEnv): string[] => (env.PATH ?? env.Path ?? "").split(path.delimiter).map((e) => e.trim().replace(/^"(.*)"$/, "$1")).filter(Boolean);
 
 function windowsPathDirs(env: NodeJS.ProcessEnv): string[] {
-  const dirs: string[] = [];
-  const seenDirs = new Set<string>();
-  for (const dirEntry of (env.PATH ?? env.Path ?? "").split(path.delimiter)) {
-    const dir = dirEntry.trim().replace(/^"(.*)"$/, "$1");
-    if (!dir) continue;
-    const normalized = path.normalize(dir);
-    const dedupKey = (normalized.replace(/[\\/]+$/, "") || normalized).toLowerCase();
+  const dirs: string[] = [], seenDirs = new Set<string>();
+  for (const dir of pathDirs(env)) {
+    const normalized = path.normalize(dir), dedupKey = (normalized.replace(/[\\/]+$/, "") || normalized).toLowerCase();
     if (seenDirs.has(dedupKey)) continue;
-    seenDirs.add(dedupKey);
-    dirs.push(dir);
+    seenDirs.add(dedupKey); dirs.push(dir);
   }
   return dirs;
 }
@@ -145,7 +147,7 @@ function windowsAgyExtensions(env: NodeJS.ProcessEnv): string[] {
 
 /** Ordered PATH candidate tiers so native executables short-circuit before shims and PATHEXT fan-out. */
 function agyPathSearchPlan(env: NodeJS.ProcessEnv, isWin: boolean): { readonly nativeTiers: string[][]; readonly shimTier: string[] } {
-  if (!isWin) return { nativeTiers: [(env.PATH ?? env.Path ?? "").split(path.delimiter).map((e) => e.trim().replace(/^"(.*)"$/, "$1")).filter(Boolean).map((d) => path.join(d, "agy"))], shimTier: [] };
+  if (!isWin) return { nativeTiers: [pathDirs(env).map((d) => path.join(d, "agy"))], shimTier: [] };
   const exts = windowsAgyExtensions(env), isShimExt = (ext: string) => ext === ".cmd" || ext === ".bat" || ext === ".ps1";
   const otherExts = exts.filter((ext) => ext !== ".exe" && !isShimExt(ext)), shimExts = exts.filter(isShimExt), dirs = windowsPathDirs(env);
   const expand = (names: readonly string[]) => dirs.flatMap((dir) => names.map((name) => path.join(dir, name)));
@@ -217,11 +219,11 @@ export function resolveAgyBinaryDiagnostic(env: NodeJS.ProcessEnv = process.env,
   }
 }
 
+const diagnosticPathOrThrow = (diagnostic: AgyBinaryDiagnostic): string => { if (diagnostic.error) throw new Error(diagnostic.error); return diagnostic.path ?? "agy"; };
+
 /** Resolves the Antigravity CLI binary path from AGY_BIN, PATH, or standard install locations. */
 export function resolveAgyBinary(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): string {
-  const diagnostic = resolveAgyBinaryDiagnostic(env, platform);
-  if (diagnostic.error) throw new Error(diagnostic.error);
-  return diagnostic.path ?? "agy";
+  return diagnosticPathOrThrow(resolveAgyBinaryDiagnostic(env, platform));
 }
 
 /** Resolves the `agy` binary without blocking the event loop, sharing caches with the sync resolver. */
@@ -256,9 +258,7 @@ export function resolveAgyBinaryDiagnosticAsync(env: NodeJS.ProcessEnv = process
 
 /** Resolves the Antigravity CLI binary path without blocking the event loop. */
 export async function resolveAgyBinaryAsync(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): Promise<string> {
-  const diagnostic = await resolveAgyBinaryDiagnosticAsync(env, platform);
-  if (diagnostic.error) throw new Error(diagnostic.error);
-  return diagnostic.path ?? "agy";
+  return diagnosticPathOrThrow(await resolveAgyBinaryDiagnosticAsync(env, platform));
 }
 
 /** Redacts common credential shapes and known secret values before surfacing child output. */
@@ -276,12 +276,12 @@ export function resolveAuthMethodDetailed(
   const configuredRaw = typeof configuredMethod === "string" ? configuredMethod.trim() : "", configured = normalizeAcpAuthMethod(configuredRaw);
   if (configured) {
     if (KNOWN_AUTH_METHODS.has(configured)) return { method: configured, source: "option" };
-    warning = `Unknown sign-in method "${configuredRaw}". Using saved Antigravity login.`;
+    warning = `Unknown sign-in method "${configuredRaw}" in Antigravity Settings. Using your saved Antigravity login.`;
   }
   const envRaw = (findEnvValue(env, "ANTIGRAVITY_ACP_AUTH_METHOD", platform === "win32") ?? "").trim(), envVal = normalizeAcpAuthMethod(envRaw);
   if (envVal) {
     if (KNOWN_AUTH_METHODS.has(envVal)) return { method: envVal, source: "environment", ...(warning ? { warning } : {}) };
-    warning ??= `Unknown sign-in method "${envRaw}". Using saved Antigravity login.`;
+    warning ??= `Unknown sign-in method "${envRaw}" in your environment settings. Using your saved Antigravity login.`;
   }
   return { source: "cached-login", ...(warning ? { warning } : {}) };
 }
@@ -292,48 +292,32 @@ export const resolveExplicitAcpAuthMethod = (env: NodeJS.ProcessEnv = process.en
 export const hasEnvGeminiApiKey = (env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): boolean =>
   Boolean(findEnvValue(env, "GEMINI_API_KEY", platform === "win32")?.trim());
 
-const AGY_INHERITED_ENV = new Set([
-  "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE", "TZ",
-  "TMPDIR", "TEMP", "TMP", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME",
-  "APPDATA", "LOCALAPPDATA", "USERPROFILE", "USERNAME", "HOMEDRIVE", "HOMEPATH", "PROGRAMDATA",
-  "PROGRAMFILES", "PROGRAMFILES(X86)", "SYSTEMDRIVE", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT",
-  "PROGRAMW6432", "COMMONPROGRAMFILES", "COMMONPROGRAMFILES(X86)", "COMMONPROGRAMW6432", "PSMODULEPATH",
-  "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "BROWSER",
-  "JAVA_HOME", "GOPATH", "GOROOT", "GOBIN", "VIRTUAL_ENV", "CONDA_PREFIX", "CARGO_HOME", "RUSTUP_HOME",
-  "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy",
-  "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS", "ANTIGRAVITY_ACP_AUTH_METHOD",
-]);
-const AGY_AGENT_PLATFORM_ENV = new Set([
-  "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT", "GCLOUD_PROJECT", "GOOGLE_CLOUD_QUOTA_PROJECT",
-  "GOOGLE_CLOUD_LOCATION", "CLOUDSDK_CONFIG",
-]);
-
-/** Inherit runtime settings and only the credential variables for the selected auth method. */
+/** Builds child env for spawning `agy`, scrubbing colliding API-key vars unless `gemini-api-key` auth is selected. */
 export function buildAgySpawnEnv(source: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform, configuredMethod?: string, apiKey?: string, overrides?: NodeJS.ProcessEnv): Record<string, string | undefined> {
-  const isWin = platform === "win32";
-  const norm = (k: string) => (isWin ? k.toUpperCase() : k);
-  const merged = new Map<string, [string, string | undefined]>();
-  for (const [key, value] of Object.entries(source)) merged.set(norm(key), [key, value]);
-  for (const [key, value] of Object.entries(overrides ?? {})) merged.set(norm(key), [key, value]);
-  const method = resolveExplicitAcpAuthMethod(Object.fromEntries(merged.values()), configuredMethod, platform);
-  const env: NodeJS.ProcessEnv = {};
-  for (const [normalized, [key, value]] of merged) {
-    if (value === undefined || normalized === "OPENCODE_AGY_QUOTA_BRIDGE_TOKEN") continue;
-    if (normalized === "GEMINI_API_KEY" || normalized === "GOOGLE_API_KEY") {
-      if (method === "gemini-api-key" && !(normalized === "GEMINI_API_KEY" && apiKey?.trim())) env[key] = value;
-    } else if (AGY_AGENT_PLATFORM_ENV.has(normalized)) {
-      if (method === "agent-platform") env[key] = value;
-    } else if (AGY_INHERITED_ENV.has(normalized) || Object.hasOwn(overrides ?? {}, key)) {
-      env[key] = value;
-    }
+  const isWin = platform === "win32", env: Record<string, string | undefined> = overrides ? { ...source, ...overrides } : { ...source };
+  const method = resolveExplicitAcpAuthMethod(env, configuredMethod, platform), doomed = new Set([QUOTA_BRIDGE_TOKEN_ENV]);
+  if (method !== "gemini-api-key") {
+    doomed.add("GEMINI_API_KEY"); doomed.add("GOOGLE_API_KEY");
+    if (method !== "agent-platform") doomed.add("GOOGLE_APPLICATION_CREDENTIALS");
   }
-  if (method === "gemini-api-key" && apiKey?.trim()) env.GEMINI_API_KEY = apiKey.trim();
+  const norm = (k: string) => (isWin ? k.toUpperCase() : k);
+  const trimmedApiKey = method === "gemini-api-key" && typeof apiKey === "string" ? apiKey.trim() : "";
+  for (const key of Object.keys(env)) {
+    const n = norm(key);
+    if (doomed.has(n) || (trimmedApiKey && n === "GEMINI_API_KEY")) delete env[key];
+  }
+  if (trimmedApiKey) env.GEMINI_API_KEY = trimmedApiKey;
   return env;
 }
 
 /** Terminates a child process gracefully, escalating to tree kill or SIGKILL after `graceMs`. */
-export function terminateProcessTree(proc: ChildProcess, graceMs = 1500): Promise<void> {
-  const isWin = process.platform === "win32";
+export function terminateProcessTree(
+  proc: ChildProcess,
+  graceMs = 1500,
+  options?: { readonly platform?: NodeJS.Platform; readonly execFileImpl?: typeof execFile },
+): Promise<void> {
+  const isWin = (options?.platform ?? process.platform) === "win32";
+  const execFileFn = options?.execFileImpl ?? execFile;
   if (proc.exitCode !== null || proc.signalCode !== null) {
     if (!isWin && proc.pid !== undefined) { try { process.kill(-proc.pid, "SIGKILL"); } catch {} }
     return Promise.resolve();
@@ -351,13 +335,14 @@ export function terminateProcessTree(proc: ChildProcess, graceMs = 1500): Promis
     };
     const forceKill = () => {
       if (settled) return;
+      if (isWin && (proc.exitCode !== null || proc.signalCode !== null)) { finish(); return; }
       killTimer = setTimeout(finish, isWin ? 2_000 : 500);
       killTimer.unref?.();
       if (isWin && proc.pid !== undefined) {
         proc.removeListener("exit", finish);
         proc.removeListener("close", finish);
         const taskkill = path.join(process.env.SystemRoot || process.env.WINDIR || "C:\\Windows", "System32", "taskkill.exe");
-        execFile(taskkill, ["/PID", String(proc.pid), "/T", "/F"], { windowsHide: true }, () => finish());
+        execFileFn(taskkill, ["/PID", String(proc.pid), "/T", "/F"], { windowsHide: true, shell: false }, () => finish());
         return;
       }
       try { if (!isWin && proc.pid !== undefined) process.kill(-proc.pid, "SIGKILL"); else proc.kill("SIGKILL"); } catch { try { proc.kill(); } catch {} }
@@ -386,6 +371,7 @@ export function isVersionAtLeast(raw: string | undefined, min: readonly [number,
   return Boolean(p && (p[0] > min[0] || (p[0] === min[0] && (p[1] > min[1] || (p[1] === min[1] && p[2] >= min[2])))));
 }
 
+export const clampPercent = (value: number): number => Number.isFinite(value) ? Math.min(100, Math.max(0, value)) : 0;
 const stripRemainingSuffix = (value: string): string => value.replace(/\s+Remaining$/i, "");
 export const shortenQuotaGroup = (group: string, fallback = ""): string =>
   /gemini/i.test(group) ? "Gemini" : /claude|gpt/i.test(group) ? "Claude/GPT" : group.trim() || fallback;
@@ -415,7 +401,7 @@ function parseAgyUsageTsv(rawOutput: string): AgyQuotaBucket[] {
     const parsed = Number.parseFloat(pctText);
     if (!Number.isFinite(parsed)) continue;
     const resetTimeIso = parseResetTimeIso(resetTime);
-    buckets.push({ group: group.trim(), window: stripRemainingSuffix(win.trim()), percentRemaining: Math.round(Math.max(0, Math.min(100, parsed))), ...(resetTimeIso ? { resetTimeIso } : {}) });
+    buckets.push({ group: group.trim(), window: stripRemainingSuffix(win.trim()), percentRemaining: Math.round(clampPercent(parsed)), ...(resetTimeIso ? { resetTimeIso } : {}) });
   }
   return buckets;
 }
@@ -437,7 +423,7 @@ function parseAgyUsageJson(rawJson: string): ParsedAgyUsage | undefined {
         const resetTimeIso = typeof b?.reset_time === "string" ? parseResetTimeIso(b.reset_time) : undefined;
         const remainingFraction = b?.remaining_fraction;
         if (typeof remainingFraction === "number" && Number.isFinite(remainingFraction)) {
-          buckets.push({ group: groupName, window: win, percentRemaining: Math.round(Math.max(0, Math.min(1, remainingFraction)) * 100), ...(resetTimeIso ? { resetTimeIso } : {}) });
+          buckets.push({ group: groupName, window: win, percentRemaining: Math.round(clampPercent(remainingFraction * 100)), ...(resetTimeIso ? { resetTimeIso } : {}) });
         } else {
           const remainingAmount = b?.remaining_amount;
           const remaining = typeof remainingAmount === "number" && Number.isFinite(remainingAmount) ? `${remainingAmount} remaining` : "Unavailable";
@@ -477,13 +463,13 @@ function formatParsedAgyUsage(parsed: ParsedAgyUsage, nowMs: number): string {
   }
   for (const section of parsed.info) bodyParts.push(section.title ? `### ${section.title}\n${section.body}` : section.body);
   if (parsed.responseText) bodyParts.push(parsed.responseText);
-  if (bodyParts.length === 0) return "No Antigravity quota data available.";
+  if (bodyParts.length === 0) return "No Antigravity quota data available. Run /agy-status to verify your sign-in.";
   return scrubSecrets(["## Antigravity Quota", ...bodyParts].join("\n\n"));
 }
 
 /** Formats structured quota buckets into a Markdown table. */
 export function formatAgyQuotaBuckets(buckets: readonly AgyQuotaBucket[], nowMs = Date.now()): string {
-  if (buckets.length === 0) return "No Antigravity quota data available.";
+  if (buckets.length === 0) return "No Antigravity quota data available. Run /agy-status to verify your sign-in.";
   return scrubSecrets(["## Antigravity Quota", "", ...formatAgyQuotaTableLines(buckets, nowMs)].join("\n"));
 }
 
@@ -493,7 +479,7 @@ export const abortError = (signal: AbortSignal): Error =>
     : Object.assign(new Error(typeof signal.reason === "string" && signal.reason ? signal.reason : "Aborted"), { name: "AbortError" });
 export const isAbortError = (err: unknown): boolean => Boolean(err && typeof err === "object" && (err as { readonly name?: unknown }).name === "AbortError");
 
-function collectQuotaSecrets(apiKey: string | undefined, env: Record<string, string | undefined>): readonly string[] {
+export function collectEnvApiKeySecrets(apiKey: string | undefined, env: Record<string, string | undefined>): readonly string[] {
   const secrets = new Set<string>(), isWin = process.platform === "win32";
   if (typeof apiKey === "string" && apiKey.trim()) secrets.add(apiKey.trim());
   for (const [key, value] of Object.entries(env)) {
@@ -507,7 +493,7 @@ function collectQuotaSecrets(apiKey: string | undefined, env: Record<string, str
 function runAgyUsage(binary: string, args: readonly string[], cwd: string | undefined, env: Record<string, string | undefined>, timeoutMs: number, secrets?: readonly string[], signal?: AbortSignal): Promise<string> {
   return new Promise<string>((resolve, reject) => {
     if (signal?.aborted) { reject(abortError(signal)); return; }
-    const maxBuffer = 1024 * 1024;
+    const maxBuffer = 1024 * 1024, cmd = args.join(" ");
     const child = spawn(binary, [...args], { cwd: cwd?.trim() ? cwd : os.tmpdir(), env, stdio: ["ignore", "pipe", "pipe"], shell: false, windowsHide: true, detached: process.platform !== "win32" });
     const stdout: Buffer[] = [], stderr: Buffer[] = [];
     let outBytes = 0, errBytes = 0, settled = false, aborting = false;
@@ -519,13 +505,13 @@ function runAgyUsage(binary: string, args: readonly string[], cwd: string | unde
       if (err) reject(err); else resolve(text ?? "");
     };
     const abortWith = (err: Error) => { if (!settled && !aborting) { aborting = true; clearTimeout(timer); void terminateProcessTree(child, 0).finally(() => done(err)); } };
-    const timer = setTimeout(() => { const tail = stderrTail(); abortWith(new Error(`agy ${args.join(" ")} timed out after ${timeoutMs}ms${tail ? `\n${tail}` : ""}`)); }, timeoutMs);
+    const timer = setTimeout(() => { const tail = stderrTail(); abortWith(new Error(`agy ${cmd} timed out after ${Math.max(1, Math.round(timeoutMs / 1000))}s. Try again or run /agy-status.${tail ? `\n${tail}` : ""}`)); }, timeoutMs);
     timer.unref?.();
     signal?.addEventListener("abort", onAbort, { once: true });
 
     child.stdout.on("data", (c: Buffer) => {
       if (settled || aborting) return;
-      if ((outBytes += c.length) > maxBuffer) return abortWith(new Error(`agy ${args.join(" ")} stdout exceeded ${maxBuffer} bytes`));
+      if ((outBytes += c.length) > maxBuffer) return abortWith(new Error(`agy ${cmd} output exceeded the ${Math.round(maxBuffer / 1024)} KB limit.`));
       stdout.push(c);
     });
     child.stderr.on("data", (c: Buffer) => {
@@ -544,9 +530,8 @@ function runAgyUsage(binary: string, args: readonly string[], cwd: string | unde
     child.once("close", (code, signal) => {
       if (aborting) return;
       if (code === 0) return done(undefined, Buffer.concat(stdout).toString("utf8"));
-      const detail = signal ? `agy ${args.join(" ")} terminated by signal ${signal}` : `agy ${args.join(" ")} exited with code ${code ?? "unknown"}`;
       const tail = stderrTail();
-      done(new Error(tail ? `${detail}\n${tail}` : detail));
+      done(new Error(`agy ${cmd} ${signal ? `was terminated by signal ${signal}` : `exited with code ${code ?? "unknown"}`}. Check "agy" login and run /agy-status.${tail ? `\n${tail}` : ""}`));
     });
   });
 }
@@ -608,12 +593,13 @@ export async function fetchAgyQuotaStructured(options?: {
   const tryJson = !options?.agyVersion || isVersionAtLeast(options.agyVersion, MIN_AGY_JSON_QUOTA_VERSION);
   const fp = quotaKeyFp(options?.apiKey), lastSeenKey = `${binary}\0${authMethod ?? ""}\0${fp}`, cacheKey = `${binary}\0${authMethod ?? ""}\0${tryJson ? "json" : "tsv"}\0${fp}`;
 
+  const detachInFlight = (entry: AgyQuotaInFlightEntry) => { if (agyQuotaInFlight.get(cacheKey) === entry) agyQuotaInFlight.delete(cacheKey); };
   const awaitInFlight = (entry: AgyQuotaInFlightEntry, signal?: AbortSignal): Promise<AgyQuotaSnapshot> => {
     entry.waiters += 1; let released = false;
     const release = () => { if (!released) { released = true; entry.waiters -= 1; } };
     if (!signal) return entry.promise.finally(release);
     return new Promise<AgyQuotaSnapshot>((resolve, reject) => {
-      const onAbort = () => { release(); if (entry.waiters === 0) entry.controller.abort(signal.reason); reject(abortError(signal)); };
+      const onAbort = () => { release(); if (entry.waiters === 0) { entry.controller.abort(signal.reason); detachInFlight(entry); } reject(abortError(signal)); };
       if (signal.aborted) { onAbort(); return; }
       signal.addEventListener("abort", onAbort, { once: true });
       entry.promise.then((value) => { signal.removeEventListener("abort", onAbort); release(); resolve(value); }, (err) => { signal.removeEventListener("abort", onAbort); release(); reject(err); });
@@ -623,7 +609,7 @@ export async function fetchAgyQuotaStructured(options?: {
   const startInFlightFetch = (): AgyQuotaInFlightEntry => {
     const generation = agyQuotaCacheGeneration;
     const env = buildAgySpawnEnv(process.env, process.platform, authMethod, options?.apiKey);
-    const quotaSecrets = collectQuotaSecrets(options?.apiKey, env);
+    const quotaSecrets = collectEnvApiKeySecrets(options?.apiKey, env);
     const controller = new AbortController();
     const runUsage = options?.usageRunner ?? ((args: readonly string[]) => runAgyUsage(binary, args, options?.cwd, env, timeoutMs, quotaSecrets, controller.signal));
     const runScrubbedUsage = async (args: readonly string[]) => {
@@ -660,8 +646,7 @@ export async function fetchAgyQuotaStructured(options?: {
     };
 
     agyQuotaInFlight.set(cacheKey, entry);
-    const cleanup = () => { if (agyQuotaInFlight.get(cacheKey) === entry) agyQuotaInFlight.delete(cacheKey); };
-    entry.promise.then(cleanup, cleanup);
+    entry.promise.then(() => detachInFlight(entry), () => detachInFlight(entry));
     return entry;
   };
 

@@ -6,6 +6,7 @@ import {
   createRuneHarness,
   findByKey,
   flushMicrotasks as flushRuneMicrotasks,
+  isPollDelayHandle,
   rpcOutput,
   settingsPayload,
   type RuneHarness,
@@ -65,6 +66,7 @@ interface RuneSnap {
   readonly resetSettingsCalls: number;
   readonly pluginRequestCalls: number;
   readonly activeTaskHandles: number;
+  readonly activePollTimers: number;
   readonly pendingRetryTimers: number;
   readonly pendingAutoTimer: boolean;
   readonly retryScheduledTotal: number;
@@ -182,7 +184,8 @@ function snap(app: RuneApp): RuneSnap {
   const listeners = h.listenerCounts();
   const delays = h.taskHandles.filter((handle) => handle.kind === "delay");
   const autoHandle = delays.find((handle) => handle.auto === true);
-  const retries = delays.filter((handle) => handle.auto !== true && handle.seconds !== 2.5);
+  const retries = delays.filter((handle) => handle.auto !== true && handle.seconds === 1.5);
+  const activePollTimers = delays.filter((handle) => isPollDelayHandle(handle) && !handle.cancelled && !handle.fired).length;
   const memBlockRaw = h.memoryValue("agy-quota-state-v1")?.block?.kind;
   const lastMemoVersion = (key: string) => {
     const calls = h.memoCalls.filter((call: { key: string }) => call.key === key);
@@ -210,6 +213,7 @@ function snap(app: RuneApp): RuneSnap {
     resetSettingsCalls: counts.resetSettings,
     pluginRequestCalls: h.requestCalls.length,
     activeTaskHandles: h.taskHandles.filter((handle) => !handle.cancelled && !handle.fired).length,
+    activePollTimers,
     pendingRetryTimers: retries.filter((handle) => !handle.cancelled && !handle.fired).length,
     pendingAutoTimer: Boolean(autoHandle && !autoHandle.cancelled && !autoHandle.fired),
     retryScheduledTotal: retries.length,
@@ -554,7 +558,7 @@ const runeHost = host<RuneApp, Act, RuneReply, RuneSnap>({
         field.props.editor.SetText(nextValue);
         const tree = page.render(app.h.view);
         const texts = collectNodes(tree).filter((node) => node.type === "text").map((node) => node.props.text);
-        const portInvalidVisible = texts.includes("Enter a whole number from 1 to 65535, or leave empty for automatic.");
+        const portInvalidVisible = texts.includes("Enter a whole number from 1 to 65535, or leave empty (or 0) for automatic.");
         await flushMicrotasks(20);
         return { op, before, after: snap(app), portInvalidVisible, editorValue: nextValue };
       }
@@ -622,7 +626,7 @@ const runeHost = host<RuneApp, Act, RuneReply, RuneSnap>({
       }
       let retryFired = 0;
       const prevQuotaId = app.nextQuotaRequestId;
-      const retryHandles = app.h.taskHandles.filter((handle) => handle.kind === "delay" && handle.auto !== true && handle.seconds !== 2.5);
+      const retryHandles = app.h.taskHandles.filter((handle) => handle.kind === "delay" && handle.auto !== true && handle.seconds === 1.5);
       for (const handle of retryHandles) {
         if (!handle.cancelled && !handle.fired) {
           handle.fired = true;
@@ -1090,8 +1094,10 @@ export default test<Act, Record<string, never>, { rune: typeof runeHost }>({
       "pillBlocked=" + s.pillBlocked + " label=" + JSON.stringify(s.pillLabel) + " tone=" + JSON.stringify(s.pillTone) + " title=" + JSON.stringify(s.pillTitle),
     );
     assert(s.activeTaskHandles >= 1 || s.disposed, "polling-task-active-before-dispose", "expected active polling task handle");
+    assert(s.activePollTimers <= 1, "poll-timer-not-accumulated", "active poll timers: " + String(s.activePollTimers));
     if (s.disposed) {
       assert(s.activeTaskHandles === 0, "dispose-cancels-active-tasks", "active handles after dispose: " + String(s.activeTaskHandles));
+      assert(s.activePollTimers === 0, "dispose-cancels-poll-timer", "active poll timers after dispose: " + String(s.activePollTimers));
       assert(s.pendingRetryTimers === 0, "dispose-cancels-retry-timers", "pending retry timers after dispose: " + String(s.pendingRetryTimers));
       assert(s.pendingAutoTimer === false, "dispose-cancels-auto-timer", "auto update timer remained after dispose");
       assert(s.rpcEventListeners === 0, "dispose-unsubscribes-rpc-events", "RPC listeners remain after dispose: " + String(s.rpcEventListeners));
