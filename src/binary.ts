@@ -311,8 +311,13 @@ export function buildAgySpawnEnv(source: NodeJS.ProcessEnv = process.env, platfo
 }
 
 /** Terminates a child process gracefully, escalating to tree kill or SIGKILL after `graceMs`. */
-export function terminateProcessTree(proc: ChildProcess, graceMs = 1500): Promise<void> {
-  const isWin = process.platform === "win32";
+export function terminateProcessTree(
+  proc: ChildProcess,
+  graceMs = 1500,
+  options?: { readonly platform?: NodeJS.Platform; readonly execFileImpl?: typeof execFile },
+): Promise<void> {
+  const isWin = (options?.platform ?? process.platform) === "win32";
+  const execFileFn = options?.execFileImpl ?? execFile;
   if (proc.exitCode !== null || proc.signalCode !== null) {
     if (!isWin && proc.pid !== undefined) { try { process.kill(-proc.pid, "SIGKILL"); } catch {} }
     return Promise.resolve();
@@ -330,13 +335,14 @@ export function terminateProcessTree(proc: ChildProcess, graceMs = 1500): Promis
     };
     const forceKill = () => {
       if (settled) return;
+      if (isWin && (proc.exitCode !== null || proc.signalCode !== null)) { finish(); return; }
       killTimer = setTimeout(finish, isWin ? 2_000 : 500);
       killTimer.unref?.();
       if (isWin && proc.pid !== undefined) {
         proc.removeListener("exit", finish);
         proc.removeListener("close", finish);
         const taskkill = path.join(process.env.SystemRoot || process.env.WINDIR || "C:\\Windows", "System32", "taskkill.exe");
-        execFile(taskkill, ["/PID", String(proc.pid), "/T", "/F"], { windowsHide: true }, () => finish());
+        execFileFn(taskkill, ["/PID", String(proc.pid), "/T", "/F"], { windowsHide: true, shell: false }, () => finish());
         return;
       }
       try { if (!isWin && proc.pid !== undefined) process.kill(-proc.pid, "SIGKILL"); else proc.kill("SIGKILL"); } catch { try { proc.kill(); } catch {} }
