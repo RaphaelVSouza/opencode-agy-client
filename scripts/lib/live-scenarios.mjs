@@ -191,6 +191,9 @@ export function buildInitialConfig({ scenarioNames = [], probeRoot, fixtureMcpPa
       } else {
         throw new Error("buildInitialConfig requires chosenModelRef when subagents or cross-provider is selected");
       }
+      if (names.has("subagents")) {
+        config.model = normalizeAgyModelRef(chosenModelRef);
+      }
     }
     if (names.has("cross-provider") && crossModelRef) {
       agents["probe-cross-reader"] = {
@@ -985,7 +988,7 @@ async function runDelegatedTask(ctx, options) {
       const permissionSeen = isRequiredPermission ? infos.some(isRequiredPermission) : true;
       if (isRequiredPermission && !permissionSeen) {
         if (!replyWithNonce && children.length === 0) throw new SoftMissError(`${label}: model finished without delegating a subagent`);
-        throw new Error(`${label}: expected subagent permission was not observed`);
+        throw new Error(`${label}: expected subagent permission was not observed (children=${children.length}, replyWithNonce=${Boolean(replyWithNonce)}, permissions=${JSON.stringify(infos.map((i) => i.action))})`);
       }
       if (requireChild && children.length === 0) {
         throw new Error(`${label}: no child session with parentID ${sessionID} was observed`);
@@ -1637,7 +1640,6 @@ async function scenarioSubagents(ctx) {
   writeFileSync(path.join(harness.wsDir, relPath), `${nonce}\n`, "utf8");
   const state = ctx.state;
   const agent = await resolveAgentName(ctx, "probe-agy-reader", "explore");
-  const model = chosenModelObject(ctx);
   const modelInstruction = agent !== "probe-agy-reader" && state.chosenModelRef ? ` Configure the subagent to use model "${state.chosenModelRef}".` : "";
 
   const permissions = [{ action: "opencode_agy_client.subagent", resource: "*", effect: "ask" }];
@@ -1646,10 +1648,10 @@ async function scenarioSubagents(ctx) {
     prompt,
     nonce,
     label: "subagents delegation",
-    promptOptions: { model },
     isRequiredPermission: isAgySubagentPermission,
     onPermission: allowAgySubagentOrRead,
   }, async (result, sessionID) => {
+    await assertTurnAssistantProvider(ctx, sessionID, result.turn, "agy-client", "subagents delegation");
     const subagentPermission = result.infos.find(isAgySubagentPermission);
     if (subagentPermission && subagentPermission.agent && subagentPermission.agent !== agent) {
       throw new Error(`subagents: permission metadata.agent=${JSON.stringify(subagentPermission.agent)}; expected ${JSON.stringify(agent)}`);
@@ -1686,6 +1688,7 @@ async function scenarioSubagents(ctx) {
       throw new Error("subagents: AgyRpc.status reported Parent session must use the agy-client provider");
     }
     const followUp = await runTurnAsserted(ctx, sessionID, "Reply with exactly: SUBAGENT-FOLLOWUP-OK", {}, "subagents follow-up turn");
+    await assertTurnAssistantProvider(ctx, sessionID, followUp, "agy-client", "subagents follow-up turn");
     return {
       status: "ok",
       sessionID,
@@ -2020,8 +2023,8 @@ async function scenarioOrchestrator(ctx) {
     }
     const globalSubagentsDisabled = /^\|\s*Subagents\s*\|\s*(?:disabled|unavailable)\b/im.test(mdText)
       || /^\s*Subagents\s+(?:disabled|unavailable)\b/im.test(plainText);
-    if (!globalSubagentsDisabled && !/Subagents[^\n]*omitted\s*\(\s*orchestrator\s*\)/i.test(sessionSection)) {
-      throw new Error(`orchestrator: AgyRpc.status did not report Subagents omitted (orchestrator) for Orchestrator session: ${truncate(sessionSection, 240)}`);
+    if (!globalSubagentsDisabled && !/Subagents[^\n]*omitted\s*\(\s*disabled on Orchestrator models\s*\)/i.test(sessionSection)) {
+      throw new Error(`orchestrator: AgyRpc.status did not report Subagents omitted (disabled on Orchestrator models) for Orchestrator session: ${truncate(sessionSection, 240)}`);
     }
     return {
       status: "ok",
