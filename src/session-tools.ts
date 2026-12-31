@@ -1,6 +1,6 @@
 import type { AcpPermissionRequestParams, AcpSessionUpdate } from "./acp-client.js";
 import { scrubSecrets } from "./binary.js";
-import { isSensitiveResource, mightContainSecret } from "./security.mjs";
+import { isSensitiveObjectKey, isSensitiveResource, mightContainSensitiveObjectKey, mightContainSecret } from "./security.mjs";
 import { canonicalizePluginMcpToolName, isCodeModeToolName } from "./session-permissions.js";
 
 export const GENERIC_CALL_MCP_TITLE_RE = /^(?:run\s+)?call[_\s-]?mcp[_\s-]?tool$/i;
@@ -307,7 +307,19 @@ export function buildCodeModeInstructionBlock(proxiedNames: readonly string[], o
   return `Prefer the \`code\` MCP server's \`execute\` tool for read-only discovery (tools.glob, tools.grep, tools.read for 2+ files or large-file filtering, tools.webfetch / global fetch(url, init?)).${oc}${ws}${px} Use await search({ query?, server?, namespace?, tool?, includeSchema?, offset?, limit? }) for built-in ("builtin"), OpenCode ("opencode"), and proxied tools, then await tools.<server>.<tool>(args). Send plain JavaScript without markdown code fences or JSON wrappers. Batch independent calls with Promise.allSettled; return a compact summary (target under 9 KB inline). If a large web/MCP result is truncated to a file, read it with native read_file (line ranges or ByteOffset) before re-running. \`execute\` takes \`timeout\` (ms, default 120000; expiry continues in the background) and \`background: true\`. Background jobs notify via <background-result kind="codemode">, can be awaited with \`wait({ jobId?, timeoutMs? })\` (suppressing the duplicate notification), or stopped with \`cancel({ jobId })\`. Do not poll, sleep, or re-run. No timers (setTimeout) or eval. Use native read for one small file and native shell for external binaries or file-modifying commands.`;
 }
 
-function mapStrings(value: unknown, fn: (s: string) => string, depth = 0, seen = new WeakSet<object>()): unknown {
+function setOwnSafe(obj: Record<string, unknown>, key: string, value: unknown): void {
+  if (key === "__proto__") {
+    Object.defineProperty(obj, key, { value, enumerable: true, writable: true, configurable: true });
+  } else {
+    obj[key] = value;
+  }
+}
+
+function shouldRedactSensitiveValue(value: unknown): boolean {
+  return value !== null && value !== undefined && value !== "" && typeof value !== "boolean";
+}
+
+function mapStrings(value: unknown, fn: (s: string) => string, depth = 0, seen = new WeakSet<object>(), redactSensitiveKeys = false): unknown {
   if (typeof value === "string") return fn(value);
   if (!value || typeof value !== "object") return value;
   if (seen.has(value)) return "[circular]";
@@ -317,29 +329,37 @@ function mapStrings(value: unknown, fn: (s: string) => string, depth = 0, seen =
     if (Array.isArray(value)) {
       let out: unknown[] | undefined;
       for (let i = 0; i < value.length; i++) {
-        const next = mapStrings(value[i], fn, depth + 1, seen);
+        const next = mapStrings(value[i], fn, depth + 1, seen, redactSensitiveKeys);
         if (next !== value[i] && !out) out = value.slice();
         if (out) out[i] = next;
       }
       return out ?? value;
     }
     const entries = Object.entries(value as Record<string, unknown>);
-    let out: Array<[string, unknown]> | undefined;
+    let out: Record<string, unknown> | undefined;
     for (let i = 0; i < entries.length; i++) {
       const [k, v] = entries[i];
       const mappedKey = fn(k);
-      const next = mapStrings(v, fn, depth + 1, seen);
-      if (!out && (mappedKey !== k || next !== v)) out = entries.slice(0, i);
-      if (out) out.push([mappedKey, next]);
+      const next = redactSensitiveKeys && (isSensitiveObjectKey(k) || (mappedKey !== k && isSensitiveObjectKey(mappedKey))) && shouldRedactSensitiveValue(v)
+        ? "[REDACTED]"
+        : mapStrings(v, fn, depth + 1, seen, redactSensitiveKeys);
+      if (!out && (mappedKey !== k || next !== v)) {
+        out = {};
+        for (let j = 0; j < i; j++) {
+          const [priorKey, priorValue] = entries[j];
+          setOwnSafe(out, priorKey, priorValue);
+        }
+      }
+      if (out) setOwnSafe(out, mappedKey, next);
     }
-    return out ? Object.fromEntries(out) : value;
+    return out ?? value;
   } finally {
     seen.delete(value);
   }
 }
 
 /** Scrubs secrets across a structured value while bounding oversized strings via head+tail pre-capping. */
-export const scrubUnknownValueBounded = (value: unknown, secrets?: readonly string[]): unknown => mapStrings(value, (s) => scrubAndTruncateToolOutput(s, secrets));
+export const scrubUnknownValueBounded = (value: unknown, secrets?: readonly string[]): unknown => mapStrings(value, (s) => scrubAndTruncateToolOutput(s, secrets), 0, new WeakSet(), true);
 
 function preCapStringForScrub(value: string, cap: number): string {
   const limit = cap + SCRUB_BOUNDARY_MARGIN_CHARS;
@@ -356,9 +376,9 @@ function appendTruncSuffix(text: string, maxChars: number, suffix: string, force
 export function serializeCappedToolInput(normalized: unknown, options?: { readonly scrub?: boolean; readonly maxChars?: number }): string {
   const max = Math.max(0, Math.trunc(options?.maxChars ?? DEFAULT_TOOL_INPUT_MAX_CHARS)), shouldScrub = options?.scrub ?? true, input = normalized ?? {};
   const initial = JSON.stringify(input) ?? "{}";
-  if (initial.length <= max && (!shouldScrub || !mightContainSecret(initial))) return initial;
-  let current: unknown = shouldScrub ? mapStrings(input, (s) => scrubSecrets(preCapStringForScrub(s, max))) : input;
-  let raw = shouldScrub ? (JSON.stringify(current) ?? "{}") : initial;
+  if (initial.length <= max && (!shouldScrub || (!mightContainSecret(initial) && !mightContainSensitiveObjectKey(initial)))) return initial;
+  let current: unknown = shouldScrub ? mapStrings(input, (s) => scrubSecrets(preCapStringForScrub(s, max)), 0, new WeakSet(), true) : input;
+  let raw = current === input ? initial : (JSON.stringify(current) ?? "{}");
   if (raw.length <= max) return raw;
   const capTo = (cap: number) => mapStrings(current, (s) => appendTruncSuffix(s, cap, "...[truncated]"));
   const firstCap = Math.max(256, Math.min(4_096, Math.floor(max * 0.75)));
