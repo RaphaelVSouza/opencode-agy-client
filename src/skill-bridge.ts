@@ -532,6 +532,7 @@ async function listCompanionFiles(realDir: string): Promise<{ readonly files: st
     if (scanCapped || depth > MAX_COMPANION_DEPTH) return;
     let entries: fs.Dirent[];
     try { entries = await fs.promises.readdir(dir, { withFileTypes: true }); } catch { return; }
+    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
     for (const entry of entries) {
       if (scanCapped) return;
       const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;

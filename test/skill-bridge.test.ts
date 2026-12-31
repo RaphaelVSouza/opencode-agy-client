@@ -1394,8 +1394,18 @@ describe("skill bridge perf caches and async companion walk", () => {
       expect(text).toContain("<file>d1/d2/d3/d4/at-depth-4.txt</file>");
       expect(text).not.toContain("at-depth-5.txt");
       expect(text).not.toContain("skip.txt");
-      if (symlinkMade) expect(text).toContain("<file>linked-refs/guide.md</file>");
-      else expect(text).toContain("<file>references/guide.md</file>");
+      if (symlinkMade) {
+        expect(text).toContain("<file>linked-refs/guide.md</file>");
+        expect(text).not.toContain("<file>references/guide.md</file>");
+        const linkedRes = await call("load", { id: "walk-skill", file: "linked-refs/guide.md" });
+        expect(linkedRes.status).toBe(200);
+        expect(linkedRes.body.result.isError).toBeUndefined();
+        const linkedText: string = linkedRes.body.result.content[0].text;
+        expect(linkedText).toContain('path="references/guide.md"');
+        expect(linkedText).toContain("guide");
+      } else {
+        expect(text).toContain("<file>references/guide.md</file>");
+      }
     });
   });
 
