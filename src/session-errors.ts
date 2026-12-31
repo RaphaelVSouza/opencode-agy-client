@@ -1,11 +1,16 @@
 import { APICallError, type LanguageModelV3FinishReason } from "@ai-sdk/provider";
 import { AcpTimeoutError } from "./acp-client.js";
 import { isAbortError, scrubSecrets } from "./binary.js";
-import { classifyQuotaError, isGlobalBreakerError, isTosDisabledError, parseQuotaRetrySeconds } from "./prompt-guard.js";
+import { classifyQuotaError, isAuthFailureText, isGlobalBreakerError, isTosDisabledError, parseQuotaRetrySeconds } from "./prompt-guard.js";
 
 export type UnifiedFinishReason = LanguageModelV3FinishReason["unified"];
 
 const ACP_API_ERROR_URL = "acp://agy";
+
+/** Scrubs embedded secrets from an unknown error message. */
+export function scrubErrorMessage(err: unknown, secrets?: readonly string[]): string {
+  return scrubSecrets(err instanceof Error ? err.message : String(err), secrets);
+}
 
 interface AcpApiCallErrorOptions {
   readonly message: string;
@@ -75,7 +80,7 @@ const QUOTA_ALLOWANCE_RETRY_SECONDS = 300;
 const isAllowanceRetry = (retryAfter?: number): boolean => typeof retryAfter === "number" && Number.isFinite(retryAfter) && retryAfter >= QUOTA_ALLOWANCE_RETRY_SECONDS;
 
 function quota429Match(msg: string, retryAfter?: number): ErrorMatch {
-  const isRateLimit = !/NON_RETRYABLE_QUOTA_EXCEEDED/i.test(msg) && !isAllowanceRetry(retryAfter) && classifyQuotaError(msg).kind === "burst";
+  const isRateLimit = !/NON_RETRYABLE_QUOTA_EXCEEDED/i.test(msg) && !isAllowanceRetry(retryAfter) && classifyQuotaError(msg, undefined, retryAfter ?? null).kind === "burst";
   return { statusCode: 429, errorCode: isRateLimit ? "rate_limit_exceeded" : "insufficient_quota", ...(retryAfter !== undefined ? { retryAfter } : {}) };
 }
 
@@ -85,16 +90,14 @@ function classifySpecificUpstreamError(msg: string, retryAfter?: number): ErrorM
   if (isGlobalBreakerError(msg)) return { statusCode: 403, errorCode: "permission_denied", ...(retryAfter !== undefined ? { retryAfter } : {}) };
   if (/\b413\b|payload\s+too\s+large|request\s+entity\s+too\s+large|request\s+(?:body\s+)?(?:is\s+)?too\s+large/i.test(msg)) return classifyStructuredStatus(413, msg);
   if (/content[_\s-]?policy|content[_\s-]?filter|prohibited_content|moderation_blocked|violating our usage policy|blocked by content filtering/i.test(msg)) return { statusCode: 400, errorCode: "content_policy_violation" };
+  if (isAuthFailureText(msg)) return classifyStructuredStatus(401, msg);
   if (/\b403\b|\bforbidden\b/i.test(msg)) return classifyStructuredStatus(403, msg, retryAfter);
-  if (/\b401\b|\bunauthenticated\b|\bunauthorized\b|invalid\s+api\s+key|api_key_invalid|authentication\s+(?:failed|error|required)|invalid\s+credentials|not\s+logged\s+in|login\s+required|(?:gemini[_\s-]?)?api[_\s-]?key[^\n]{0,40}?\b(?:missing|unset|not\s+set|not\s+configured|required)\b|missing\s+(?:required\s+)?(?:gemini[_\s-]?)?api[_\s-]?key/i.test(msg)) return classifyStructuredStatus(401, msg);
-  if (/\b429\b|RESOURCE_EXHAUSTED|NON_RETRYABLE_QUOTA_EXCEEDED|too\s+many\s+requests|rate[_\s-]?limit|quota\s+(?:exceeded|exhausted|reached)|usage\s+limit\s+reached/i.test(msg) || RATE_EXCLUSION_RE.test(msg)) return quota429Match(msg, retryAfter);
+  if (/NON_RETRYABLE_QUOTA_EXCEEDED|quota\s+(?:exceeded|exhausted|reached)|usage\s+limit\s+reached/i.test(msg) || RATE_EXCLUSION_RE.test(msg)) return quota429Match(msg, retryAfter);
   if (/\b503\b|\b529\b|\bUNAVAILABLE\b|overloaded|at\s+capacity|service\s+unavailable|temporarily\s+unavailable/i.test(msg)) return classifyStructuredStatus(/\b529\b/.test(msg) ? 529 : 503, msg, retryAfter);
   if (/\b504\b|\b408\b|DEADLINE_EXCEEDED|gateway\s+timeout|request\s+timed?\s*out/i.test(msg)) return classifyStructuredStatus(/\b408\b/.test(msg) ? 408 : 504, msg);
-  if (/\b400\b|\b404\b|INVALID_ARGUMENT|invalid[_\s-]?request|model[_\s-]?not[_\s-]?found|unknown\s+model\s+key/i.test(msg)) {
-    const notFound = /\b404\b|model[_\s-]?not[_\s-]?found|unknown\s+model\s+key/i.test(msg);
-    return classifyStructuredStatus(notFound ? 404 : 400, msg);
-  }
-  const status5xx = /\b(50[0-9])\b/.exec(msg);
+  const notFound = /\b404\b|model[_\s-]?not[_\s-]?found|unknown\s+model\s+key/i.test(msg);
+  if (/\b400\b|INVALID_ARGUMENT|invalid[_\s-]?request/i.test(msg) || notFound) return classifyStructuredStatus(notFound ? 404 : 400, msg);
+  const status5xx = /\b(5\d\d)\b/.exec(msg);
   return status5xx ? classifyStructuredStatus(Number(status5xx[1]), msg) : undefined;
 }
 

@@ -5,7 +5,7 @@ import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { promisify } from "node:util";
 import type { AcpHttpMcpServer } from "./code-mode-config.js";
-import { scrubDeepValue, scrubSecrets } from "./security.mjs";
+import { fitsUtf8Bytes, scrubDeepValue, scrubSecrets } from "./security.mjs";
 
 export const MCP_SERVER_VERSION = "0.12.6";
 const MCP_MAX_STRING_ARG_CHARS = 512;
@@ -55,16 +55,16 @@ export function mcpTextResult(text: string, isError?: boolean): McpTextToolResul
 }
 
 export function mcpErrorResult(text: string, secrets?: readonly string[]): McpTextToolResult {
-  return mcpTextResult(scrubSecrets(text, secrets ? [...secrets] : undefined), true);
+  return mcpTextResult(scrubSecrets(text, secrets), true);
 }
 
 export function mcpJsonResult(value: unknown, secrets?: readonly string[]): McpTextToolResult {
-  return mcpTextResult(JSON.stringify(scrubDeepValue(value, secrets ? [...secrets] : undefined), null, 2));
+  return mcpTextResult(JSON.stringify(scrubDeepValue(value, secrets), null, 2));
 }
 
 export function setBoundedMapEntry<K, V>(map: Map<K, V>, key: K, value: V, maxSize: number): void {
   map.delete(key);
-  while (map.size >= maxSize && !map.has(key)) {
+  while (map.size >= maxSize) {
     const oldest = map.keys().next();
     if (oldest.done) break;
     map.delete(oldest.value);
@@ -109,7 +109,7 @@ function stepParent(cur: string, missing: string[]): string | undefined {
 
 let cachedRealpathNative: typeof fs.realpath.native | undefined;
 let cachedRealpathNativeAsync: ((value: string) => Promise<string>) | undefined;
-function realpathAsync(value: string): Promise<string> {
+export function realpathCanonical(value: string): Promise<string> {
   const native = fs.realpath.native;
   if (typeof native !== "function") return fs.promises.realpath(value);
   if (native !== cachedRealpathNative || !cachedRealpathNativeAsync) {
@@ -119,31 +119,30 @@ function realpathAsync(value: string): Promise<string> {
   return cachedRealpathNativeAsync(value);
 }
 
-/** Resolves symlinks while preserving missing trailing path segments under the nearest existing ancestor. */
-export function canonicalizePath(value: string): string {
-  const resolved = path.resolve(value);
+function* canonicalAncestors(resolved: string): Generator<{ readonly candidate: string; readonly missing: readonly string[] }> {
   const missing: string[] = [];
-  for (let cur: string | undefined = resolved; cur !== undefined; cur = stepParent(cur, missing)) {
-    try {
-      const real = fs.realpathSync.native(cur);
-      return missing.length === 0 ? real : path.join(real, ...missing);
-    } catch (err) {
-      if (!isEnoent(err)) return resolved;
-    }
+  for (let cur: string | undefined = resolved; cur !== undefined; cur = stepParent(cur, missing)) yield { candidate: cur, missing: [...missing] };
+}
+
+const joinMissingSegments = (real: string, missing: readonly string[]): string =>
+  missing.length === 0 ? real : path.join(real, ...missing);
+
+function canonicalizeResolved(resolved: string, realpath: (candidate: string) => string): string {
+  for (const { candidate, missing } of canonicalAncestors(resolved)) {
+    try { return joinMissingSegments(realpath(candidate), missing); } catch (err) { if (!isEnoent(err)) return resolved; }
   }
   return resolved;
 }
 
+/** Resolves symlinks while preserving missing trailing path segments under the nearest existing ancestor. */
+export function canonicalizePath(value: string): string {
+  return canonicalizeResolved(path.resolve(value), (candidate) => fs.realpathSync.native(candidate));
+}
+
 export async function canonicalizePathAsync(value: string): Promise<string> {
   const resolved = path.resolve(value);
-  const missing: string[] = [];
-  for (let cur: string | undefined = resolved; cur !== undefined; cur = stepParent(cur, missing)) {
-    try {
-      const real = await realpathAsync(cur);
-      return missing.length === 0 ? real : path.join(real, ...missing);
-    } catch (err) {
-      if (!isEnoent(err)) return resolved;
-    }
+  for (const { candidate, missing } of canonicalAncestors(resolved)) {
+    try { return joinMissingSegments(await realpathCanonical(candidate), missing); } catch (err) { if (!isEnoent(err)) return resolved; }
   }
   return resolved;
 }
@@ -172,7 +171,7 @@ export function validateOptionalBooleanArg(raw: unknown, field: string): Validat
   return { error: `Parameter "${field}" must be a boolean.` };
 }
 
-export function validateMcpArgumentKeys(
+function validateMcpArgumentKeys(
   args: Record<string, unknown>,
   allowed: readonly string[],
 ): ValidatedMcpInput<Record<string, unknown>> {
@@ -180,6 +179,46 @@ export function validateMcpArgumentKeys(
   return unknownKey
     ? { error: `Unknown argument "${unknownKey}". Accepted arguments: ${allowed.length > 0 ? allowed.join(", ") : "none"}.` }
     : { value: args };
+}
+
+interface McpToolArgSpec<T = unknown> {
+  readonly required?: boolean;
+  readonly validate: (raw: unknown, field: string) => ValidatedMcpInput<T>;
+}
+
+export function parseToolArgs(
+  raw: unknown,
+  allowedKeys: readonly string[],
+  specs?: Readonly<Record<string, McpToolArgSpec>>,
+): ValidatedMcpInput<Record<string, unknown>> {
+  const args = readToolArguments(raw);
+  if (!args) return { error: "Tool arguments must be a JSON object." };
+  const checked = validateMcpArgumentKeys(args, allowedKeys);
+  if ("error" in checked) return checked;
+  if (!specs) return checked;
+  const out: Record<string, unknown> = {};
+  for (const [field, spec] of Object.entries(specs)) {
+    const value = args[field];
+    if (value === undefined && !spec.required) continue;
+    const validated = spec.validate(value, field);
+    if ("error" in validated) return validated;
+    if (validated.value !== undefined) out[field] = validated.value;
+  }
+  return { value: out };
+}
+
+export function mcpToolAnnotations(options: {
+  readonly readOnly?: boolean;
+  readonly destructive?: boolean;
+  readonly idempotent?: boolean;
+  readonly openWorld?: boolean;
+} = {}): { readonly readOnlyHint: boolean; readonly destructiveHint: boolean; readonly idempotentHint: boolean; readonly openWorldHint: boolean } {
+  return {
+    readOnlyHint: options.readOnly ?? false,
+    destructiveHint: options.destructive ?? false,
+    idempotentHint: options.idempotent ?? false,
+    openWorldHint: options.openWorld ?? false,
+  };
 }
 
 export async function dispatchMcpRpc(options: {
@@ -214,7 +253,9 @@ export function assertCapabilityActive<TCap extends McpSessionCapability>(
   if (registry.disposed) throw typeof onDisposed === "function" ? onDisposed() : new Error(onDisposed);
   const current = registry.capabilities.get(capability.sessionID);
   if (current && current.token === capability.token) return;
-  throw typeof onRevoked === "function" ? onRevoked() : new Error(typeof onRevoked === "string" ? onRevoked : String(onDisposed));
+  if (typeof onRevoked === "function") throw onRevoked();
+  if (typeof onRevoked === "string") throw new Error(onRevoked);
+  throw typeof onDisposed === "function" ? onDisposed() : new Error(onDisposed);
 }
 
 export function revokeSessionCapability<TCap extends McpSessionCapability>(
@@ -256,6 +297,23 @@ export function verifyBearerAuthorization(authHeader: unknown, expectedHash: Buf
   return Boolean(bearer && crypto.timingSafeEqual(sha256(bearer), expectedHash));
 }
 
+interface LoopbackHttpGuardFailure { readonly ok: false; readonly status: number; readonly error: string; }
+type LoopbackHttpGuardSuccess<T> = { readonly ok: true; readonly pathname: string; readonly value: T };
+type LoopbackHttpGuardAuthorization<T> = { readonly ok: true; readonly value: T } | LoopbackHttpGuardFailure;
+export function guardLoopbackHttpRequest<T>(
+  req: Pick<http.IncomingMessage, "headers" | "method" | "url">, options: { readonly authorize: (pathname: string) => LoopbackHttpGuardAuthorization<T>; readonly allowedMethods: readonly string[]; readonly invalidUrl?: { readonly status: number; readonly error: string } },
+): LoopbackHttpGuardSuccess<T> | LoopbackHttpGuardFailure {
+  const host = Array.isArray(req.headers.host) ? req.headers.host[0] : req.headers.host;
+  if (!isLoopbackHostHeader(host)) return { ok: false, status: 403, error: "Forbidden host (loopback only)" };
+  const origin = Array.isArray(req.headers.origin) ? req.headers.origin[0] : req.headers.origin;
+  if (!isAllowedLoopbackOrigin(origin)) return { ok: false, status: 403, error: "Forbidden origin (loopback only)" };
+  let pathname: string; try { pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname; } catch { return { ok: false, status: options.invalidUrl?.status ?? 400, error: options.invalidUrl?.error ?? "Invalid request URL" }; }
+  const authorization = options.authorize(pathname);
+  if ("error" in authorization) return authorization;
+  if (!options.allowedMethods.includes(req.method ?? "")) return { ok: false, status: 405, error: "Method not allowed" };
+  return { ok: true, pathname, value: authorization.value };
+}
+
 export function writeJsonHttpResponse(res: http.ServerResponse, status: number, payload: unknown, utf8ContentType = false): void {
   if (res.writableEnded || res.destroyed) return;
   const body = Buffer.from(JSON.stringify(payload), "utf8");
@@ -266,11 +324,13 @@ export function writeJsonHttpResponse(res: http.ServerResponse, status: number, 
   res.end(body);
 }
 
+const httpServerSubject = (label: string): string => (/server$/i.test(label) ? label : `${label} HTTP server`);
+
 export function listenLoopback(server: http.Server, port: number, label = "Loopback HTTP server"): Promise<number> {
   return new Promise<number>((resolve, reject) => {
     const done = (fn: () => void) => { server.off("error", onErr); server.off("close", onClose); server.off("listening", onListen); fn(); };
     const onErr = (err: Error) => done(() => reject(err));
-    const onClose = () => done(() => reject(new Error(`${label} HTTP server closed during startup`)));
+    const onClose = () => done(() => reject(new Error(`${httpServerSubject(label)} closed during startup`)));
     const onListen = () => done(() => {
       const addr = server.address();
       if (!addr || typeof addr === "string") reject(new Error(`${label} failed to bind loopback port`));
@@ -297,6 +357,13 @@ export async function closeNodeHttpServer(server: http.Server, timeoutMs = 1_000
     const finish = () => { clearTimers(...timers); resolve(); };
     try { server.close(finish); } catch { finish(); }
   });
+}
+
+export function configureLoopbackKeepAlive(server: http.Server): void {
+  // Keep idle sockets open past Go's 90s DefaultTransport IdleConnTimeout and leave RPC deadlines to onRpc/AbortSignal.
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
+  server.requestTimeout = 0;
 }
 
 export class LoopbackMcpHttpServer<TCap extends McpSessionCapability> {
@@ -327,7 +394,7 @@ export class LoopbackMcpHttpServer<TCap extends McpSessionCapability> {
 
   urlForSession(sessionID: string): string {
     if (this.isDisposed) throw new Error(`${this.options.label} has been disposed`);
-    if (this.boundPort <= 0) throw new Error(`${this.options.label} HTTP server is not started`);
+    if (this.boundPort <= 0) throw new Error(`${httpServerSubject(this.options.label)} is not started`);
     return `http://127.0.0.1:${this.boundPort}/mcp/${encodeURIComponent(sessionID)}`;
   }
 
@@ -362,7 +429,7 @@ export class LoopbackMcpHttpServer<TCap extends McpSessionCapability> {
 
   revokeSession(sessionID: string): boolean {
     const removed = this.capabilities.delete(sessionID);
-    this.abortSessionInFlightRequests(sessionID);
+    this.abortInFlightRequests(`${sessionID}\0`);
     return removed;
   }
 
@@ -417,10 +484,7 @@ export class LoopbackMcpHttpServer<TCap extends McpSessionCapability> {
     if (this.server && this.boundPort > 0) return this.boundPort;
     if (!this.startPromise) {
       const server = http.createServer((req, res) => void this.handleHttpRequest(req, res));
-      // Keep idle sockets open past Go's 90s DefaultTransport IdleConnTimeout and leave RPC deadlines to onRpc/AbortSignal.
-      server.keepAliveTimeout = 120_000;
-      server.headersTimeout = 125_000;
-      server.requestTimeout = 0;
+      configureLoopbackKeepAlive(server);
       this.server = server;
       this.startPromise = listenLoopback(server, 0, this.options.label).then(
         (port) => { this.startPromise = undefined; this.boundPort = port; },
@@ -434,17 +498,12 @@ export class LoopbackMcpHttpServer<TCap extends McpSessionCapability> {
 
   private requestKey = (sessionID: string, id: string | number) => `${sessionID}\0${typeof id}:${String(id)}`;
 
-  private abortSessionInFlightRequests(sessionID: string): void {
-    const prefix = `${sessionID}\0`;
+  private abortInFlightRequests(sessionPrefix?: string): void {
     for (const [key, controllers] of [...this.inFlightRequests]) {
-      if (!key.startsWith(prefix)) continue;
+      if (sessionPrefix !== undefined && !key.startsWith(sessionPrefix)) continue;
       this.inFlightRequests.delete(key);
       for (const ac of [...controllers]) ac.abort();
     }
-  }
-
-  private abortInFlightRequests(): void {
-    for (const [key, controllers] of [...this.inFlightRequests]) { this.inFlightRequests.delete(key); for (const ac of [...controllers]) ac.abort(); }
   }
 
   dispose(): Promise<void> {
@@ -467,24 +526,26 @@ export class LoopbackMcpHttpServer<TCap extends McpSessionCapability> {
     const rpcErr = (status: number, id: unknown, code: number, message: string, data?: unknown) =>
       writeJsonHttpResponse(res, status, { jsonrpc: "2.0", id: id ?? null, error: { code, message, ...(data ? { data } : {}) } });
     try {
-      const host = Array.isArray(req.headers.host) ? req.headers.host[0] : req.headers.host;
-      if (!isLoopbackHostHeader(host)) return jsonErr(403, "Forbidden host");
-      const origin = Array.isArray(req.headers.origin) ? req.headers.origin[0] : req.headers.origin;
-      if (!isAllowedLoopbackOrigin(origin)) return jsonErr(403, "Forbidden origin");
-      let pathname: string;
-      try { pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname; } catch { return jsonErr(400, "Invalid request URL"); }
-      const match = /^\/mcp\/([^/]+)$/.exec(pathname);
-      if (!match) return jsonErr(404, "Not found");
-      let sessionID: string;
-      try { sessionID = decodeURIComponent(match[1]); } catch { return jsonErr(400, "Invalid session path"); }
-      const cap = this.capabilities.get(sessionID);
-      if (!cap || !verifyBearerAuthorization(req.headers.authorization, cap.tokenHash)) return jsonErr(401, "Unauthorized");
+      const guarded = guardLoopbackHttpRequest<{ readonly sessionID: string; readonly cap: TCap }>(req, {
+        allowedMethods: ["DELETE", "GET", "POST"],
+        authorize: (pathname) => {
+          const match = /^\/mcp\/([^/]+)$/.exec(pathname); if (!match) return { ok: false, status: 404, error: "Not found" };
+          let sessionID: string;
+          try { sessionID = decodeURIComponent(match[1]); } catch { return { ok: false, status: 400, error: "Invalid session path" }; }
+          const cap = this.capabilities.get(sessionID); if (!cap || !verifyBearerAuthorization(req.headers.authorization, cap.tokenHash)) return { ok: false, status: 401, error: "Unauthorized" };
+          return { ok: true, value: { sessionID, cap } };
+        },
+      });
+      if ("error" in guarded) return jsonErr(guarded.status, guarded.error);
+      const sessionID = guarded.value.sessionID, cap = guarded.value.cap;
       if (req.method === "DELETE") {
         this.revokeSession(sessionID);
         return writeJsonHttpResponse(res, 200, {});
       }
-      if (req.method === "GET") return writeJsonHttpResponse(res, 405, {});
-      if (req.method !== "POST") return jsonErr(405, "Method not allowed");
+      if (req.method === "GET") {
+        res.setHeader("Allow", "POST");
+        return jsonErr(405, "Method not allowed");
+      }
 
       const chunks: Buffer[] = [];
       let totalBytes = 0;
@@ -493,7 +554,7 @@ export class LoopbackMcpHttpServer<TCap extends McpSessionCapability> {
           const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
           if ((totalBytes += buf.byteLength) > this.maxBodyBytes) {
             res.setHeader("Connection", "close");
-            return jsonErr(413, "Payload too large");
+            return jsonErr(413, `Payload exceeds the ${this.maxBodyBytes}-byte limit`);
           }
           chunks.push(buf);
         }
@@ -502,9 +563,7 @@ export class LoopbackMcpHttpServer<TCap extends McpSessionCapability> {
       }
 
       const active = this.capabilities.get(sessionID);
-      if (!active || active.token !== cap.token || !verifyBearerAuthorization(req.headers.authorization, active.tokenHash)) {
-        return jsonErr(401, "Unauthorized");
-      }
+      if (!active || active.token !== cap.token) return jsonErr(401, "Unauthorized");
 
       const bodyBuf = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, totalBytes);
       let message: any;
@@ -547,8 +606,12 @@ export class LoopbackMcpHttpServer<TCap extends McpSessionCapability> {
           if (reqSet.size === 0 && this.inFlightRequests.get(reqKey) === reqSet) this.inFlightRequests.delete(reqKey);
         }
       }
-    } catch {
-      jsonErr(500, "Internal server error");
+    } catch (err) {
+      let message = "Internal server error";
+      try {
+        if (typeof this.options.formatError === "function") message = scrubSecrets(this.options.formatError(err)) || message;
+      } catch {}
+      jsonErr(500, message);
     }
   }
 }
@@ -574,10 +637,10 @@ export abstract class LoopbackMcpBridgeHost<TCap extends McpSessionCapability & 
   protected assertCapabilityActive(cap: TCap): void {
     assertCapabilityActive(this.httpServer, cap, `${this.serverName} host has been shut down`, `${this.serverName} session access was revoked`);
   }
-  protected getBaseStatusInfo(): { readonly enabled: boolean; readonly activeSessions: number } {
+  getStatusInfo(): { readonly enabled: boolean; readonly activeSessions: number } {
     return { enabled: this.enabled, activeSessions: this.httpServer.capabilities.size };
   }
-  protected async disposeBridge(): Promise<void> {
+  async dispose(): Promise<void> {
     this.enabled = false;
     await this.httpServer.dispose();
   }
@@ -588,16 +651,36 @@ export function createNdjsonLineParser(
   options?: { readonly maxBytes?: number; readonly onOverflow?: () => void; readonly raw?: boolean; readonly maxLineChars?: number },
 ): { push(chunk: Buffer): void; flush(): void } {
   const decoder = new StringDecoder("utf8"), maxBytes = options?.maxBytes, raw = options?.raw === true, maxChars = options?.maxLineChars;
-  let chunks: string[] = [], pendingBytes = 0;
+  let chunks: string[] = [], pendingBytes = 0, pendingChars = 0, discarding = false;
   const utf8Bytes = (s: string) => Buffer.byteLength(s, "utf8");
-  const exceedsMax = (s: string, limit: number) => s.length > limit || (s.length * 3 > limit && utf8Bytes(s) > limit);
-  const reset = () => { chunks = []; pendingBytes = 0; };
+  const exceedsMax = (s: string, limit: number) => s.length > limit || !fitsUtf8Bytes(s, limit);
+  const reset = () => { chunks = []; pendingBytes = 0; pendingChars = 0; };
   const capTail = (s: string) => (maxChars !== undefined && s.length > maxChars ? s.slice(-maxChars) : s);
-  const append = (s: string, accumulate = true) => {
+  const overflow = () => { reset(); discarding = true; options?.onOverflow?.(); };
+  const append = (s: string) => {
+    if (!s) return;
     chunks.push(s);
-    pendingBytes = accumulate ? pendingBytes + utf8Bytes(s) : utf8Bytes(s);
-    if (raw) { const joined = capTail(chunks.join("")); chunks = joined ? [joined] : []; pendingBytes = utf8Bytes(joined); }
-    if (maxBytes !== undefined && pendingBytes > maxBytes) { reset(); options?.onOverflow?.(); }
+    if (maxBytes !== undefined) pendingBytes += utf8Bytes(s);
+    if (raw && maxChars !== undefined) {
+      pendingChars += s.length;
+      let excess = pendingChars - maxChars;
+      while (excess > 0 && chunks.length > 0) {
+        const first = chunks[0]!;
+        if (first.length <= excess) {
+          chunks.shift();
+          pendingChars -= first.length;
+          excess -= first.length;
+          if (maxBytes !== undefined) pendingBytes -= utf8Bytes(first);
+        } else {
+          const cut = first.slice(0, excess);
+          chunks[0] = first.slice(excess);
+          pendingChars -= excess;
+          excess = 0;
+          if (maxBytes !== undefined) pendingBytes -= utf8Bytes(cut);
+        }
+      }
+    }
+    if (maxBytes !== undefined && pendingBytes > maxBytes) overflow();
   };
   const writeLine = (rawLine: string): boolean => {
     const line = raw ? capTail(rawLine.replace(/\r$/, "")) : rawLine.trim();
@@ -610,22 +693,37 @@ export function createNdjsonLineParser(
     push(chunk: Buffer) {
       const decoded = decoder.write(chunk);
       if (decoded.length === 0) return;
-      let cursor = 0, nl = decoded.indexOf("\n");
-      if (nl === -1) return append(decoded);
-      while (nl !== -1) {
+      let cursor = 0;
+      while (cursor < decoded.length) {
+        const nl = decoded.indexOf("\n", cursor);
+        if (nl === -1) {
+          if (!discarding) append(decoded.slice(cursor));
+          return;
+        }
         const segment = decoded.slice(cursor, nl);
         cursor = nl + 1;
+        if (discarding) { discarding = false; reset(); continue; }
         const rawLine = chunks.length > 0 ? (chunks.push(segment), chunks.join("")) : segment;
         reset();
         if (!writeLine(rawLine)) return;
-        nl = decoded.indexOf("\n", cursor);
       }
-      if (cursor < decoded.length) append(decoded.slice(cursor), false);
     },
     flush() {
       const rest = decoder.end();
-      if (raw) { const line = chunks.join("") + rest; reset(); if (line.length > 0) onLine(line); return; }
-      if (rest) append(rest, false);
+      if (raw) {
+        if (rest && !discarding) append(rest);
+        if (discarding) { discarding = false; reset(); return; }
+        const line = chunks.join("");
+        reset();
+        if (line.length > 0) onLine(line);
+        return;
+      }
+      if (rest) append(rest);
+      if (discarding) { discarding = false; reset(); return; }
+      if (chunks.length === 0) return;
+      const line = chunks.join("");
+      reset();
+      writeLine(line);
     },
   };
 }

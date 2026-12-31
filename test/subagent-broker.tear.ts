@@ -63,6 +63,7 @@ interface BrokerApp {
   restoreBusyChildIssue: string | null;
   restoreShutdownAwaitingBgOk: boolean;
   restoreShutdownAwaitingBgIssue: string | null;
+  permissionSyncIssue: string | null;
   parentSwitchOrchestratorOk: boolean;
   parentSwitchOrchestratorIssue: string | null;
   revokeCapOnlyPreservesRunsOk: boolean;
@@ -107,6 +108,7 @@ interface BrokerSnapshot {
   readonly restoreBusyChildIssue: string | null;
   readonly restoreShutdownAwaitingBgOk: boolean;
   readonly restoreShutdownAwaitingBgIssue: string | null;
+  readonly permissionSyncIssue: string | null;
   readonly parentSwitchOrchestratorOk: boolean;
   readonly parentSwitchOrchestratorIssue: string | null;
   readonly revokeCapOnlyPreservesRunsOk: boolean;
@@ -131,6 +133,7 @@ type Action =
   | { readonly op: "disposeReloadVsShutdown"; readonly reason: "reload" | "shutdown" }
   | { readonly op: "restoreBusyChildNoDuplicateResume" }
   | { readonly op: "restoreShutdownAwaitingBg" }
+  | { readonly op: "syncParentPermissions" }
   | { readonly op: "parentSwitchOrchestrator" }
   | { readonly op: "revokeCapOnlyPreservesActiveRuns" }
   | { readonly op: "restoredParentLifecycleWithoutCap" }
@@ -175,6 +178,7 @@ type Reply =
   | { readonly op: "disposeReloadVsShutdown"; readonly reason: "reload" | "shutdown"; readonly ok: boolean }
   | { readonly op: "restoreBusyChildNoDuplicateResume"; readonly ok: boolean }
   | { readonly op: "restoreShutdownAwaitingBg"; readonly ok: boolean }
+  | { readonly op: "syncParentPermissions"; readonly ok: boolean }
   | { readonly op: "parentSwitchOrchestrator"; readonly ok: boolean }
   | { readonly op: "revokeCapOnlyPreservesActiveRuns"; readonly ok: boolean }
   | { readonly op: "restoredParentLifecycleWithoutCap"; readonly ok: boolean }
@@ -358,6 +362,11 @@ function makeBrokerContext(app: BrokerApp): BrokerContext {
           permissions: child.permissions,
         };
       },
+      async update(input: any): Promise<void> {
+        await yieldTick();
+        const child = app.sessions.get(input.sessionID);
+        if (child && Array.isArray(input.permissions)) child.permissions = input.permissions;
+      },
       async prompt({ sessionID }: { readonly sessionID: string }): Promise<void> {
         await runChildPrompt(sessionID);
       },
@@ -521,6 +530,7 @@ function createBrokerApp(): BrokerApp {
     restoreBusyChildIssue: null,
     restoreShutdownAwaitingBgOk: false,
     restoreShutdownAwaitingBgIssue: null,
+    permissionSyncIssue: null,
     parentSwitchOrchestratorOk: false,
     parentSwitchOrchestratorIssue: null,
     revokeCapOnlyPreservesRunsOk: false,
@@ -1033,6 +1043,75 @@ const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
       return { op: "restoredParentLifecycleWithoutCap", ok: true };
     }
 
+    if (action.op === "syncParentPermissions") {
+      const local = createBrokerApp();
+      const childID = "permission-sync-c1";
+      const child = makeSubagentChildState({
+        id: childID,
+        metadata: { opencodeAgyClientSubagent: { parentSessionID: "p1", agent: "explore", runID: "permission-sync-run", model: "openai/gpt-5.4" } },
+        permissions: [{ action: "read", resource: "stale/**", effect: "deny" }],
+      });
+      try {
+        await local.broker.start();
+        local.cap = await local.broker.issueCapability("p1", process.cwd(), "build");
+        local.sessions.set(childID, child);
+        const parent = local.sessions.get("p1");
+        parent.permissions = [{ action: "read", resource: "continued/**", effect: "deny" }];
+        const outcome = await callSubagentTool(local, "run", { description: "follow-up", prompt: "more work", sessionID: childID });
+        const continued = JSON.stringify(local.sessions.get(childID).permissions);
+        if (!outcome.ok || continued !== JSON.stringify(parent.permissions)) {
+          app.permissionSyncIssue ??= `continuation ok=${outcome.ok} code=${outcome.errorCode} permissions=${continued}`;
+        }
+        const deadline = Date.now() + 1_000;
+        while ((local.broker as any).runs.size > 0 && Date.now() < deadline) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 5));
+        }
+        parent.permissions = [{ action: "read", resource: "resumed/**", effect: "deny" }];
+        const storageKey = (local.broker as any).interruptedRunsStorageKey() as string;
+        local.store.set(storageKey, {
+          savedAt: Date.now(),
+          runs: [makeSubagentRunRecord({ runID: "permission-sync-run", childSessionID: childID, description: "resumed task" })],
+        });
+        await local.broker.restoreInterruptedRuns();
+        const resumed = JSON.stringify(local.sessions.get(childID).permissions);
+        const promptCount = local.childPromptCounts.get(childID) ?? 0;
+        if (resumed !== JSON.stringify(parent.permissions) || promptCount !== 2) {
+          app.permissionSyncIssue ??= `resume promptCount=${promptCount} permissions=${resumed}`;
+        }
+        parent.permissions = [{ action: "shell", resource: "*", effect: "deny" }];
+        const adoptedIDs = ["permission-sync-busy", "permission-sync-background"];
+        for (const id of adoptedIDs) {
+          const busy = id === "permission-sync-busy";
+          local.sessions.set(id, makeSubagentChildState({
+            id,
+            metadata: { opencodeAgyClientSubagent: { parentSessionID: "p1", agent: "explore", runID: `${id}-run`, model: "openai/gpt-5.4" } },
+            permissions: [{ action: "shell", resource: "*", effect: "allow" }],
+            time: busy ? { busy: Date.now() } : { idle: Date.now() - 1_000 },
+            inFlightPrompts: busy ? 1 : 0,
+          }));
+        }
+        local.store.set(storageKey, {
+          savedAt: Date.now(),
+          reason: "reload",
+          runs: adoptedIDs.map((id) => makeSubagentRunRecord({
+            runID: `${id}-run`, childSessionID: id, description: id,
+            ...(id === "permission-sync-background" ? { awaitingBackground: true, priorAssistantCount: 0, backgroundJobs: [["shell:sh_1", { kind: "shell", label: "sleep", shellID: "sh_1" }]] } : {}),
+          })),
+        });
+        await local.broker.restoreInterruptedRuns();
+        for (const id of adoptedIDs) {
+          const adopted = JSON.stringify(local.sessions.get(id).permissions);
+          const attached = (local.broker as any).childRuns.has(id) as boolean;
+          if (adopted !== JSON.stringify(parent.permissions) || !attached || local.childPromptCounts.has(id)) {
+            app.permissionSyncIssue ??= `adopted ${id} attached=${attached} prompted=${local.childPromptCounts.has(id)} permissions=${adopted}`;
+          }
+        }
+        return { op: "syncParentPermissions", ok: app.permissionSyncIssue === null };
+      } finally {
+        await local.broker.dispose();
+      }
+    }
+
     if (action.op === "restoreShutdownAwaitingBg") {
       const local = createBrokerApp();
       const childID = "shutdown-bg-c1";
@@ -1443,6 +1522,7 @@ const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
       restoreBusyChildIssue: app.restoreBusyChildIssue,
       restoreShutdownAwaitingBgOk: app.restoreShutdownAwaitingBgOk,
       restoreShutdownAwaitingBgIssue: app.restoreShutdownAwaitingBgIssue,
+      permissionSyncIssue: app.permissionSyncIssue,
       parentSwitchOrchestratorOk: app.parentSwitchOrchestratorOk,
       parentSwitchOrchestratorIssue: app.parentSwitchOrchestratorIssue,
       revokeCapOnlyPreservesRunsOk: app.revokeCapOnlyPreservesRunsOk,
@@ -1494,6 +1574,7 @@ export default test<Action, undefined, { broker: typeof brokerHost }>({
     options.push(choice({ op: "disposeReloadVsShutdown", reason: "shutdown" }, 2));
     options.push(choice({ op: "restoreBusyChildNoDuplicateResume" }, 2));
     options.push(choice({ op: "restoreShutdownAwaitingBg" }, 2));
+    options.push(choice({ op: "syncParentPermissions" }, 2));
     options.push(choice({ op: "parentSwitchOrchestrator" }, 2));
     options.push(choice({ op: "revokeCapOnlyPreservesActiveRuns" }, 2));
     options.push(choice({ op: "restoredParentLifecycleWithoutCap" }, 2));
@@ -1744,6 +1825,11 @@ export default test<Action, undefined, { broker: typeof brokerHost }>({
       snap.restoreShutdownAwaitingBgIssue === null,
       "restore-shutdown-awaiting-bg-resumes-and-settles",
       `restoreShutdownAwaitingBg failed: ${snap.restoreShutdownAwaitingBgIssue ?? ""}`,
+    );
+    assert(
+      snap.permissionSyncIssue === null,
+      "child-permissions-follow-parent-on-continue-and-resume",
+      `syncParentPermissions failed: ${snap.permissionSyncIssue ?? ""}`,
     );
     assert(
       snap.parentSwitchOrchestratorIssue === null,
