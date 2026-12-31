@@ -6800,7 +6800,7 @@ describe("namespace-less OpenCode plugin tools", () => {
   });
 
   test("resolveCodeModeMcpTargets blocks every target when mcpAllowlistOnly is set with an empty mcpAllow", () => {
-    const entries = [["docs", { type: "local", command: ["node", "srv.js"] }], ["added-later", { type: "remote", url: "https://later.example.com/mcp" }]] as any;
+    const entries: ReadonlyArray<readonly [string, Record<string, unknown>]> = [["docs", { type: "local", command: ["node", "srv.js"] }], ["added-later", { type: "remote", url: "https://later.example.com/mcp" }]];
     const namespaces = [CODE_MODE_PLUGIN_TOOL_TARGET, "darkline"];
     const names = (options: Record<string, unknown>) => resolveCodeModeMcpTargets(entries, { enabled: true, ...options }, namespaces).map((target) => target.name).sort();
     expect(names({ mcpAllow: [], mcpAllowlistOnly: true })).toEqual([]);
