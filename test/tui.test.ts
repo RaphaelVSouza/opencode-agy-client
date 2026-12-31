@@ -400,7 +400,7 @@ describe("src/tui.tsx", () => {
       ["denies implicitly-on Code Mode server", {}, ["codeMode.mcpServers", "docs", undefined, undefined], [{ codeMode: { mcpAllow: [], mcpDeny: ["docs"] } }]],
       ["allows explicit Code Mode server", { codeMode: { mcpAllow: ["other"] } }, ["codeMode.mcpServers", "docs", undefined, undefined], [{ codeMode: { mcpAllow: ["other", "docs"], mcpDeny: [], mcpAllowlistOnly: true } }]],
       ["allows a server from an empty allowlist", { codeMode: { mcpAllowlistOnly: true } }, ["codeMode.mcpServers", "docs", undefined, undefined], [{ codeMode: { mcpAllow: ["docs"], mcpDeny: [], mcpAllowlistOnly: true } }]],
-      ["allows all Code Mode servers", { codeMode: { mcpAllowlistOnly: true } }, ["codeMode.mcpServers", " allow-all", undefined, undefined], [{ codeMode: { mcpAllow: [], mcpAllowlistOnly: false } }]],
+      ["allows all Code Mode servers", { codeMode: { mcpAllowlistOnly: true } }, ["codeMode.mcpServers", " allow-all", undefined, undefined], [{ codeMode: { mcpAllow: [], mcpDeny: [], mcpAllowlistOnly: false } }]],
       ["enables forwarding opt-in", {}, ["mcpForward.servers", "docs", undefined, undefined], [{ mcpForward: { allow: ["docs"], deny: [] } }]],
       ["disables forwarding opt-in", { mcpForward: { allow: ["docs"] } }, ["mcpForward.servers", "docs", undefined, undefined], [{ mcpForward: { allow: [], deny: [] } }]],
       ["removes stale Code Mode entries", { codeMode: { mcpAllow: ["ghost"], mcpDeny: ["ghost"] } }, ["codeMode.mcpServers", "ghost", undefined, undefined], [{ codeMode: { mcpAllow: [], mcpDeny: [], mcpAllowlistOnly: true } }]],
@@ -439,13 +439,38 @@ describe("src/tui.tsx", () => {
     await globalCommand(h, "agy-client.settings").run();
     expect(d.patches).toEqual([
       { codeMode: { mcpAllow: [], mcpDeny: [], mcpAllowlistOnly: true } },
-      { codeMode: { mcpAllow: [], mcpAllowlistOnly: false } },
+      { codeMode: { mcpAllow: [], mcpDeny: [], mcpAllowlistOnly: false } },
     ]);
     const pickers = d.selectOpts.filter((opts) => opts.title === "Code Mode MCP servers");
     expect(pickers.map((opts) => opts.options.map((option: any) => option.value))).toEqual([["ghost", " allow-all"], [" allow-all"]]);
   }, { flush: 1, setup: (h) => {
       h.rpc.getSettings = async () => ({ ...baseSettings, effective: { ...baseSettings.effective, codeMode: { enabled: true, mcpAllow: ["ghost"], mcpDeny: [] } } });
     } });
+  tuiTest("MCP picker Allow all servers clears mcpDeny and turns previously denied servers back on", undefined, async (h) => {
+    const available = [
+      { name: "fs", type: "local", status: "connected", codeModeEligible: true, forwardEligible: true },
+      { name: "gh", type: "local", status: "connected", codeModeEligible: true, forwardEligible: true },
+    ];
+    let codeMode: Record<string, any> = { enabled: true, mcpAllow: ["fs"], mcpDeny: [], mcpAllowlistOnly: false };
+    const snapshot = () => ({ ...baseSettings, effective: { ...baseSettings.effective, codeMode }, availableMcpServers: available });
+    const patches: any[] = [];
+    h.rpc.getSettings = async () => snapshot();
+    h.rpc.updateSettings = async (patch: any) => { patches.push(patch); codeMode = { ...codeMode, ...patch.codeMode }; return snapshot(); };
+    const selections: Array<string | undefined> = ["codeMode.mcpServers", "fs", " allow-all", undefined];
+    const selectOpts: any[] = [];
+    h.context.ui.dialog.select = async (opts: any) => { selectOpts.push(opts); return selections.shift(); };
+    await globalCommand(h, "agy-client.settings").run();
+    expect(patches).toEqual([
+      { codeMode: { mcpAllow: [], mcpDeny: ["fs"], mcpAllowlistOnly: true } },
+      { codeMode: { mcpAllow: [], mcpDeny: [], mcpAllowlistOnly: false } },
+    ]);
+    const pickers = selectOpts.filter((opts) => opts.title === "Code Mode MCP servers");
+    expect(pickers.map((opts) => opts.options.map((option: any) => option.title))).toEqual([
+      ["[x] fs", "[ ] gh", "Allow all servers"],
+      ["[ ] fs", "[ ] gh", "Allow all servers"],
+      ["[x] fs", "[x] gh"],
+    ]);
+  }, { flush: 1 });
   tuiTest("nested select dialogs pass a description on every option and main rows carry no override asterisk", undefined, async (h) => {
     const selections: Array<string | undefined> = ["gui.quotaPill", undefined, "tui.quotaIndicator", undefined, "authMethod", undefined, undefined];
     const d = createSettingsDialogDriver(h, selections);

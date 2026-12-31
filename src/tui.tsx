@@ -622,7 +622,7 @@ export default Plugin.define({
         if (!picked || disposed) return;
         if (picked === MCP_ALLOW_ALL_VALUE) {
           currentName = undefined;
-          await commitSettingsPatch({ codeMode: { mcpAllow: [], mcpAllowlistOnly: false } });
+          await commitSettingsPatch({ codeMode: { mcpAllow: [], mcpDeny: [], mcpAllowlistOnly: false } });
           continue;
         }
         const latestSnap = settingsSnapshot();

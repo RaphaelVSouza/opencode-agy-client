@@ -856,7 +856,7 @@ describe("Rune host runtime", () => {
     expect(allowAll.props).toMatchObject({ text: "Allow all servers" });
     allowAll.props.onPress();
     await flushMicrotasks();
-    expect(lastInput(bannerHarness, "updateSettings")).toEqual({ codeMode: { mcpAllow: [], mcpAllowlistOnly: false } });
+    expect(lastInput(bannerHarness, "updateSettings")).toEqual({ codeMode: { mcpAllow: [], mcpDeny: [], mcpAllowlistOnly: false } });
 
     const staleHarness = await bootWithSettings(custom);
     staleHarness.rpcHandlers.set("updateSettings", async () => rpcOutput(settingsPayload()));
@@ -908,7 +908,10 @@ describe("Rune host runtime", () => {
 
     findByKey(regrown, "agy-codemode-allow-all").props.onPress();
     await flushMicrotasks();
+    expect(lastInput(harness, "updateSettings")).toEqual({ codeMode: { mcpAllow: [], mcpDeny: [], mcpAllowlistOnly: false } });
     const reopened = page.render(harness.view);
+    expect(findByKey(reopened, "agy-mcp-codeMode-fs-switch").props.checked).toBe(true);
+    expect(findByKey(reopened, "agy-mcp-codeMode-gh-switch").props.checked).toBe(true);
     expect(findByKey(reopened, "agy-mcp-codeMode-added-later-switch").props.checked).toBe(true);
     expect(collectNodes(reopened).some((node) => node.props?.id === "agy-codemode-allowlist")).toBe(false);
   });
