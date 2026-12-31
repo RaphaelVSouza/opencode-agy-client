@@ -75,7 +75,7 @@ Environment variables passed to the spawned `agy` child process depend on the ac
 - For `gemini-api-key`, the child keeps `GEMINI_API_KEY`, `GOOGLE_API_KEY`, and `GOOGLE_APPLICATION_CREDENTIALS`.
 - For `agent-platform`, the child keeps `GOOGLE_APPLICATION_CREDENTIALS`.
 - Credential keys outside the active method are removed from the child environment.
-- The quota bridge token is always removed from the child environment.
+- Inherited `OPENCODE_*` variables (including `OPENCODE_PASSWORD`, OpenCode config overrides, and the quota bridge port and token) are removed from the child environment. Explicit per-process overrides such as `OPENCODE_SESSION_ID` still pass through, while the quota bridge token is always removed.
 
 Additional auth and catalog behavior:
 

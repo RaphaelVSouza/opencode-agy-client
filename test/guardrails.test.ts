@@ -8585,6 +8585,10 @@ propTest(
       const source: Record<string, string | undefined> = {
         PATH: "C:\\bin",
         SAFE: "keep",
+        SSH_AUTH_SOCK: "/tmp/agent.sock",
+        OPENCODE_PASSWORD: "src-password",
+        OPENCODE_CONFIG_DIR: "C:\\opencode-config",
+        OPENCODE_AGY_QUOTA_BRIDGE_PORT: "4100",
         GEMINI_API_KEY: "src-gemini",
         GOOGLE_API_KEY: "src-google",
         GOOGLE_APPLICATION_CREDENTIALS: "src-creds",
@@ -8595,6 +8599,7 @@ propTest(
         source.google_api_key = "lower-google";
         source.google_application_credentials = "lower-creds";
         source.OpenCode_Agy_Quota_Bridge_Token = "mixed-quota-token";
+        source.opencode_password = "lower-password";
       }
       const envKey = envMethodKey === "lower" ? "antigravity_acp_auth_method" : "ANTIGRAVITY_ACP_AUTH_METHOD";
       if (envMethod !== undefined) source[envKey] = envMethod;
@@ -8614,10 +8619,14 @@ propTest(
         (configuredNorm && pbtAuthKnownSet.has(configuredNorm) ? configuredNorm : undefined) ??
         (envNorm && pbtAuthKnownSet.has(envNorm) ? envNorm : undefined);
 
+      const normKey = (key: string) => (platform === "win32" ? key.toUpperCase() : key);
       const expected: Record<string, string | undefined> = { ...source };
+      for (const key of Object.keys(expected)) {
+        if (normKey(key).startsWith("OPENCODE_")) delete expected[key];
+      }
       const remove = (name: string) => {
         for (const key of Object.keys(expected)) {
-          if ((platform === "win32" ? key.toUpperCase() : key) === name) delete expected[key];
+          if (normKey(key) === name) delete expected[key];
         }
       };
       remove("OPENCODE_AGY_QUOTA_BRIDGE_TOKEN");
@@ -8634,13 +8643,10 @@ propTest(
       const actual = buildAgySpawnEnv(source, platform as NodeJS.Platform, configuredMethod, apiKey);
       expect(actual).toEqual(expected);
       expect(source).toEqual(snapshot);
-      expect(
-        Object.keys(actual).some(
-          (key) => (platform === "win32" ? key.toUpperCase() : key) === "OPENCODE_AGY_QUOTA_BRIDGE_TOKEN",
-        ),
-      ).toBe(false);
+      expect(Object.keys(actual).some((key) => normKey(key).startsWith("OPENCODE_"))).toBe(false);
       expect(actual.PATH).toBe("C:\\bin");
       expect(actual.SAFE).toBe("keep");
+      expect(actual.SSH_AUTH_SOCK).toBe("/tmp/agent.sock");
       if (method === "gemini-api-key" && typeof apiKey === "string" && apiKey.trim()) {
         expect(actual.GEMINI_API_KEY).toBe(apiKey.trim());
         if (platform === "win32") {
@@ -8654,6 +8660,75 @@ propTest(
     },
   ),
 );
+
+test("buildAgySpawnEnv preserves explicit OPENCODE_* overrides and applies auth-method credential rules", () => {
+  for (const platform of ["linux", "win32"] as const) {
+    const normKey = (key: string) => (platform === "win32" ? key.toUpperCase() : key);
+    const source: Record<string, string | undefined> = {
+      PATH: platform === "win32" ? "C:\\bin" : "/usr/bin",
+      SAFE: "keep",
+      OPENCODE_PASSWORD: "src-password",
+      OPENCODE_SESSION_ID: "ses-parent",
+      OPENCODE_AGY_QUOTA_BRIDGE_PORT: "4100",
+    };
+    if (platform === "win32") {
+      source.opencode_password = "lower-password";
+      source.opencode_session_id = "ses-parent-lower";
+      source.OpenCode_Agy_Quota_Bridge_Port = "4200";
+    }
+    const actual = buildAgySpawnEnv(source, platform, undefined, undefined, { OPENCODE_SESSION_ID: "ses-child" });
+    expect(actual.OPENCODE_SESSION_ID).toBe("ses-child");
+    expect(actual.SAFE).toBe("keep");
+    expect(Object.keys(actual).filter((key) => normKey(key).startsWith("OPENCODE_"))).toEqual(["OPENCODE_SESSION_ID"]);
+  }
+
+  for (const platform of ["linux", "win32"] as const) {
+    const overrides: Record<string, string | undefined> =
+      platform === "win32"
+        ? { [QUOTA_BRIDGE_TOKEN_ENV.toLowerCase()]: "override-token", OTHER: "keep" }
+        : { [QUOTA_BRIDGE_TOKEN_ENV]: "override-token" };
+    const actual = buildAgySpawnEnv({ PATH: "/usr/bin" }, platform, undefined, undefined, overrides);
+    expect(
+      Object.keys(actual).some(
+        (key) => (platform === "win32" ? key.toUpperCase() : key) === QUOTA_BRIDGE_TOKEN_ENV,
+      ),
+    ).toBe(false);
+  }
+
+  for (const method of ["gemini-api-key", "agent-platform"]) {
+    const actual = buildAgySpawnEnv(
+      { PATH: "/usr/bin", GOOGLE_APPLICATION_CREDENTIALS: "/creds.json" },
+      "linux",
+      method,
+    );
+    expect(actual.GOOGLE_APPLICATION_CREDENTIALS).toBe("/creds.json");
+  }
+  const oauth = buildAgySpawnEnv(
+    { PATH: "/usr/bin", GOOGLE_APPLICATION_CREDENTIALS: "/creds.json" },
+    "linux",
+    "oauth-personal",
+  );
+  expect(Object.hasOwn(oauth, "GOOGLE_APPLICATION_CREDENTIALS")).toBe(false);
+
+  const winOverride = buildAgySpawnEnv(
+    {
+      PATH: "C:\\bin",
+      ANTIGRAVITY_ACP_AUTH_METHOD: "gemini-api-key",
+      GEMINI_API_KEY: "src-gemini",
+      GOOGLE_API_KEY: "src-google",
+    },
+    "win32",
+    undefined,
+    undefined,
+    { antigravity_acp_auth_method: "oauth-personal" },
+  );
+  expect(winOverride.antigravity_acp_auth_method).toBe("oauth-personal");
+  expect(Object.keys(winOverride).filter((key) => key.toUpperCase() === "ANTIGRAVITY_ACP_AUTH_METHOD")).toEqual([
+    "antigravity_acp_auth_method",
+  ]);
+  expect(Object.keys(winOverride).some((key) => key.toUpperCase() === "GEMINI_API_KEY")).toBe(false);
+  expect(Object.keys(winOverride).some((key) => key.toUpperCase() === "GOOGLE_API_KEY")).toBe(false);
+});
 
 const pbtFallbackMessageGen = gen.constantFrom(
   { message: "unknown flag: --json", expected: true },
