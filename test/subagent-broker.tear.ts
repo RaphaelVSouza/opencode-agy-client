@@ -3,6 +3,11 @@ import { SubagentBroker, type SubagentCapability } from "../src/subagent-broker.
 import { callSubagentTool, errorCodeOf, flushWaiters, makeGate, makeSubagentChildState, makeSubagentRunRecord, yieldTick } from "./helpers/mcp-harness.js";
 
 type BrokerContext = ConstructorParameters<typeof SubagentBroker>[0];
+type BrokerInternals = {
+  readonly runs: { readonly size: number };
+  readonly childRuns: { has(id: string): boolean };
+  readonly interruptedRunsStorageKey: () => string;
+};
 
 const DENIED_DESCRIPTION = "deny-this-subagent";
 
@@ -1045,6 +1050,7 @@ const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
 
     if (action.op === "syncParentPermissions") {
       const local = createBrokerApp();
+      const internals = local.broker as unknown as BrokerInternals;
       const childID = "permission-sync-c1";
       const child = makeSubagentChildState({
         id: childID,
@@ -1063,11 +1069,11 @@ const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
           app.permissionSyncIssue ??= `continuation ok=${outcome.ok} code=${outcome.errorCode} permissions=${continued}`;
         }
         const deadline = Date.now() + 1_000;
-        while ((local.broker as any).runs.size > 0 && Date.now() < deadline) {
+        while (internals.runs.size > 0 && Date.now() < deadline) {
           await new Promise<void>((resolve) => setTimeout(resolve, 5));
         }
         parent.permissions = [{ action: "read", resource: "resumed/**", effect: "deny" }];
-        const storageKey = (local.broker as any).interruptedRunsStorageKey() as string;
+        const storageKey = internals.interruptedRunsStorageKey();
         local.store.set(storageKey, {
           savedAt: Date.now(),
           runs: [makeSubagentRunRecord({ runID: "permission-sync-run", childSessionID: childID, description: "resumed task" })],
@@ -1101,7 +1107,7 @@ const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
         await local.broker.restoreInterruptedRuns();
         for (const id of adoptedIDs) {
           const adopted = JSON.stringify(local.sessions.get(id).permissions);
-          const attached = (local.broker as any).childRuns.has(id) as boolean;
+          const attached = internals.childRuns.has(id);
           if (adopted !== JSON.stringify(parent.permissions) || !attached || local.childPromptCounts.has(id)) {
             app.permissionSyncIssue ??= `adopted ${id} attached=${attached} prompted=${local.childPromptCounts.has(id)} permissions=${adopted}`;
           }
