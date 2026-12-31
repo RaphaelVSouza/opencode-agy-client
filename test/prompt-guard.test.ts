@@ -1,4 +1,6 @@
+import type { ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
@@ -58,6 +60,7 @@ import {
   resolveAuthMethodDetailed,
   resolveExplicitAcpAuthMethod,
   shouldFallbackToPlainAgyUsage,
+  terminateProcessTree,
 } from "../src/binary.js";
 import {
   PERMISSION_CONTINUE_PREFIX,
@@ -4640,6 +4643,63 @@ describe("acp core and binary regression fixes", () => {
       ["Weekly", "Weekly"],
     ];
     for (const [input, expected] of cases) expect({ input, window: normalizeQuotaWindow(input) }).toEqual({ input, window: expected });
+  });
+
+  test("terminateProcessTree skips Windows kill escalation after exit or signal without close", async () => {
+    type ExecFileImpl = NonNullable<Parameters<typeof terminateProcessTree>[2]>["execFileImpl"];
+    const cases: ReadonlyArray<{ readonly name: string; readonly exitCode: number | null; readonly signalCode: NodeJS.Signals | null }> = [
+      { name: "exitCode=0", exitCode: 0, signalCode: null },
+      { name: "signalCode=SIGTERM", exitCode: null, signalCode: "SIGTERM" },
+    ];
+    for (const c of cases) {
+      let execFileCalls = 0;
+      let killCalls = 0;
+      const state = { pid: 43210, exitCode: null as number | null, signalCode: null as NodeJS.Signals | null };
+      const child = Object.assign(new EventEmitter(), state, {
+        stdin: {
+          end: () => {
+            (child as { exitCode: number | null; signalCode: NodeJS.Signals | null }).exitCode = c.exitCode;
+            (child as { exitCode: number | null; signalCode: NodeJS.Signals | null }).signalCode = c.signalCode;
+          },
+        },
+        kill: () => { killCalls += 1; return true; },
+      }) as unknown as ChildProcess;
+      const execFileImpl = (() => { execFileCalls += 1; return {} as ChildProcess; }) as unknown as ExecFileImpl;
+      await terminateProcessTree(child, 25, { platform: "win32", execFileImpl });
+      expect({ case: c.name, execFileCalls, killCalls }).toEqual({ case: c.name, execFileCalls: 0, killCalls: 0 });
+    }
+  });
+
+  test("terminateProcessTree escalates live Windows child to taskkill.exe with windowsHide and shell=false", async () => {
+    type ExecFileImpl = NonNullable<Parameters<typeof terminateProcessTree>[2]>["execFileImpl"];
+    let killCalls = 0;
+    const child = Object.assign(new EventEmitter(), {
+      pid: 43210,
+      exitCode: null as number | null,
+      signalCode: null as NodeJS.Signals | null,
+      stdin: { end: () => {} },
+      kill: () => { killCalls += 1; return true; },
+    }) as unknown as ChildProcess;
+    const calls: Array<{ file: string; args: readonly string[]; options: unknown }> = [];
+    let notifyStarted!: () => void;
+    const execFileStarted = new Promise<void>((resolve) => { notifyStarted = resolve; });
+    let invokeCallback!: () => void;
+    const execFileImpl = ((file: string, args: readonly string[], options: unknown, cb: () => void) => {
+      calls.push({ file, args, options });
+      invokeCallback = () => cb();
+      notifyStarted();
+      return {} as ChildProcess;
+    }) as unknown as ExecFileImpl;
+    const expectedTaskkill = path.join(process.env.SystemRoot || process.env.WINDIR || "C:\\Windows", "System32", "taskkill.exe");
+    let settled = false;
+    const done = terminateProcessTree(child, 25, { platform: "win32", execFileImpl }).then(() => { settled = true; });
+    await execFileStarted;
+    expect(settled).toBe(false);
+    expect(calls).toEqual([{ file: expectedTaskkill, args: ["/PID", "43210", "/T", "/F"], options: { windowsHide: true, shell: false } }]);
+    expect(killCalls).toBe(0);
+    invokeCallback();
+    await done;
+    expect(settled).toBe(true);
   });
 });
 
