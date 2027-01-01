@@ -36,6 +36,7 @@
 
 #### Bug fixes
 
+- Subagent launches now ask for OpenCode's native `subagent` permission (resource: the target agent) instead of `opencode_agy_client.subagent`, which an `opencode_*` deny rule also matched, and no longer override its decision. Rules and saved approvals for the old action no longer apply; existing `subagent` ones now do.
 - Hardened shell continuation, PowerShell encoded-argument, and `opencode_api`/`handoff` child guards, allowed generic `*`/`**` search globs while blocking targeted secret globs, enforced per-item restore TTLs, generation-guarded `agentCatalogInFlight` against stale invalidation writes, and bounded restored-background reconcile polling. ([`4e95196`](https://github.com/bukanpeneliti/opencode-agy-client/commit/4e95196), [`0bb0524`](https://github.com/bukanpeneliti/opencode-agy-client/commit/0bb0524), [`60a53eb`](https://github.com/bukanpeneliti/opencode-agy-client/commit/60a53eb), [`c480a8d`](https://github.com/bukanpeneliti/opencode-agy-client/commit/c480a8d), [`3d86da9`](https://github.com/bukanpeneliti/opencode-agy-client/commit/3d86da9), [`aaf58fc`](https://github.com/bukanpeneliti/opencode-agy-client/commit/aaf58fc))
 
 ## 0.12.6 - 2026-12-29
